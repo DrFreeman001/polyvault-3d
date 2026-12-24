@@ -27,9 +27,10 @@
   - Préréglages caméra (*Iso*, *Face*, *Dessus*, *Droite*, *Recadrer*), matériaux PBR, *Filaire*, *Rayons X*, *Grille & Cotes en mm*, *Rotation auto*, **plan de coupe transversale X/Y/Z en temps réel**, estimation de masse PLA, et **capture de miniature en 1 clic**.
 - **Rangement automatique & Ergonomie** :
   - **Interface bilingue Français / Anglais (`FR | EN`)** commutable en 1 clic.
-  - **9 thèmes automatiques bilingues** + règles personnalisables (mot-clé, dossier, extension) + verrouillage manuel.
-  - **Projets détectés automatiquement** en cartes mosaïques 2×2 regroupant CAO, STL, 3MF et G-Code.
-  - **Filtre plateau d'imprimante 3D** (`180³`, `220×220×250`, `256³`, `350³` mm), recherche instantanée (`Ctrl+K`), collections, favoris, tags, actions par lot, **détection de doublons exacts BLAKE2b**, et **exportateur de copie rangée non destructif** (aperçu *Dry-Run* puis copie `Thème/Projet/Fichier` sans jamais déplacer vos originaux).
+  - **Reconnaissance de forme 3D par IA** : branchez **Google Gemini** (offre gratuite AI Studio), **OpenRouter (`:free`)**, **Ollama local** (100 % gratuit), **OpenAI / ChatGPT** ou **Claude** — plus un **analyseur géométrique 3D hors-ligne gratuit** intégré — pour identifier les formes sur 4 angles.
+  - **Catalogue complet de plateaux d'imprimantes 3D & badges de compatibilité** : **Bambu Lab X1C / H2D-X2D / P1S / A1 Mini**, **Voron 2.4 R2 (350×350) / 300 / 0.2**, **RatRig V-Core 4.1 (500×500 / 400)**, **Prusa MK4S / CORE One / XL**, **Creality**, **Qidi**, **Elegoo** et résine MSLA.
+  - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
+  - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
 ---
 

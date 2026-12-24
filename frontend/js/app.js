@@ -39,6 +39,8 @@ const state = {
   selectedIds: new Set(),
   thumbBust: new Map(),
   builtinThemes: [],
+  printers: null,
+  dupStrategy: "nas_first",
   collections: [],
   drives: [],
   activeModel: null,
@@ -119,9 +121,28 @@ function syncPersistedState() {
   window.history.replaceState(null, "", `#${p.toString()}`);
 }
 
+function populatePrinterSelect() {
+  if (!state.printers) return;
+  const sel = document.getElementById("filter-plate");
+  if (!sel) return;
+  const cur = state.plate_mm;
+  const ownerOpts = (state.printers.owner || [])
+    .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
+    .join("");
+  const marketOpts = (state.printers.market || [])
+    .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
+    .join("");
+  sel.innerHTML =
+    `<option value="">${escapeHtml(t("filter_plate_any"))}</option>` +
+    `<optgroup label="${escapeHtml(t("printers_owner_group"))}">${ownerOpts}</optgroup>` +
+    `<optgroup label="${escapeHtml(t("printers_market_group"))}">${marketOpts}</optgroup>`;
+  sel.value = cur;
+}
+
 function applyVisualPreferences() {
   setLang(state.lang);
   applyDomTranslations(state.lang);
+  populatePrinterSelect();
   document.documentElement.setAttribute("data-theme", state.uiTheme);
   document.documentElement.style.setProperty("--card-min", `${state.cardSize}px`);
   const slider = document.getElementById("card-size-slider");
@@ -291,7 +312,7 @@ async function refreshCurrentView() {
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderProjectsView(projRes.projects || [], state.thumbBust);
     } else if (state.view === "duplicates") {
-      const [dupRes, facetsRes] = await Promise.all([api.getDuplicates(), api.queryModels({ limit: 1 })]);
+      const [dupRes, facetsRes] = await Promise.all([api.getDuplicates(state.dupStrategy), api.queryModels({ limit: 1 })]);
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderDuplicatesView(dupRes);
     } else {
@@ -426,6 +447,27 @@ function renderViewerInspector(m) {
     .map(([k, v]) => `<div class="metric-box"><div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div></div>`)
     .join("");
 
+  const pBox = document.getElementById("inspector-printers");
+  if (pBox) {
+    pBox.innerHTML = (m.printer_compat || [])
+      .map(
+        (pc) =>
+          `<span class="fit-pill ${pc.fits ? "ok" : "no"}">${pc.fits ? "✓" : "✕"} ${escapeHtml(pc.short_name)}</span>`
+      )
+      .join("");
+  }
+
+  const aiBox = document.getElementById("inspector-ai-summary");
+  if (aiBox) {
+    const shapeTxt = state.lang === "en" ? m.extra_meta?.ai_shape_en : m.extra_meta?.ai_shape_fr;
+    if (shapeTxt) {
+      aiBox.hidden = false;
+      aiBox.textContent = `✨ ${shapeTxt} (${m.extra_meta?.ai_provider || "IA"})`;
+    } else {
+      aiBox.hidden = true;
+    }
+  }
+
   const themeSel = document.getElementById("insp-theme");
   if (!Array.from(themeSel.options).some((o) => o.value === m.theme)) {
     const opt = document.createElement("option");
@@ -468,21 +510,46 @@ async function openScanModal() {
   const drvRes = await api.getDrives();
   state.drives = drvRes.drives || [];
   document.getElementById("scan-drives-grid").innerHTML = state.drives
-    .map(
-      (d) => `
-      <label class="drive-card" style="cursor:pointer;">
+    .map((d) => {
+      const tr = d.tier || "local";
+      const icon = tr === "nas" ? "🛡️" : tr === "cloud" ? "☁️" : tr === "removable" ? "🔌" : "💻";
+      return `
+      <div class="drive-card">
         <div class="drive-card-top">
-          <span><input type="checkbox" class="scan-drive-chk" value="${escapeHtml(d.root)}" ${d.accessible ? "checked" : ""} /> 💾 ${escapeHtml(d.drive)}</span>
-          <span class="tag-chip">${escapeHtml(d.fstype)}</span>
+          <label style="cursor:pointer;display:flex;align-items:center;gap:5px;">
+            <input type="checkbox" class="scan-drive-chk" value="${escapeHtml(d.root)}" ${d.accessible ? "checked" : ""} />
+            <span>${icon} ${escapeHtml(d.drive)}</span>
+          </label>
+          <select class="select-ctrl drive-tier-sel" data-tier-prefix="${escapeHtml(d.root)}" style="padding:2px 5px;font-size:11px;" aria-label="Storage tier ${escapeHtml(d.drive)}">
+            <option value="local" ${tr === "local" ? "selected" : ""}>${escapeHtml(t("tier_local"))}</option>
+            <option value="nas" ${tr === "nas" ? "selected" : ""}>${escapeHtml(t("tier_nas"))}</option>
+            <option value="cloud" ${tr === "cloud" ? "selected" : ""}>${escapeHtml(t("tier_cloud"))}</option>
+            <option value="removable" ${tr === "removable" ? "selected" : ""}>${escapeHtml(t("tier_removable"))}</option>
+          </select>
         </div>
         <div style="font-size:11.5px;color:var(--text-secondary);">
           ${d.accessible ? escapeHtml(t("drive_free_of", { free: formatBytes(d.free_bytes), total: formatBytes(d.total_bytes) })) : escapeHtml(t("drive_limited"))}
+          ${d.remote_share ? ` · <span class="mono-path">${escapeHtml(d.remote_share)}</span>` : ""}
         </div>
-      </label>`
-    )
+      </div>`;
+    })
     .join("");
 
   await loadFolderBrowser("");
+}
+
+async function openAiModal() {
+  document.getElementById("ai-modal").hidden = false;
+  const cfg = await api.getAiConfig();
+  const sel = document.getElementById("ai-provider-select");
+  sel.innerHTML = (cfg.providers || [])
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(state.lang === "en" ? p.label_en : p.label_fr)}</option>`)
+    .join("");
+  sel.value = cfg.provider || "free_geometry";
+  document.getElementById("ai-model-input").value = cfg.model || "";
+  document.getElementById("ai-apikey-input").value = cfg.api_key_masked || "";
+  document.getElementById("ai-baseurl-input").value = cfg.base_url || "";
+  sel._providers = cfg.providers || [];
 }
 
 async function loadFolderBrowser(path) {
@@ -512,9 +579,43 @@ async function triggerScan(payload) {
 
 function pollScanStatus() {
   if (state.scanTimer) clearInterval(state.scanTimer);
+  const liveBanner = document.getElementById("live-scan-banner");
   state.scanTimer = setInterval(async () => {
     try {
       const st = await api.getScanStatus();
+      const activeText = st.current_drive
+        ? t("scan_active_drive", {
+            idx: st.current_drive_index || 1,
+            total: st.total_roots || 1,
+            drive: st.current_drive,
+            tier: t(`tier_${st.current_drive_tier || "local"}`),
+          })
+        : "";
+      const clockText = st.started_at_iso
+        ? t("scan_clock_info", { started: st.started_at_iso, elapsed: st.elapsed_sec || 0 })
+        : "";
+      const activeRow = document.getElementById("scan-active-drive-row");
+      if (activeRow) activeRow.textContent = [activeText, clockText].filter(Boolean).join(" · ");
+
+      if (liveBanner) {
+        if (st.status === "scanning") {
+          liveBanner.hidden = false;
+          liveBanner.textContent = `🔄 ${activeText} · ${clockText} · ${st.matched_3d} 3D`;
+        } else {
+          liveBanner.hidden = true;
+        }
+      }
+
+      const perDriveBox = document.getElementById("scan-per-drive-list");
+      if (perDriveBox) {
+        perDriveBox.innerHTML = (st.per_drive || [])
+          .map((d) => {
+            const icon = d.status === "completed" ? "✓" : d.status === "scanning" ? "🔄" : "⏳";
+            return `<span class="tag-chip">${icon} ${escapeHtml(d.drive_label)} (${d.matched_3d} 3D · ${d.elapsed_sec}s)</span>`;
+          })
+          .join("");
+      }
+
       document.getElementById("scan-telemetry").textContent = t("scan_telemetry", {
         dirs: st.scanned_dirs,
         files: st.scanned_files,
@@ -532,6 +633,7 @@ function pollScanStatus() {
       if (st.status === "completed" || st.status === "cancelled") {
         clearInterval(state.scanTimer);
         state.scanTimer = null;
+        if (liveBanner) liveBanner.hidden = true;
         document.getElementById("scan-status-label").textContent =
           st.status === "completed" ? t("scan_done", { n: st.matched_3d }) : t("scan_cancelled");
         showToast(t("toast_scan_done", { n: st.matched_3d }));
@@ -668,7 +770,47 @@ function bindEvents() {
     state.lang = state.lang === "fr" ? "en" : "fr";
     refreshCurrentView();
   });
+  document.getElementById("btn-open-ai").addEventListener("click", openAiModal);
   document.getElementById("btn-open-scan").addEventListener("click", openScanModal);
+
+  // AI Modal events
+  document.getElementById("btn-ai-close").addEventListener("click", () => {
+    document.getElementById("ai-modal").hidden = true;
+  });
+  document.getElementById("ai-provider-select").addEventListener("change", (e) => {
+    const provs = e.target._providers || [];
+    const found = provs.find((p) => p.id === e.target.value);
+    if (found) {
+      document.getElementById("ai-model-input").value = found.default_model || "";
+      document.getElementById("ai-baseurl-input").value = found.base_url || "";
+    }
+  });
+  document.getElementById("btn-ai-save").addEventListener("click", async () => {
+    await api.saveAiConfig({
+      provider: document.getElementById("ai-provider-select").value,
+      model: document.getElementById("ai-model-input").value,
+      api_key: document.getElementById("ai-apikey-input").value,
+      base_url: document.getElementById("ai-baseurl-input").value,
+    });
+    document.getElementById("ai-modal").hidden = true;
+    showToast(t("toast_ai_saved"));
+  });
+
+  // Drive storage tier selector inside Scan Modal
+  document.getElementById("scan-drives-grid").addEventListener("change", async (e) => {
+    const sel = e.target.closest(".drive-tier-sel");
+    if (!sel) return;
+    await api.setStorageTier({ prefix: sel.dataset.tierPrefix, tier: sel.value });
+    showToast(t("toast_tier_saved"));
+  });
+
+  // Duplicate strategy dropdown inside main gallery
+  document.getElementById("main-gallery").addEventListener("change", (e) => {
+    if (e.target.id === "dup-strategy-select") {
+      state.dupStrategy = e.target.value;
+      refreshCurrentView();
+    }
+  });
 
   document.getElementById("active-filters-bar").addEventListener("click", (e) => {
     const clearBtn = e.target.closest("[data-clear-filter]");
@@ -736,6 +878,14 @@ function bindEvents() {
       showToast(t("toast_explorer_opened"));
       return;
     }
+    const quarBtn = e.target.closest("[data-quarantine-id]");
+    if (quarBtn) {
+      e.stopPropagation();
+      const res = await api.quarantineDuplicates([Number(quarBtn.dataset.quarantineId)]);
+      showToast(t("toast_quarantined", { n: res.quarantined }));
+      refreshCurrentView();
+      return;
+    }
     const projCard = e.target.closest("[data-open-project]");
     if (projCard) {
       state.view = "models";
@@ -789,6 +939,14 @@ function bindEvents() {
     if (!cid) return;
     await api.batchModels([...state.selectedIds], "add_to_collection", { collection_id: Number(cid) });
     showToast(t("toast_col_added"));
+    state.selectedIds.clear();
+    updateBatchBar();
+    refreshCurrentView();
+  });
+  document.getElementById("btn-batch-ai").addEventListener("click", async () => {
+    if (state.selectedIds.size === 0) return;
+    const res = await api.batchAiClassify([...state.selectedIds], true);
+    showToast(t("toast_reclassified", { n: res.processed }));
     state.selectedIds.clear();
     updateBatchBar();
     refreshCurrentView();
@@ -859,6 +1017,15 @@ function bindEvents() {
     await api.revealModel(state.activeModel.id);
     showToast(t("toast_explorer_opened"));
   });
+  document.getElementById("btn-insp-ai").addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    const res = await api.aiClassifyModel(state.activeModel.id, true);
+    state.activeModel = res.model;
+    renderViewerInspector(res.model);
+    const shapeTxt = state.lang === "en" ? res.ai.shape_en : res.ai.shape_fr;
+    showToast(t("ai_result_toast", { shape: shapeTxt }));
+    refreshCurrentView();
+  });
   document.getElementById("btn-insp-save").addEventListener("click", async () => {
     if (!state.activeModel) return;
     const updated = await api.patchModel(state.activeModel.id, {
@@ -896,6 +1063,7 @@ function bindEvents() {
     triggerScan({
       scan_all_drives: true,
       force_reindex: document.getElementById("chk-force-reindex").checked,
+      hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
     });
   });
   document.getElementById("btn-scan-selected").addEventListener("click", () => {
@@ -909,6 +1077,7 @@ function bindEvents() {
     triggerScan({
       paths,
       force_reindex: document.getElementById("chk-force-reindex").checked,
+      hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
     });
   });
   document.getElementById("btn-scan-cancel").addEventListener("click", () => api.cancelScan());
@@ -999,6 +1168,7 @@ function bindEvents() {
       document.getElementById("rules-modal").hidden = true;
       document.getElementById("organize-modal").hidden = true;
       document.getElementById("collection-modal").hidden = true;
+      document.getElementById("ai-modal").hidden = true;
       closeMobileSidebar();
     } else if (state.activeModel && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
       if (e.key.toLowerCase() === "f") viewer?.setCameraPreset("fit");
@@ -1010,4 +1180,8 @@ function bindEvents() {
 
 loadPersistedState();
 bindEvents();
+api.getPrinters().then((p) => {
+  state.printers = p;
+  populatePrinterSelect();
+}).catch(() => {});
 refreshCurrentView();

@@ -1,8 +1,9 @@
-"""Multi-drive Windows disk discovery, incremental 3D scanner & safe organizer."""
+"""Multi-drive Windows/NAS/SMB/Cloud disk discovery, optimized incremental 3D scanner & safe organizer."""
 
 from __future__ import annotations
 
 import ctypes
+import datetime
 import hashlib
 import os
 import re
@@ -11,6 +12,7 @@ import string
 import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -41,25 +43,116 @@ DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset({
     "tmp",
     "appdata",
     "windowsapps",
+    # NAS (Synology, QNAP, TrueNAS, macOS Samba) metadata & snapshot traps
+    "@eadir",
+    "#recycle",
+    "#snapshot",
+    ".@__thumb",
+    ".zfs",
+    ".streams",
+    ".ds_store",
+    ".spotlight-v100",
+    ".trashes",
 })
 
+CLOUD_PATH_MARKERS: tuple[str, ...] = (
+    "onedrive",
+    "google drive",
+    "googledrive",
+    "dropbox",
+    "iclouddrive",
+    "nextcloud",
+    "synologydrive",
+    "pcloud",
+    "mega",
+)
 
-def list_system_drives() -> list[dict[str, Any]]:
-    """Enumerate all Windows drives (C:, D:, E:, F:, ...) safely even if restricted."""
+# Windows cloud placeholder attributes: FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+WIN_CLOUD_PLACEHOLDER_MASK = 0x00401000
+
+
+def _win32_drive_type(root: str) -> int:
+    if os.name != "nt":
+        return 3
+    try:
+        return int(ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)))
+    except Exception:
+        return 3
+
+
+def _win32_remote_unc(drive_letter: str) -> str:
+    if os.name != "nt" or not drive_letter or len(drive_letter) < 2:
+        return ""
+    try:
+        local = drive_letter[:2]
+        buf_len = ctypes.c_ulong(512)
+        buf = ctypes.create_unicode_buffer(512)
+        res = ctypes.windll.mpr.WNetGetConnectionW(ctypes.c_wchar_p(local), buf, ctypes.byref(buf_len))
+        if res == 0:
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def detect_storage_info(path_str: str, overrides: list[dict[str, str]] | None = None) -> dict[str, str]:
+    """Classify a path or drive into storage tier (nas | cloud | local | removable) and protocol."""
+    raw = str(path_str or "").strip()
+    low = raw.lower()
+
+    # 1. Explicit user overrides (sorted longest-prefix first)
+    if overrides:
+        for ov in overrides:
+            pref = str(ov.get("prefix") or "").strip().lower()
+            if pref and low.startswith(pref):
+                tier = str(ov.get("tier") or "local")
+                return {
+                    "tier": tier,
+                    "protocol": str(ov.get("label") or tier.upper()),
+                    "remote_share": "",
+                }
+
+    # 2. Direct UNC network share (\\NAS\Share or //NAS/Share)
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return {"tier": "nas", "protocol": "SMB / UNC", "remote_share": raw}
+
+    # 3. Cloud sync folders (OneDrive, Google Drive, Dropbox, Nextcloud, etc.)
+    if any(marker in low for marker in CLOUD_PATH_MARKERS):
+        return {"tier": "cloud", "protocol": "Cloud Sync", "remote_share": ""}
+
+    # 4. Windows mapped drive type (DRIVE_REMOTE=4 -> SMB/NFS/WebDAV NAS; DRIVE_REMOVABLE=2 -> USB)
+    if len(raw) >= 2 and raw[1] == ":":
+        root = f"{raw[0].upper()}:\\"
+        dtype = _win32_drive_type(root)
+        if dtype == 4:  # DRIVE_REMOTE
+            unc = _win32_remote_unc(raw[:2])
+            proto = "WebDAV" if "davwwwroot" in unc.lower() else "SMB / NAS"
+            return {"tier": "nas", "protocol": proto, "remote_share": unc}
+        if dtype == 2:  # DRIVE_REMOVABLE
+            return {"tier": "removable", "protocol": "USB / Externe", "remote_share": ""}
+
+    return {"tier": "local", "protocol": "Local", "remote_share": ""}
+
+
+def list_system_drives(overrides: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
+    """Enumerate all Windows drives (C:, D:, E:, F:, mapped SMB NAS drives, etc.) with storage tier."""
     drives_by_root: dict[str, dict[str, Any]] = {}
 
-    # 1. psutil partitions
     try:
         for part in psutil.disk_partitions(all=False):
             root = part.mountpoint
             if not root:
                 continue
             key = root.upper()
+            sinfo = detect_storage_info(root, overrides=overrides)
             info: dict[str, Any] = {
                 "drive": root[:2] if len(root) >= 2 and root[1] == ":" else root,
                 "root": root,
-                "fstype": part.fstype or "NTFS",
+                "fstype": part.fstype or sinfo["protocol"],
                 "opts": part.opts or "",
+                "tier": sinfo["tier"],
+                "protocol": sinfo["protocol"] if sinfo["tier"] != "local" else (part.fstype or "NTFS"),
+                "remote_share": sinfo["remote_share"],
                 "total_bytes": 0,
                 "used_bytes": 0,
                 "free_bytes": 0,
@@ -77,7 +170,6 @@ def list_system_drives() -> list[dict[str, Any]]:
     except Exception:
         pass
 
-    # 2. Windows GetLogicalDrives bitmask fallback
     if os.name == "nt":
         try:
             bitmask = ctypes.windll.kernel32.GetLogicalDrives()
@@ -86,11 +178,15 @@ def list_system_drives() -> list[dict[str, Any]]:
                     root = f"{letter}:\\"
                     key = root.upper()
                     if key not in drives_by_root:
+                        sinfo = detect_storage_info(root, overrides=overrides)
                         info = {
                             "drive": f"{letter}:",
                             "root": root,
-                            "fstype": "Local",
+                            "fstype": sinfo["protocol"],
                             "opts": "",
+                            "tier": sinfo["tier"],
+                            "protocol": sinfo["protocol"],
+                            "remote_share": sinfo["remote_share"],
                             "total_bytes": 0,
                             "used_bytes": 0,
                             "free_bytes": 0,
@@ -120,9 +216,10 @@ def browse_directory(path_str: str | None) -> dict[str, Any]:
             "parent": None,
             "directories": [
                 {
-                    "name": f"Disque {d['drive']} ({d['fstype']})",
+                    "name": f"{d['drive']} ({d['protocol']})",
                     "path": d["root"],
                     "accessible": d["accessible"],
+                    "tier": d["tier"],
                     "direct_3d_count": 0,
                 }
                 for d in drives
@@ -138,7 +235,7 @@ def browse_directory(path_str: str | None) -> dict[str, Any]:
             for entry in it:
                 try:
                     if entry.is_dir(follow_symlinks=False):
-                        if entry.name.startswith("$"):
+                        if entry.name.startswith("$") or entry.name.lower() in ("@eadir", "#recycle"):
                             continue
                         dirs.append({
                             "name": entry.name,
@@ -163,12 +260,33 @@ def browse_directory(path_str: str | None) -> dict[str, Any]:
     }
 
 
-def _compute_file_blake2b(path: Path) -> str | None:
+def _compute_partial_prehash(path: Path, size: int) -> str | None:
+    """Stage-2 fast SMB-friendly pre-hash (64KB head + 64KB middle + 64KB tail + size)."""
     try:
         h = hashlib.blake2b(digest_size=16)
+        h.update(str(size).encode("ascii"))
+        chunk_sz = 65536
+        with path.open("rb") as fh:
+            if size <= chunk_sz * 3:
+                h.update(fh.read())
+            else:
+                h.update(fh.read(chunk_sz))
+                fh.seek(size // 2 - chunk_sz // 2)
+                h.update(fh.read(chunk_sz))
+                fh.seek(max(0, size - chunk_sz))
+                h.update(fh.read(chunk_sz))
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _compute_file_blake2b_full(path: Path) -> str | None:
+    """Stage-3 full cryptographic BLAKE2b-256 hash using 1 MB SMB3-optimized sequential buffer."""
+    try:
+        h = hashlib.blake2b(digest_size=32)
         with path.open("rb") as fh:
             while True:
-                chunk = fh.read(262144)
+                chunk = fh.read(1048576)
                 if not chunk:
                     break
                 h.update(chunk)
@@ -179,6 +297,18 @@ def _compute_file_blake2b(path: Path) -> str | None:
 
 def _path_cache_key(path: Path) -> str:
     return hashlib.sha1(str(path).lower().encode("utf-8")).hexdigest()[:20]
+
+
+def _drive_label_for_root(root_str: str) -> str:
+    p = Path(root_str)
+    if p.drive:
+        return p.drive.upper()
+    return root_str[:42]
+
+
+def _is_cloud_placeholder(st: os.stat_result) -> bool:
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & WIN_CLOUD_PLACEHOLDER_MASK)
 
 
 class ScanManager:
@@ -193,11 +323,23 @@ class ScanManager:
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._state: dict[str, Any] = {
+        self._state: dict[str, Any] = self._empty_state()
+
+    @staticmethod
+    def _empty_state() -> dict[str, Any]:
+        return {
             "status": "idle",
             "roots": [],
             "started_at": 0.0,
+            "started_at_iso": "",
             "finished_at": 0.0,
+            "finished_at_iso": "",
+            "elapsed_sec": 0.0,
+            "current_drive": "",
+            "current_drive_tier": "local",
+            "current_drive_index": 0,
+            "total_roots": 0,
+            "per_drive": [],
             "scanned_dirs": 0,
             "scanned_files": 0,
             "matched_3d": 0,
@@ -213,7 +355,11 @@ class ScanManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self._state)
+            snap = dict(self._state)
+            if snap["status"] == "scanning" and snap["started_at"] > 0:
+                snap["elapsed_sec"] = round(max(0.0, time.time() - snap["started_at"]), 1)
+            snap["per_drive"] = [dict(d) for d in self._state["per_drive"]]
+            return snap
 
     def cancel(self) -> dict[str, Any]:
         self._cancel_event.set()
@@ -224,33 +370,18 @@ class ScanManager:
         paths: list[str],
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
+        hydrate_cloud: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self._state["status"] == "scanning":
-                return dict(self._state)
+                return self.get_status()
             self._cancel_event.clear()
+            self._init_scan_state(paths)
             self._thread = threading.Thread(
                 target=self._run_scan,
-                args=(list(paths), force_reindex, list(extra_exclusions or [])),
+                args=(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud),
                 daemon=True,
             )
-            self._state.update({
-                "status": "scanning",
-                "roots": list(paths),
-                "started_at": time.time(),
-                "finished_at": 0.0,
-                "scanned_dirs": 0,
-                "scanned_files": 0,
-                "matched_3d": 0,
-                "indexed_new": 0,
-                "updated": 0,
-                "skipped_unchanged": 0,
-                "errors_count": 0,
-                "files_per_sec": 0.0,
-                "current_path": "",
-                "format_counts": {},
-                "recent_discoveries": [],
-            })
             self._thread.start()
             return dict(self._state)
 
@@ -259,99 +390,216 @@ class ScanManager:
         paths: list[str],
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
+        hydrate_cloud: bool = False,
     ) -> dict[str, Any]:
         self._cancel_event.clear()
         with self._lock:
-            self._state.update({
-                "status": "scanning",
-                "roots": list(paths),
-                "started_at": time.time(),
-                "finished_at": 0.0,
-                "scanned_dirs": 0,
-                "scanned_files": 0,
-                "matched_3d": 0,
-                "indexed_new": 0,
-                "updated": 0,
-                "skipped_unchanged": 0,
-                "errors_count": 0,
-                "files_per_sec": 0.0,
-                "current_path": "",
-                "format_counts": {},
-                "recent_discoveries": [],
-            })
-        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []))
+            self._init_scan_state(paths)
+        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud)
         return self.get_status()
 
-    def _run_scan(self, paths: list[str], force_reindex: bool, extra_exclusions: list[str]) -> None:
-        started = time.time()
-        excluded = set(DEFAULT_EXCLUDED_DIRS) | {e.strip().lower() for e in extra_exclusions if e.strip()}
-        existing_idx = self.db.get_existing_file_index()
-        custom_rules = self.db.list_rules()
+    def _init_scan_state(self, paths: list[str]) -> None:
+        now = time.time()
+        overrides = self.db.list_storage_overrides()
+        per_drive = []
+        for raw in paths:
+            sinfo = detect_storage_info(raw, overrides=overrides)
+            per_drive.append({
+                "root": raw,
+                "drive_label": _drive_label_for_root(raw),
+                "tier": sinfo["tier"],
+                "protocol": sinfo["protocol"],
+                "status": "queued",
+                "scanned_files": 0,
+                "matched_3d": 0,
+                "elapsed_sec": 0.0,
+            })
+        self._state = self._empty_state()
+        self._state.update({
+            "status": "scanning",
+            "roots": list(paths),
+            "started_at": now,
+            "started_at_iso": datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
+            "total_roots": len(paths),
+            "per_drive": per_drive,
+        })
 
-        candidates: list[tuple[Path, Path, int, int]] = []  # (file_path, scan_root, size, mtime_ns)
+    def _walk_root_concurrent(
+        self,
+        root_path: Path,
+        excluded: set[str],
+        existing_idx: dict[str, tuple[int, int, int, str]],
+        force_reindex: bool,
+        max_workers: int,
+    ) -> tuple[list[tuple[Path, Path, int, int, bool, bool]], int, int, int]:
+        """Fast multi-worker scandir traversal overlapping SMB/NAS directory RTT."""
+        candidates: list[tuple[Path, Path, int, int, bool, bool]] = []
         scanned_dirs = 0
         scanned_files = 0
         errors_count = 0
+        pending_dirs: list[Path] = [root_path]
+        lock = threading.Lock()
 
-        for raw_root in paths:
+        def scan_one_dir(cur_dir: Path) -> tuple[list[Path], list[tuple[Path, Path, int, int, bool, bool]], int, int]:
+            sub_dirs: list[Path] = []
+            local_cands: list[tuple[Path, Path, int, int, bool, bool]] = []
+            f_cnt = 0
+            e_cnt = 0
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        if self._cancel_event.is_set():
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if entry.name.lower() in excluded:
+                                    continue
+                                sub_dirs.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                f_cnt += 1
+                                ext = Path(entry.name).suffix.lower()
+                                if ext not in SUPPORTED_EXTENSIONS:
+                                    continue
+                                st = entry.stat(follow_symlinks=False)
+                                sz = int(st.st_size)
+                                if sz <= 0:
+                                    continue
+                                mtime_ns = int(st.st_mtime_ns)
+                                fpath = Path(entry.path)
+                                prev = existing_idx.get(entry.path)
+                                # Opt 1: Zero extra SMB file opens when unchanged!
+                                if (
+                                    prev is not None
+                                    and not force_reindex
+                                    and prev[0] == sz
+                                    and prev[1] == mtime_ns
+                                    and prev[3]
+                                    and Path(prev[3]).is_file()
+                                ):
+                                    local_cands.append((fpath, root_path, sz, mtime_ns, True, False))
+                                    continue
+                                is_stub = _is_cloud_placeholder(st)
+                                if is_stub or is_valid_3d_file(fpath):
+                                    local_cands.append((fpath, root_path, sz, mtime_ns, False, is_stub))
+                        except OSError:
+                            e_cnt += 1
+            except OSError:
+                e_cnt += 1
+            return sub_dirs, local_cands, f_cnt, e_cnt
+
+        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
+            while pending_dirs and not self._cancel_event.is_set():
+                batch = pending_dirs[: max_workers * 4]
+                pending_dirs = pending_dirs[max_workers * 4 :]
+                for sub_dirs, local_cands, f_cnt, e_cnt in pool.map(scan_one_dir, batch):
+                    with lock:
+                        scanned_dirs += 1
+                        scanned_files += f_cnt
+                        errors_count += e_cnt
+                        candidates.extend(local_cands)
+                        pending_dirs.extend(sub_dirs)
+
+        return candidates, scanned_dirs, scanned_files, errors_count
+
+    def _run_scan(self, paths: list[str], force_reindex: bool, extra_exclusions: list[str], hydrate_cloud: bool) -> None:
+        started = self._state["started_at"] or time.time()
+        excluded = set(DEFAULT_EXCLUDED_DIRS) | {e.strip().lower() for e in extra_exclusions if e.strip()}
+        existing_idx = self.db.get_existing_file_index()
+        custom_rules = self.db.list_rules()
+        overrides = self.db.list_storage_overrides()
+
+        all_candidates: list[tuple[Path, Path, int, int, bool, bool, str]] = []
+        total_dirs = 0
+        total_files = 0
+        total_errors = 0
+
+        for idx, raw_root in enumerate(paths):
             if self._cancel_event.is_set():
                 break
             root_path = Path(raw_root)
+            sinfo = detect_storage_info(raw_root, overrides=overrides)
+            drive_label = _drive_label_for_root(raw_root)
+            drv_start = time.time()
+
+            with self._lock:
+                self._state["current_drive"] = drive_label
+                self._state["current_drive_tier"] = sinfo["tier"]
+                self._state["current_drive_index"] = idx + 1
+                self._state["current_path"] = raw_root
+                if idx < len(self._state["per_drive"]):
+                    self._state["per_drive"][idx]["status"] = "scanning"
+
             if not root_path.exists():
+                with self._lock:
+                    if idx < len(self._state["per_drive"]):
+                        self._state["per_drive"][idx]["status"] = "completed"
                 continue
 
-            stack = [root_path]
-            while stack:
-                if self._cancel_event.is_set():
-                    break
-                cur_dir = stack.pop()
-                scanned_dirs += 1
-                try:
-                    with os.scandir(cur_dir) as it:
-                        for entry in it:
-                            if self._cancel_event.is_set():
-                                break
-                            try:
-                                if entry.is_dir(follow_symlinks=False):
-                                    # Apply exclusions ONLY relative to scan root (never ancestor dirs)
-                                    if entry.name.lower() in excluded:
-                                        continue
-                                    stack.append(Path(entry.path))
-                                elif entry.is_file(follow_symlinks=False):
-                                    scanned_files += 1
-                                    ext = Path(entry.name).suffix.lower()
-                                    if ext in SUPPORTED_EXTENSIONS:
-                                        fpath = Path(entry.path)
-                                        if is_valid_3d_file(fpath):
-                                            st = entry.stat(follow_symlinks=False)
-                                            candidates.append((fpath, root_path, int(st.st_size), int(st.st_mtime_ns)))
-                            except OSError:
-                                errors_count += 1
-                except OSError:
-                    errors_count += 1
+            # Overlap SMB/NAS RTT using 6 workers on network shares vs 2 on local disks
+            workers = 6 if sinfo["tier"] == "nas" else 2
+            cands, d_cnt, f_cnt, e_cnt = self._walk_root_concurrent(
+                root_path, excluded, existing_idx, force_reindex, max_workers=workers
+            )
+            total_dirs += d_cnt
+            total_files += f_cnt
+            total_errors += e_cnt
 
-                if scanned_dirs % 20 == 0:
-                    elapsed = max(time.time() - started, 0.01)
-                    with self._lock:
-                        self._state["scanned_dirs"] = scanned_dirs
-                        self._state["scanned_files"] = scanned_files
-                        self._state["matched_3d"] = len(candidates)
-                        self._state["current_path"] = str(cur_dir)
-                        self._state["files_per_sec"] = round(scanned_files / elapsed, 1)
+            for fpath, sroot, sz, mtime_ns, is_unchanged, is_stub in cands:
+                file_tier = detect_storage_info(str(fpath), overrides=overrides)["tier"]
+                all_candidates.append((fpath, sroot, sz, mtime_ns, is_unchanged, is_stub, file_tier))
 
-        # 2-stage duplicate size collision detection
+            drv_elapsed = round(max(0.0, time.time() - drv_start), 2)
+            elapsed = max(time.time() - started, 0.01)
+            with self._lock:
+                self._state["scanned_dirs"] = total_dirs
+                self._state["scanned_files"] = total_files
+                self._state["matched_3d"] = len(all_candidates)
+                self._state["errors_count"] = total_errors
+                self._state["files_per_sec"] = round(total_files / elapsed, 1)
+                if idx < len(self._state["per_drive"]):
+                    self._state["per_drive"][idx].update({
+                        "status": "completed",
+                        "scanned_files": f_cnt,
+                        "matched_3d": len(cands),
+                        "elapsed_sec": drv_elapsed,
+                    })
+
+        # 3-Stage Cryptographic Duplicate Hashing (Size -> 3x64KB Pre-hash -> Full 1MB-chunked BLAKE2b-256)
         size_counts: Counter[int] = self.db.get_all_size_counts()
         seen_paths = set(existing_idx.keys())
-        for fpath, _, sz, _ in candidates:
+        for fpath, _, sz, _, _, _, _ in all_candidates:
             if str(fpath) not in seen_paths and sz > 0:
                 size_counts[sz] += 1
         colliding_sizes = {sz for sz, cnt in size_counts.items() if cnt >= 2}
 
-        # Backfill hashes for pre-existing DB rows whose size now collides
+        # Collect all paths sharing a colliding size (new + pre-existing unhashed DB rows)
+        prehash_groups: dict[str, list[tuple[Path, int | None]]] = {}
         for old_id, old_path_str in self.db.get_paths_by_sizes(colliding_sizes):
-            h = _compute_file_blake2b(Path(old_path_str))
-            if h:
-                self.db.set_content_hash(old_id, h)
+            op = Path(old_path_str)
+            if op.is_file():
+                ph = _compute_partial_prehash(op, op.stat().st_size)
+                if ph:
+                    prehash_groups.setdefault(ph, []).append((op, old_id))
+
+        cand_prehashes: dict[str, str] = {}
+        for fpath, _, sz, _, _, is_stub, _ in all_candidates:
+            if sz in colliding_sizes and (not is_stub or hydrate_cloud):
+                ph = _compute_partial_prehash(fpath, sz)
+                if ph:
+                    cand_prehashes[str(fpath)] = ph
+                    prehash_groups.setdefault(ph, []).append((fpath, None))
+
+        # Only run Stage-3 full BLAKE2b-256 hash when >= 2 files share BOTH exact size AND Stage-2 pre-hash!
+        full_hashes: dict[str, str] = {}
+        for ph, entries in prehash_groups.items():
+            if len(entries) < 2:
+                continue
+            for p_obj, old_id in entries:
+                fh_digest = _compute_file_blake2b_full(p_obj)
+                if fh_digest:
+                    full_hashes[str(p_obj)] = fh_digest
+                    if old_id is not None:
+                        self.db.set_content_hash(old_id, fh_digest)
 
         indexed_new = 0
         updated = 0
@@ -359,22 +607,16 @@ class ScanManager:
         fmt_counts: Counter[str] = Counter()
         recent_disc: list[dict[str, str]] = []
 
-        for fpath, scan_root, sz, mtime_ns in candidates:
+        for fpath, scan_root, sz, mtime_ns, is_unchanged, is_stub, file_tier in all_candidates:
             if self._cancel_event.is_set():
                 break
             path_str = str(fpath)
             ext = fpath.suffix.lower()
             fmt_counts[ext] += 1
 
-            prev = existing_idx.get(path_str)
-            if (
-                prev is not None
-                and not force_reindex
-                and prev[0] == sz
-                and prev[1] == mtime_ns
-                and prev[3]
-                and Path(prev[3]).is_file()
-            ):
+            if is_unchanged:
+                if path_str in full_hashes and path_str in existing_idx:
+                    self.db.set_content_hash(existing_idx[path_str][2], full_hashes[path_str])
                 skipped_unchanged += 1
                 continue
 
@@ -382,22 +624,24 @@ class ScanManager:
             thumb_path = self.thumbs_dir / f"{cache_key}.png"
             glb_path = self.cache_dir / f"{cache_key}.glb"
 
-            parsed = parse_3d_file(fpath, cache_glb_path=glb_path)
+            if is_stub and not hydrate_cloud:
+                parsed = ParsedModel(ext=ext, family="unknown", extra_meta={"cloud_placeholder": True})
+            else:
+                parsed = parse_3d_file(fpath, cache_glb_path=glb_path)
             generate_model_thumbnail(parsed, thumb_path, size=512)
             classified = classify_model(fpath, parsed, custom_rules=custom_rules, scan_root=scan_root)
 
-            content_hash = _compute_file_blake2b(fpath) if sz in colliding_sizes else None
-            drive = fpath.drive.upper() if fpath.drive else "LOCAL"
-
+            drive = fpath.drive.upper() if fpath.drive else _drive_label_for_root(str(scan_root))
             record = {
                 "path": path_str,
                 "drive": drive,
+                "storage_tier": file_tier,
                 "filename": fpath.name,
                 "ext": ext,
                 "family": parsed.family,
                 "size_bytes": sz,
                 "mtime_ns": mtime_ns,
-                "content_hash": content_hash,
+                "content_hash": full_hashes.get(path_str),
                 "theme": classified.theme,
                 "theme_color": classified.theme_color,
                 "project_name": classified.project_name,
@@ -418,7 +662,7 @@ class ScanManager:
                 "extra_meta": parsed.extra_meta,
             }
             self.db.upsert_model(record, auto_tags=classified.auto_tags)
-            if prev is None:
+            if path_str not in existing_idx:
                 indexed_new += 1
             else:
                 updated += 1
@@ -429,14 +673,11 @@ class ScanManager:
             elapsed = max(time.time() - started, 0.01)
             with self._lock:
                 self._state.update({
-                    "scanned_dirs": scanned_dirs,
-                    "scanned_files": scanned_files,
-                    "matched_3d": len(candidates),
                     "indexed_new": indexed_new,
                     "updated": updated,
                     "skipped_unchanged": skipped_unchanged,
-                    "errors_count": errors_count,
-                    "files_per_sec": round(scanned_files / elapsed, 1),
+                    "elapsed_sec": round(elapsed, 1),
+                    "files_per_sec": round(total_files / elapsed, 1),
                     "current_path": path_str,
                     "format_counts": dict(fmt_counts),
                     "recent_discoveries": list(recent_disc),
@@ -445,19 +686,21 @@ class ScanManager:
         self.db.recompute_duplicates()
         finished = time.time()
         final_status = "cancelled" if self._cancel_event.is_set() else "completed"
-        self.db.record_scan_history(paths, started, finished, len(candidates), indexed_new, skipped_unchanged, final_status)
+        self.db.record_scan_history(paths, started, finished, len(all_candidates), indexed_new, skipped_unchanged, final_status)
 
         with self._lock:
             self._state.update({
                 "status": final_status,
                 "finished_at": finished,
-                "scanned_dirs": scanned_dirs,
-                "scanned_files": scanned_files,
-                "matched_3d": len(candidates),
+                "finished_at_iso": datetime.datetime.fromtimestamp(finished).strftime("%Y-%m-%d %H:%M:%S"),
+                "elapsed_sec": round(max(0.0, finished - started), 2),
+                "scanned_dirs": total_dirs,
+                "scanned_files": total_files,
+                "matched_3d": len(all_candidates),
                 "indexed_new": indexed_new,
                 "updated": updated,
                 "skipped_unchanged": skipped_unchanged,
-                "errors_count": errors_count,
+                "errors_count": total_errors,
                 "format_counts": dict(fmt_counts),
                 "recent_discoveries": list(recent_disc),
             })

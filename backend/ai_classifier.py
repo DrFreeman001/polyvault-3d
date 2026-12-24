@@ -1,0 +1,378 @@
+"""Pluggable AI Vision & Offline Geometric 3D Shape Classifier (EN + FR)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from backend.classifier import BUILTIN_THEMES, THEME_MAP
+from backend.parsers import ParsedModel
+from backend.thumbnails import render_multiview_sheet_png
+
+AI_PROVIDERS: dict[str, dict[str, Any]] = {
+    "free_geometry": {
+        "id": "free_geometry",
+        "label_en": "Offline 3D Geometric Analyzer (100% Free, No Key)",
+        "label_fr": "Analyseur Géométrique 3D Hors-Ligne (100 % Gratuit, sans clé)",
+        "default_model": "builtin-shape-v1",
+        "env_var": "",
+        "is_free": True,
+        "needs_key": False,
+    },
+    "gemini": {
+        "id": "gemini",
+        "label_en": "Google Gemini Vision (Free AI Studio Tier & Pro)",
+        "label_fr": "Google Gemini Vision (Offre Gratuite AI Studio & Pro)",
+        "default_model": "gemini-2.5-flash",
+        "env_var": "GEMINI_API_KEY",
+        "is_free": True,
+        "needs_key": True,
+    },
+    "openrouter_free": {
+        "id": "openrouter_free",
+        "label_en": "OpenRouter Free Vision Models (:free)",
+        "label_fr": "OpenRouter Modèles Vision Gratuits (:free)",
+        "default_model": "google/gemma-3-27b-it:free",
+        "base_url": "https://openrouter.ai/api/v1",
+        "env_var": "OPENROUTER_API_KEY",
+        "is_free": True,
+        "needs_key": True,
+    },
+    "ollama_local": {
+        "id": "ollama_local",
+        "label_en": "Ollama Local Vision (100% Free Local GPU)",
+        "label_fr": "Ollama Vision Local (100 % Gratuit sur votre GPU)",
+        "default_model": "qwen2.5vl:7b",
+        "base_url": "http://127.0.0.1:11434",
+        "env_var": "",
+        "is_free": True,
+        "needs_key": False,
+    },
+    "openai": {
+        "id": "openai",
+        "label_en": "OpenAI / ChatGPT Vision API",
+        "label_fr": "OpenAI / ChatGPT Vision API",
+        "default_model": "gpt-4o-mini",
+        "base_url": "https://api.openai.com/v1",
+        "env_var": "OPENAI_API_KEY",
+        "is_free": False,
+        "needs_key": True,
+    },
+    "anthropic": {
+        "id": "anthropic",
+        "label_en": "Anthropic Claude Vision API",
+        "label_fr": "Anthropic Claude Vision API",
+        "default_model": "claude-3-5-haiku-latest",
+        "base_url": "https://api.anthropic.com/v1",
+        "env_var": "ANTHROPIC_API_KEY",
+        "is_free": False,
+        "needs_key": True,
+    },
+}
+
+_THEME_LABELS = [t.label_fr for t in BUILTIN_THEMES]
+
+
+def _mask_key(key: str) -> str:
+    k = key.strip()
+    if not k:
+        return ""
+    if len(k) <= 6:
+        return "•" * len(k)
+    return "••••••••" + k[-4:]
+
+
+def load_ai_config(config_path: Path, mask_secret: bool = True) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        "provider": "free_geometry",
+        "model": AI_PROVIDERS["free_geometry"]["default_model"],
+        "base_url": "",
+        "api_key": "",
+    }
+    if config_path.is_file():
+        try:
+            raw.update(json.loads(config_path.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+
+    prov = str(raw.get("provider") or "free_geometry")
+    if prov not in AI_PROVIDERS:
+        prov = "free_geometry"
+    pinfo = AI_PROVIDERS[prov]
+    env_key = os.environ.get(pinfo["env_var"], "") if pinfo["env_var"] else ""
+    effective_key = str(raw.get("api_key") or env_key or "")
+
+    out = {
+        "provider": prov,
+        "model": str(raw.get("model") or pinfo["default_model"]),
+        "base_url": str(raw.get("base_url") or pinfo.get("base_url", "")),
+        "has_key": bool(effective_key),
+        "providers": list(AI_PROVIDERS.values()),
+    }
+    if mask_secret:
+        out["api_key_masked"] = _mask_key(effective_key)
+    else:
+        out["api_key"] = effective_key
+    return out
+
+
+def save_ai_config(config_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    existing = load_ai_config(config_path, mask_secret=False)
+    prov = str(payload.get("provider") or existing["provider"])
+    if prov not in AI_PROVIDERS:
+        prov = "free_geometry"
+    pinfo = AI_PROVIDERS[prov]
+
+    new_key = payload.get("api_key")
+    final_key = existing.get("api_key", "") if (new_key is None or str(new_key).startswith("••••")) else str(new_key).strip()
+    to_save = {
+        "provider": prov,
+        "model": str(payload.get("model") or pinfo["default_model"]).strip(),
+        "base_url": str(payload.get("base_url") if payload.get("base_url") is not None else pinfo.get("base_url", "")).strip(),
+        "api_key": final_key,
+    }
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(to_save, indent=2), encoding="utf-8")
+    return load_ai_config(config_path, mask_secret=True)
+
+
+def _offline_geometry_analyze(model_record: dict[str, Any]) -> dict[str, Any]:
+    dims = sorted([
+        float(model_record.get("dim_x", 0.0) or 0.0),
+        float(model_record.get("dim_y", 0.0) or 0.0),
+        float(model_record.get("dim_z", 0.0) or 0.0),
+    ])
+    d_min, d_mid, d_max = dims[0], max(dims[1], 1e-3), max(dims[2], 1e-3)
+    bbox_vol_cm3 = (dims[0] * dims[1] * dims[2]) / 1000.0
+    vol_cm3 = float(model_record.get("volume_cm3", 0.0) or 0.0)
+    fill_ratio = (vol_cm3 / bbox_vol_cm3) if bbox_vol_cm3 > 1e-4 else 0.0
+    faces = int(model_record.get("face_count", 0) or 0)
+    ext = str(model_record.get("ext", "")).lower()
+
+    flatness = d_min / d_mid
+    elongation = d_max / d_mid
+
+    if model_record.get("is_point_cloud") or ext in (".xyz", ".pts", ".pcd"):
+        return {
+            "provider": "free_geometry",
+            "shape_en": "3D point cloud / surface scan",
+            "shape_fr": "Nuage de points 3D / scan surfacique",
+            "theme": "Scans 3D, Science & Médical",
+            "tags": ["Nuage de Points", "Scan 3D"],
+            "confidence": 0.85,
+        }
+    if ext == ".vox":
+        return {
+            "provider": "free_geometry",
+            "shape_en": "Colored 3D voxel asset / game model",
+            "shape_fr": "Modèle 3D voxel coloré / objet de jeu",
+            "theme": "Jeux, Jouets & Modèles Articulés",
+            "tags": ["Voxel", "Jeu"],
+            "confidence": 0.82,
+        }
+    if elongation >= 2.4 and abs(d_min - d_mid) / d_mid < 0.28:
+        return {
+            "provider": "free_geometry",
+            "shape_en": "Elongated cylindrical shaft, arm or structural profile",
+            "shape_fr": "Axe cylindrique allongé, bras ou profilé structurel",
+            "theme": "Mécanique & Ingénierie CAO",
+            "tags": ["Profilé / Axe", "Mécanique"],
+            "confidence": 0.74,
+        }
+    if flatness <= 0.22:
+        return {
+            "provider": "free_geometry",
+            "shape_en": "Flat mounting plate, flange, gear wheel or frame",
+            "shape_fr": "Plaque de montage plate, bride, roue dentée ou châssis",
+            "theme": "Mécanique & Ingénierie CAO",
+            "tags": ["Plaque / Bride", "Mécanique"],
+            "confidence": 0.76,
+        }
+    if faces >= 25_000 and ext not in (".step", ".stp", ".iges", ".brep"):
+        return {
+            "provider": "free_geometry",
+            "shape_en": "High-detail organic sculpture or figurine mesh",
+            "shape_fr": "Sculpture organique haute définition ou figurine",
+            "theme": "Figurines, Personnages & Cosplay",
+            "tags": ["Sculpture Organique", "Haute Densité"],
+            "confidence": 0.72,
+        }
+    if 0.05 < fill_ratio < 0.45 and model_record.get("is_watertight"):
+        return {
+            "provider": "free_geometry",
+            "shape_en": "Hollow enclosure, tray or storage container",
+            "shape_fr": "Boîtier creux, bac ou organiseur de rangement",
+            "theme": "Maison, Rangement & Atelier",
+            "tags": ["Boîtier / Contenant", "Étanche"],
+            "confidence": 0.70,
+        }
+    return {
+        "provider": "free_geometry",
+        "shape_en": "Compact 3D mechanical part or CAD assembly",
+        "shape_fr": "Pièce mécanique 3D compacte ou assemblage CAO",
+        "theme": "Mécanique & Ingénierie CAO",
+        "tags": ["Pièce 3D"],
+        "confidence": 0.65,
+    }
+
+
+def _build_vision_prompt(model_record: dict[str, Any]) -> str:
+    themes_str = ", ".join(f'"{x}"' for x in _THEME_LABELS)
+    return (
+        "You are a 3D CAD & 3D printing asset analyst. Inspect this 2x2 multi-angle render "
+        "(Isometric, Front, Top, Right) of a 3D model.\n"
+        f"Metadata: filename={model_record.get('filename')}, ext={model_record.get('ext')}, "
+        f"dims={model_record.get('dim_x')}x{model_record.get('dim_y')}x{model_record.get('dim_z')} mm, "
+        f"faces={model_record.get('face_count')}, bodies={model_record.get('body_count')}.\n"
+        f"Respond ONLY with valid JSON containing:\n"
+        f'- "shape_en": concise English description of the physical 3D object shape\n'
+        f'- "shape_fr": concise French description of the physical 3D object shape\n'
+        f'- "theme": MUST be one of [{themes_str}]\n'
+        f'- "tags": array of 2-4 concise tags\n'
+        f'- "confidence": float 0..1\n'
+    )
+
+
+def _extract_json_from_llm_text(text: str) -> dict[str, Any]:
+    s = text.strip()
+    if "```" in s:
+        for part in s.split("```"):
+            p = part.strip()
+            if p.startswith("json"):
+                p = p[4:].strip()
+            if p.startswith("{"):
+                s = p
+                break
+    start = s.find("{")
+    end = s.rfind("}")
+    if start != -1 and end != -1:
+        s = s[start : end + 1]
+    data = json.loads(s)
+    if data.get("theme") not in THEME_MAP:
+        data["theme"] = "À classer / Divers"
+    return data
+
+
+def _post_json(url: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def classify_shape_with_ai(
+    model_record: dict[str, Any],
+    parsed: ParsedModel | None,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Identify the 3D object's shape & best theme using the configured Vision LLM or offline geometry."""
+    provider = str(config.get("provider") or "free_geometry")
+    if provider == "free_geometry":
+        return _offline_geometry_analyze(model_record)
+
+    pinfo = AI_PROVIDERS.get(provider)
+    if not pinfo:
+        return _offline_geometry_analyze(model_record)
+
+    api_key = str(config.get("api_key") or "")
+    if pinfo["needs_key"] and not api_key:
+        res = _offline_geometry_analyze(model_record)
+        res["fallback_notice"] = f"No API key set for {provider}; used free offline geometric analyzer."
+        return res
+
+    # Render 4-view studio sheet (or fall back to existing thumbnail)
+    if parsed is not None:
+        png_bytes = render_multiview_sheet_png(parsed, size=512)
+    else:
+        tpath = Path(str(model_record.get("thumb_path") or ""))
+        png_bytes = tpath.read_bytes() if tpath.is_file() else b""
+    b64_img = base64.b64encode(png_bytes).decode("ascii")
+    prompt = _build_vision_prompt(model_record)
+    model_name = str(config.get("model") or pinfo["default_model"])
+
+    if provider == "gemini":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        resp = _post_json(
+            url,
+            {
+                "contents": [{
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": "image/png", "data": b64_img}},
+                    ]
+                }],
+                "generationConfig": {"responseMimeType": "application/json"},
+            },
+            {},
+        )
+        raw_text = resp["candidates"][0]["content"]["parts"][0]["text"]
+    elif provider in ("openai", "openrouter_free"):
+        base = str(config.get("base_url") or pinfo.get("base_url", "https://api.openai.com/v1")).rstrip("/")
+        resp = _post_json(
+            f"{base}/chat/completions",
+            {
+                "model": model_name,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_img}"}},
+                    ],
+                }],
+                "max_tokens": 350,
+            },
+            {"Authorization": f"Bearer {api_key}"},
+        )
+        raw_text = resp["choices"][0]["message"]["content"]
+    elif provider == "anthropic":
+        base = str(config.get("base_url") or "https://api.anthropic.com/v1").rstrip("/")
+        resp = _post_json(
+            f"{base}/messages",
+            {
+                "model": model_name,
+                "max_tokens": 350,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_img}},
+                        {"type": "text", "text": prompt},
+                    ],
+                }],
+            },
+            {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+        )
+        raw_text = resp["content"][0]["text"]
+    elif provider == "ollama_local":
+        base = str(config.get("base_url") or "http://127.0.0.1:11434").rstrip("/")
+        resp = _post_json(
+            f"{base}/api/chat",
+            {
+                "model": model_name,
+                "stream": False,
+                "format": "json",
+                "messages": [{"role": "user", "content": prompt, "images": [b64_img]}],
+            },
+            {},
+        )
+        raw_text = resp["message"]["content"]
+    else:
+        return _offline_geometry_analyze(model_record)
+
+    parsed_json = _extract_json_from_llm_text(raw_text)
+    return {
+        "provider": provider,
+        "model": model_name,
+        "shape_en": str(parsed_json.get("shape_en", "")),
+        "shape_fr": str(parsed_json.get("shape_fr", "")),
+        "theme": str(parsed_json.get("theme", "À classer / Divers")),
+        "tags": [str(x)[:32] for x in parsed_json.get("tags", [])[:6]],
+        "confidence": float(parsed_json.get("confidence", 0.85)),
+    }

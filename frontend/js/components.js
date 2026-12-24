@@ -112,11 +112,17 @@ export function renderDashboard(dash, drives, selectedSet, thumbBust) {
       const subText = d.accessible
         ? t("drive_free_of", { free: formatBytes(d.free_bytes), total: formatBytes(d.total_bytes) })
         : t("drive_detected", { fs: d.fstype });
+      const tier = d.tier || "local";
+      const tierIcon = tier === "nas" ? "🛡️" : tier === "cloud" ? "☁️" : tier === "removable" ? "🔌" : "💻";
       return `
         <div class="drive-card" data-jump-drive="${escapeHtml(d.drive)}" style="cursor:pointer;">
           <div class="drive-card-top">
-            <span>💾 ${escapeHtml(t("drive_prefix"))} ${escapeHtml(d.drive)}</span>
+            <span>${tierIcon} ${escapeHtml(t("drive_prefix"))} ${escapeHtml(d.drive)}</span>
             <span class="nav-count">${modelCount} 3D</span>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
+            <span class="tier-pill ${escapeHtml(tier)}">${escapeHtml(t(`tier_${tier}`))}</span>
+            <span style="font-size:11px;color:var(--text-muted);">${escapeHtml(d.protocol || d.fstype)}</span>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(subText)}</div>
           <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--accent)"></div></div>
@@ -138,11 +144,18 @@ export function renderDashboard(dash, drives, selectedSet, thumbBust) {
 
   const recentCards = (dash.recent_models || []).map((m) => renderModelCard(m, selectedSet, thumbBust)).join("");
 
+  const lastScanHtml = dash.last_scan
+    ? `<div class="muted" style="margin-top:4px;font-size:12px;">🕒 ${escapeHtml(
+        t("dash_last_scan", { time: dash.last_scan.finished_at_iso || dash.last_scan.started_at_iso, elapsed: dash.last_scan.elapsed_sec })
+      )}</div>`
+    : "";
+
   return `
     <div class="section-header">
       <div>
         <h1>${escapeHtml(t("dash_title"))}</h1>
         <p class="muted">${escapeHtml(t("dash_sub"))}</p>
+        ${lastScanHtml}
       </div>
       <button id="btn-dash-scan" class="btn-primary">${escapeHtml(t("dash_scan_cta"))}</button>
     </div>
@@ -235,6 +248,18 @@ export function renderProjectsView(projects, thumbBust) {
 }
 
 export function renderDuplicatesView(dups) {
+  const strat = dups.strategy || "nas_first";
+  const strategyBar = `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <label for="dup-strategy-select" class="muted" style="margin:0;">${escapeHtml(t("dup_strategy_label"))}</label>
+      <select id="dup-strategy-select" class="select-ctrl" aria-label="Duplicate strategy">
+        <option value="nas_first" ${strat === "nas_first" ? "selected" : ""}>${escapeHtml(t("dup_strat_nas_first"))}</option>
+        <option value="security_first" ${strat === "security_first" ? "selected" : ""}>${escapeHtml(t("dup_strat_security_first"))}</option>
+        <option value="local_first" ${strat === "local_first" ? "selected" : ""}>${escapeHtml(t("dup_strat_local_first"))}</option>
+      </select>
+    </div>
+  `;
+
   if (!dups.groups || dups.groups.length === 0) {
     return `
       <div class="section-header">
@@ -242,10 +267,12 @@ export function renderDuplicatesView(dups) {
           <h1>${escapeHtml(t("dups_empty_title"))}</h1>
           <p class="muted">${escapeHtml(t("dups_empty_sub"))}</p>
         </div>
+        ${strategyBar}
       </div>
     `;
   }
 
+  const tierIcon = (tr) => (tr === "nas" ? "🛡️" : tr === "cloud" ? "☁️" : tr === "removable" ? "🔌" : "💻");
   const groupsHtml = dups.groups
     .map(
       (g) => `
@@ -261,19 +288,32 @@ export function renderDuplicatesView(dups) {
               })
             )}</span>
           </div>
-          <span class="tag-chip">BLAKE2b ${escapeHtml(g.hash.slice(0, 10))}</span>
+          <span class="tag-chip">BLAKE2b-256 ${escapeHtml(g.hash.slice(0, 12))}</span>
         </div>
+        ${g.has_cloud_copy ? `<div class="muted" style="margin-bottom:8px;font-size:12px;color:#7dd3fc;">${escapeHtml(t("dup_cloud_warn"))}</div>` : ""}
         ${g.items
-          .map(
-            (it) => `
+          .map((it) => {
+            const tr = it.storage_tier || "local";
+            const keepHtml = it.recommended_keep
+              ? `<span class="keep-badge" title="${escapeHtml(t(it.keep_reason_key || "dup_reason_structured"))}">${escapeHtml(t("dup_recommended_keep"))}</span>`
+              : `<button class="btn-danger-sm" data-quarantine-id="${it.id}">${escapeHtml(t("dup_quarantine_btn"))}</button>`;
+            return `
           <div class="dup-item-row">
-            <div class="mono-path">${escapeHtml(it.path)}</div>
-            <div style="display:flex;gap:6px;">
+            <div style="min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
+                <span class="tier-pill ${escapeHtml(tr)}">${tierIcon(tr)} ${escapeHtml(t(`tier_${tr}`))}</span>
+                <span class="muted" style="font-size:11.5px;margin:0;">📅 ${escapeHtml(it.mtime_iso || "—")} · ${formatBytes(it.size_bytes)}</span>
+                ${it.recommended_keep ? `<span class="muted" style="font-size:11.5px;margin:0;">— ${escapeHtml(t(it.keep_reason_key || "dup_reason_structured"))}</span>` : ""}
+              </div>
+              <div class="mono-path">${escapeHtml(it.path)}</div>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${keepHtml}
               <button class="btn-secondary" data-model-id="${it.id}">${escapeHtml(t("btn_view_3d"))}</button>
               <button class="btn-secondary" data-reveal-id="${it.id}">${escapeHtml(t("btn_explorer_short"))}</button>
             </div>
-          </div>`
-          )
+          </div>`;
+          })
           .join("")}
       </div>`
     )
@@ -285,6 +325,7 @@ export function renderDuplicatesView(dups) {
         <h1>${escapeHtml(t("dups_title", { n: dups.total_groups }))}</h1>
         <p class="muted">${escapeHtml(t("dups_wasted_label"))} <strong style="color:var(--warn)">${formatBytes(dups.total_wasted_bytes)}</strong>.</p>
       </div>
+      ${strategyBar}
     </div>
     ${groupsHtml}
   `;

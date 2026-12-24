@@ -127,11 +127,13 @@
           <button id="btn-toggle-layout" class="icon-btn" aria-label="Grid or List">▤</button>
           <button id="btn-toggle-ui-theme" class="icon-btn" aria-label="Theme">◐</button>
           <button id="btn-toggle-lang" class="icon-btn lang-btn" aria-label="Switch language">EN</button>
+          <button id="btn-open-ai" class="btn-secondary" data-i18n="btn_open_ai">✨ IA Vision</button>
           <button id="btn-open-scan" class="btn-primary">
             <span data-i18n="btn_scan_drives">⌕ Scanner les disques</span>
           </button>
         </div>
       </header>
+      <div id="live-scan-banner" class="live-scan-banner" hidden></div>
 
       <div id="active-filters-bar" class="filters-bar" hidden></div>
       <main id="main-gallery" class="main-gallery" data-zone="main-gallery"></main>
@@ -146,6 +148,7 @@
           <button id="btn-batch-apply-theme" class="btn-secondary" data-i18n="batch_apply_theme">Appliquer thème</button>
           <select id="batch-collection-select" class="select-ctrl" aria-label="Batch collection"></select>
           <button id="btn-batch-add-col" class="btn-secondary" data-i18n="batch_add_col">+ Collection</button>
+          <button id="btn-batch-ai" class="btn-secondary" data-i18n="btn_ai_classify_batch">✨ Classer par IA</button>
           <button id="btn-batch-organize" class="btn-primary" data-i18n="batch_organize">Ranger / Exporter une copie</button>
         </div>
       </div>
@@ -225,7 +228,14 @@
           </div>
 
           <div class="inspector-section">
+            <h3 data-i18n="printers_fit_title">Compatibilité de vos imprimantes</h3>
+            <div id="inspector-printers" class="tags-wrap"></div>
+          </div>
+
+          <div class="inspector-section">
             <h3 data-i18n="insp_org">Classement &amp; Organisation</h3>
+            <button id="btn-insp-ai" class="btn-secondary full-width" style="margin-bottom:8px;" data-i18n="btn_ai_classify_one">✨ Reconnaître la forme (IA)</button>
+            <div id="inspector-ai-summary" class="ai-summary-box" hidden></div>
             <label class="field-label" for="insp-theme" data-i18n="insp_theme_label">Thème (verrouillé après modification)</label>
             <select id="insp-theme" class="input-ctrl"></select>
 
@@ -274,6 +284,10 @@
             <input type="checkbox" id="chk-force-reindex" />
             <span data-i18n="scan_force">Forcer la ré-analyse complète</span>
           </label>
+          <label class="check-inline">
+            <input type="checkbox" id="chk-hydrate-cloud" />
+            <span data-i18n="scan_hydrate_cloud">Télécharger les fichiers Cloud hors-ligne</span>
+          </label>
         </div>
 
         <h3 class="sub-heading" data-i18n="scan_drives_heading">Disques détectés sur le PC</h3>
@@ -294,8 +308,10 @@
             <strong id="scan-status-label"></strong>
             <button id="btn-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
           </div>
+          <div id="scan-active-drive-row" class="scan-active-drive-row"></div>
           <div class="progress-bar-track"><div id="scan-progress-fill" class="progress-bar-fill"></div></div>
           <div id="scan-telemetry" class="scan-telemetry"></div>
+          <div id="scan-per-drive-list" class="scan-recent"></div>
           <div id="scan-recent-list" class="scan-recent"></div>
         </div>
       </div>
@@ -364,6 +380,37 @@
         <input id="col-color-input" type="color" class="color-input" value="#10b981" />
         <div class="dialog-footer-bar">
           <button id="btn-col-save" class="btn-primary full-width" data-i18n="col_create">Créer la collection</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI Vision Shape Classifier Modal -->
+  <div id="ai-modal" class="modal-overlay" data-zone="ai-modal" hidden role="dialog" aria-modal="true" aria-label="AI Vision">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="ai_modal_title">Reconnaissance de forme 3D par IA (Vision &amp; Géométrie)</h2>
+          <p class="muted" data-i18n="ai_modal_sub">Connectez Google Gemini (offre gratuite AI Studio), OpenRouter (:free), Ollama local, OpenAI/ChatGPT ou Claude.</p>
+        </div>
+        <button id="btn-ai-close" class="icon-btn" aria-label="Close AI">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field-label" for="ai-provider-select" data-i18n="ai_provider_label">Fournisseur IA</label>
+        <select id="ai-provider-select" class="input-ctrl full-width"></select>
+
+        <label class="field-label" for="ai-model-input" data-i18n="ai_model_label">Modèle</label>
+        <input id="ai-model-input" type="text" class="input-ctrl full-width" />
+
+        <label class="field-label" for="ai-apikey-input" data-i18n="ai_apikey_label">Clé API</label>
+        <input id="ai-apikey-input" type="password" class="input-ctrl full-width" data-i18n-placeholder="ai_apikey_ph" placeholder="" />
+
+        <label class="field-label" for="ai-baseurl-input" data-i18n="ai_baseurl_label">URL de base (optionnel / Ollama)</label>
+        <input id="ai-baseurl-input" type="text" class="input-ctrl full-width" placeholder="http://127.0.0.1:11434" />
+
+        <p class="muted" style="margin-top:12px;font-size:12px;" data-i18n="ai_sub_note"></p>
+        <div class="dialog-footer-bar">
+          <button id="btn-ai-save" class="btn-primary full-width" data-i18n="ai_save_btn">Enregistrer la configuration IA</button>
         </div>
       </div>
     </div>

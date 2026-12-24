@@ -21,7 +21,15 @@ async function requestJSON(url, options = {}) {
 export const api = {
   getDashboard: () => requestJSON("/api/dashboard"),
   getDrives: () => requestJSON("/api/drives"),
+  getPrinters: () => requestJSON("/api/printers"),
   getFormats: () => requestJSON("/api/formats"),
+  setStorageTier: (payload) => requestJSON("/api/storage/tiers", { method: "POST", body: JSON.stringify(payload) }),
+  getAiConfig: () => requestJSON("/api/ai/config"),
+  saveAiConfig: (payload) => requestJSON("/api/ai/config", { method: "POST", body: JSON.stringify(payload) }),
+  aiClassifyModel: (id, apply = true) =>
+    requestJSON(`/api/models/${id}/ai-classify`, { method: "POST", body: JSON.stringify({ apply }) }),
+  batchAiClassify: (modelIds, apply = true) =>
+    requestJSON("/api/models/batch-ai-classify", { method: "POST", body: JSON.stringify({ model_ids: modelIds, apply }) }),
   browseDir: (path = "") => requestJSON(`/api/fs/browse?path=${encodeURIComponent(path)}`),
   startScan: (payload) => requestJSON("/api/scan/start", { method: "POST", body: JSON.stringify(payload) }),
   getScanStatus: () => requestJSON("/api/scan/status"),
@@ -51,7 +59,9 @@ export const api = {
   revealModel: (id) => requestJSON(`/api/models/${id}/reveal`, { method: "POST", body: JSON.stringify({}) }),
 
   getProjects: () => requestJSON("/api/projects"),
-  getDuplicates: () => requestJSON("/api/duplicates"),
+  getDuplicates: (strategy = "nas_first") => requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}`),
+  quarantineDuplicates: (modelIds) =>
+    requestJSON("/api/duplicates/quarantine", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
 
   getCollections: () => requestJSON("/api/collections"),
   createCollection: (payload) => requestJSON("/api/collections", { method: "POST", body: JSON.stringify(payload) }),

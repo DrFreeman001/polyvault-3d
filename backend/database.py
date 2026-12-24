@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -12,6 +14,7 @@ from typing import Any, Callable
 
 from backend.classifier import BUILTIN_THEMES, THEME_MAP
 from backend.formats import FORMAT_REGISTRY
+from backend.printers import check_printer_compatibility
 
 
 class LibraryDatabase:
@@ -38,6 +41,7 @@ class LibraryDatabase:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 path TEXT UNIQUE NOT NULL,
                 drive TEXT NOT NULL DEFAULT '',
+                storage_tier TEXT NOT NULL DEFAULT 'local',
                 filename TEXT NOT NULL,
                 ext TEXT NOT NULL,
                 family TEXT NOT NULL,
@@ -125,9 +129,41 @@ class LibraryDatabase:
                 skipped_unchanged INTEGER NOT NULL DEFAULT 0,
                 status TEXT NOT NULL DEFAULT 'completed'
             );
+
+            CREATE TABLE IF NOT EXISTS storage_locations (
+                prefix TEXT PRIMARY KEY,
+                tier TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT ''
+            );
             """
         )
+        # Safe schema migration for existing v1.0 databases
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(models)").fetchall()}
+        if "storage_tier" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN storage_tier TEXT NOT NULL DEFAULT 'local'")
         self._conn.commit()
+
+    def set_storage_override(self, prefix: str, tier: str, label: str = "") -> dict[str, str]:
+        clean_prefix = prefix.strip()
+        clean_tier = tier.strip().lower() if tier.strip().lower() in ("nas", "cloud", "local", "removable") else "local"
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO storage_locations (prefix, tier, label) VALUES (?, ?, ?) "
+                "ON CONFLICT(prefix) DO UPDATE SET tier=excluded.tier, label=excluded.label",
+                (clean_prefix, clean_tier, label.strip()),
+            )
+            # Update already-indexed models matching this prefix immediately
+            self._conn.execute(
+                "UPDATE models SET storage_tier = ? WHERE LOWER(path) LIKE ?",
+                (clean_tier, f"{clean_prefix.lower()}%"),
+            )
+            self._conn.commit()
+        return {"prefix": clean_prefix, "tier": clean_tier, "label": label.strip()}
+
+    def list_storage_overrides(self) -> list[dict[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT prefix, tier, label FROM storage_locations ORDER BY LENGTH(prefix) DESC").fetchall()
+            return [dict(r) for r in rows]
 
     def get_existing_file_index(self) -> dict[str, tuple[int, int, int, str]]:
         """Return {path: (size_bytes, mtime_ns, id, thumb_path)} for incremental scanning."""
@@ -175,7 +211,7 @@ class LibraryDatabase:
                 self._conn.execute(
                     """
                     UPDATE models SET
-                        drive=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                        drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
                         content_hash=COALESCE(?, content_hash),
                         theme=?, theme_color=?, project_name=?, project_root=?,
                         vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
@@ -185,7 +221,7 @@ class LibraryDatabase:
                     WHERE id=?
                     """,
                     (
-                        record["drive"], record["filename"], record["ext"], record["family"],
+                        record["drive"], record.get("storage_tier", "local"), record["filename"], record["ext"], record["family"],
                         record["size_bytes"], record["mtime_ns"], record.get("content_hash"),
                         theme, theme_color, project_name, project_root,
                         record["vertex_count"], record["face_count"], record["body_count"],
@@ -201,15 +237,15 @@ class LibraryDatabase:
                 cur = self._conn.execute(
                     """
                     INSERT INTO models (
-                        path, drive, filename, ext, family, size_bytes, mtime_ns, content_hash,
+                        path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash,
                         theme, theme_color, project_name, project_root,
                         vertex_count, face_count, body_count, is_watertight, is_point_cloud,
                         dim_x, dim_y, dim_z, volume_cm3, area_cm2,
                         can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        record["path"], record["drive"], record["filename"], record["ext"], record["family"],
+                        record["path"], record["drive"], record.get("storage_tier", "local"), record["filename"], record["ext"], record["family"],
                         record["size_bytes"], record["mtime_ns"], record.get("content_hash"),
                         record["theme"], record["theme_color"], record["project_name"], record["project_root"],
                         record["vertex_count"], record["face_count"], record["body_count"],
@@ -276,6 +312,13 @@ class LibraryDatabase:
         spec = FORMAT_REGISTRY.get(d["ext"].lower())
         d["format_label"] = spec.label if spec else d["ext"].lstrip(".").upper()
         d["badge_color"] = spec.badge_color if spec else "#64748b"
+        d["storage_tier"] = d.get("storage_tier") or "local"
+        mtime_ns = int(d.get("mtime_ns") or 0)
+        if mtime_ns > 0:
+            d["mtime_iso"] = datetime.datetime.fromtimestamp(mtime_ns / 1e9).strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            d["mtime_iso"] = ""
+        d["printer_compat"] = check_printer_compatibility(d["dim_x"], d["dim_y"], d["dim_z"])
         return d
 
     def _attach_tags_and_collections(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -569,7 +612,15 @@ class LibraryDatabase:
             })
         return sorted(result, key=lambda x: (-x["model_count"], x["project_name"].lower()))
 
-    def get_duplicates_summary(self) -> dict[str, Any]:
+    def get_duplicates_summary(self, strategy: str = "nas_first") -> dict[str, Any]:
+        tier_weights_map = {
+            "nas_first": {"nas": 400, "local": 260, "cloud": 220, "removable": 120},
+            "security_first": {"nas": 400, "cloud": 340, "local": 220, "removable": 120},
+            "local_first": {"local": 400, "nas": 320, "cloud": 200, "removable": 120},
+        }
+        weights = tier_weights_map.get(strategy, tier_weights_map["nas_first"])
+        noisy_tokens = ("backup", "sauvegarde", "copy", "copie", "downloads", "telechargements", "temp", "tmp", "old", "ancien")
+
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL ORDER BY size_bytes DESC, duplicate_group ASC"
@@ -588,18 +639,105 @@ class LibraryDatabase:
             size_b = int(items[0]["size_bytes"])
             wasted = size_b * (len(items) - 1)
             total_wasted += wasted
+
+            # Score each copy to recommend the safest/best keeper
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for it in items:
+                tier = it.get("storage_tier", "local")
+                score = float(weights.get(tier, 150))
+                low_path = it["path"].lower()
+                is_noisy = any(tok in low_path for tok in noisy_tokens)
+                if not is_noisy:
+                    score += 45.0
+                if it.get("favorite"):
+                    score += 30.0
+                # Slight tie-breaker toward newer valid mtime
+                score += min(10.0, float(it.get("mtime_ns", 0)) / 1e18)
+                it["keep_score"] = round(score, 1)
+                it["recommended_keep"] = False
+                it["keep_reason_key"] = ""
+                scored.append((score, it))
+
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            best = scored[0][1]
+            best["recommended_keep"] = True
+            btier = best.get("storage_tier", "local")
+            if btier == "nas":
+                best["keep_reason_key"] = "dup_reason_nas"
+            elif btier == "cloud":
+                best["keep_reason_key"] = "dup_reason_cloud"
+            elif btier == "local":
+                best["keep_reason_key"] = "dup_reason_local"
+            else:
+                best["keep_reason_key"] = "dup_reason_structured"
+
+            has_cloud = any(it.get("storage_tier") == "cloud" for it in items)
             groups.append({
                 "hash": dhash,
                 "count": len(items),
                 "size_bytes": size_b,
                 "wasted_bytes": wasted,
-                "items": items,
+                "strategy": strategy,
+                "has_cloud_copy": has_cloud,
+                "items": [pair[1] for pair in scored],
             })
         return {
             "groups": groups,
             "total_groups": len(groups),
             "total_wasted_bytes": total_wasted,
+            "strategy": strategy,
         }
+
+    def quarantine_models(self, model_ids: list[int], quarantine_dir: Path) -> dict[str, Any]:
+        """Safely move selected redundant copies to quarantine folder and hide from active index."""
+        qdir = Path(quarantine_dir)
+        qdir.mkdir(parents=True, exist_ok=True)
+        moved = 0
+        items: list[dict[str, str]] = []
+        for mid in model_ids:
+            m = self.get_model(int(mid))
+            if not m:
+                continue
+            src = Path(m["path"])
+            if not src.is_file():
+                continue
+            dest = qdir / f"{m['id']}_{src.name}"
+            shutil.move(str(src), str(dest))
+            with self._lock:
+                meta = dict(m.get("extra_meta", {}))
+                meta["quarantined_to"] = str(dest)
+                self._conn.execute(
+                    "UPDATE models SET is_missing = 1, duplicate_group = NULL, extra_meta_json = ? WHERE id = ?",
+                    (json.dumps(meta, ensure_ascii=False), int(mid)),
+                )
+                self._conn.commit()
+            moved += 1
+            items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
+        self.recompute_duplicates()
+        return {"quarantined": moved, "items": items}
+
+    def update_model_ai_meta(self, model_id: int, ai_result: dict[str, Any], apply_theme: bool = False) -> dict[str, Any] | None:
+        m = self.get_model(model_id)
+        if not m:
+            return None
+        meta = dict(m.get("extra_meta", {}))
+        meta["ai_provider"] = ai_result.get("provider", "free_geometry")
+        meta["ai_shape_en"] = ai_result.get("shape_en", "")
+        meta["ai_shape_fr"] = ai_result.get("shape_fr", "")
+        meta["ai_confidence"] = ai_result.get("confidence", 0.0)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE models SET extra_meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), model_id),
+            )
+            self._conn.commit()
+        if apply_theme:
+            return self.update_model_user_fields(
+                model_id,
+                theme=ai_result.get("theme"),
+                add_tags=ai_result.get("tags", []),
+            )
+        return self.get_model(model_id)
 
     def get_dashboard_summary(self) -> dict[str, Any]:
         facets = self.get_sidebar_facets()
@@ -611,7 +749,22 @@ class LibraryDatabase:
             recent_rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 ORDER BY indexed_at DESC, id DESC LIMIT 8"
             ).fetchall()
+            last_scan_row = self._conn.execute(
+                "SELECT * FROM scan_history ORDER BY id DESC LIMIT 1"
+            ).fetchone()
         recent = self._attach_tags_and_collections([self._hydrate_row(r) for r in recent_rows])
+        last_scan = None
+        if last_scan_row:
+            st_ts = float(last_scan_row["started_at"])
+            fin_ts = float(last_scan_row["finished_at"])
+            last_scan = {
+                "roots": json.loads(last_scan_row["roots_json"] or "[]"),
+                "started_at_iso": datetime.datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+                "finished_at_iso": datetime.datetime.fromtimestamp(fin_ts).strftime("%Y-%m-%d %H:%M:%S") if fin_ts > 0 else "",
+                "elapsed_sec": round(max(0.0, fin_ts - st_ts), 2),
+                "matched_3d": int(last_scan_row["matched_3d"]),
+                "status": last_scan_row["status"],
+            }
         return {
             "total_models": facets["total_models"],
             "total_size_bytes": total_bytes,
@@ -625,6 +778,7 @@ class LibraryDatabase:
             "drives": facets["drives"],
             "top_projects": projects[:6],
             "recent_models": recent,
+            "last_scan": last_scan,
             "builtin_themes": [
                 {"label": t.label_fr, "label_en": t.label_en, "color": t.color, "icon": t.icon}
                 for t in BUILTIN_THEMES

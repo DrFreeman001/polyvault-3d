@@ -169,19 +169,21 @@ def _is_valid_stl(path: Path, size: int) -> bool:
         return False
     try:
         with path.open("rb") as fh:
-            head = fh.read(4096)
+            # Read compact 84 bytes first (single SMB2 packet on NAS shares)
+            head84 = fh.read(84)
+            if len(head84) < 15:
+                return False
+            # Reject Windows Certificate Trust List (.stl) ASN.1 DER (0x30 0x82 ...)
+            if head84[:2] == b"\x30\x82":
+                return False
+            # Check Binary STL exact size equation: 84 + tri_count * 50 == size
+            if size >= 84 and len(head84) >= 84:
+                tri_count = struct.unpack("<I", head84[80:84])[0]
+                if tri_count >= 1 and abs((84 + tri_count * 50) - size) <= 2:
+                    return True
+            head = head84 + fh.read(4012)
     except OSError:
         return False
-    if len(head) < 15:
-        return False
-    # Reject Windows Certificate Trust List (.stl) ASN.1 DER (0x30 0x82 ...)
-    if head[:2] == b"\x30\x82":
-        return False
-    # Check Binary STL exact size equation: 84 + tri_count * 50 == size
-    if size >= 84 and len(head) >= 84:
-        tri_count = struct.unpack("<I", head[80:84])[0]
-        if tri_count >= 1 and abs((84 + tri_count * 50) - size) <= 2:
-            return True
     # Check ASCII STL
     lower_head = head.lower()
     if b"solid" in lower_head[:256] and (b"facet" in lower_head or b"endsolid" in lower_head):

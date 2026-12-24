@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from backend.ai_classifier import classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.database import LibraryDatabase
 from backend.formats import list_formats_grouped
 from backend.parsers import parse_3d_file
+from backend.printers import list_printer_presets
 from backend.scanner import (
     ScanManager,
     browse_directory,
@@ -141,7 +143,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/dashboard":
                 self._send_json(self.server.db.get_dashboard_summary())
             elif path == "/api/drives":
-                self._send_json({"drives": list_system_drives()})
+                overrides = self.server.db.list_storage_overrides()
+                self._send_json({"drives": list_system_drives(overrides=overrides), "overrides": overrides})
+            elif path == "/api/printers":
+                self._send_json(list_printer_presets())
+            elif path == "/api/storage/tiers":
+                self._send_json({"overrides": self.server.db.list_storage_overrides()})
+            elif path == "/api/ai/config":
+                self._send_json(load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=True))
             elif path == "/api/formats":
                 self._send_json({"groups": list_formats_grouped()})
             elif path == "/api/fs/browse":
@@ -152,7 +161,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/projects":
                 self._send_json({"projects": self.server.db.get_projects_summary()})
             elif path == "/api/duplicates":
-                self._send_json(self.server.db.get_duplicates_summary())
+                strategy = qs.get("strategy", ["nas_first"])[0]
+                self._send_json(self.server.db.get_duplicates_summary(strategy=strategy))
             elif path == "/api/collections":
                 self._send_json({"collections": self.server.db.list_collections()})
             elif path == "/api/rules":
@@ -267,8 +277,50 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     paths=paths,
                     force_reindex=bool(body.get("force_reindex", False)),
                     extra_exclusions=body.get("extra_exclusions", []),
+                    hydrate_cloud=bool(body.get("hydrate_cloud", False)),
                 )
                 self._send_json(state)
+            elif path == "/api/storage/tiers":
+                prefix = str(body.get("prefix", "")).strip()
+                tier = str(body.get("tier", "local")).strip()
+                label = str(body.get("label", "")).strip()
+                if not prefix:
+                    self._send_json({"error": "Chemin ou disque requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(self.server.db.set_storage_override(prefix, tier, label))
+            elif path == "/api/duplicates/quarantine":
+                ids = body.get("model_ids", [])
+                res = self.server.db.quarantine_models(ids, self.server.data_dir / "quarantine")
+                self._send_json(res)
+            elif path == "/api/ai/config":
+                self._send_json(save_ai_config(self.server.data_dir / "ai_config.json", body))
+            elif path == "/api/models/batch-ai-classify":
+                ids = body.get("model_ids", [])
+                apply_theme = bool(body.get("apply", True))
+                cfg = load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=False)
+                results = []
+                for mid in ids[:30]:
+                    m = self.server.db.get_model(int(mid))
+                    if not m:
+                        continue
+                    src = Path(m["path"])
+                    parsed = parse_3d_file(src) if src.is_file() else None
+                    ai_res = classify_shape_with_ai(m, parsed, cfg)
+                    self.server.db.update_model_ai_meta(int(mid), ai_res, apply_theme=apply_theme)
+                    results.append({"id": int(mid), **ai_res})
+                self._send_json({"processed": len(results), "results": results})
+            elif path.startswith("/api/models/") and path.endswith("/ai-classify"):
+                model_id = int(path.split("/")[3])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                cfg = load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=False)
+                src = Path(m["path"])
+                parsed = parse_3d_file(src) if src.is_file() else None
+                ai_res = classify_shape_with_ai(m, parsed, cfg)
+                updated_model = self.server.db.update_model_ai_meta(model_id, ai_res, apply_theme=bool(body.get("apply", True)))
+                self._send_json({"ai": ai_res, "model": updated_model})
             elif path == "/api/scan/cancel":
                 self._send_json(self.server.scanner.cancel())
             elif path == "/api/models/batch":

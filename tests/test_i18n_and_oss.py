@@ -55,6 +55,8 @@ def test_open_source_files_and_no_private_paths() -> None:
         "README.fr.md",
         "docs/ROADMAP.md",
         "docs/ROADMAP.fr.md",
+        "docs/RADIOLOGY_DICOM_STUDY.md",
+        "docs/RADIOLOGY_DICOM_STUDY.fr.md",
         "CONTRIBUTING.md",
         "AGENTS.md",
         "requirements.txt",

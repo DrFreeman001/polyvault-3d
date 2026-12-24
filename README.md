@@ -27,9 +27,10 @@
   - Camera presets (*Iso*, *Front*, *Top*, *Right*, *Fit*), PBR material switcher, *Wireframe*, *X-Ray*, millimeter *Grid & Bounding Box*, *Turntable*, **real-time X/Y/Z Cross-Section Clipping Plane**, PLA mass estimation, and **1-click custom thumbnail capture** from any angle.
 - **Automatic Organization & Ergonomics**:
   - **Bilingual EN / FR UI** with 1-click language switch and automatic persistence.
-  - **Smart Auto-Themes** (9 built-in bilingual themes + customizable keyword/folder/extension rules + manual lock protection).
-  - **Auto-Detected Projects** with 2×2 visual mosaic cards grouping CAD, STL, 3MF, and G-Code assets together.
-  - **3D Printer Build-Plate Filter** (`180³`, `220×220×250`, `256³`, `350³` mm — rotation-aware), instant search (`Ctrl+K`), collections, favorites, tags, batch actions, **2-stage BLAKE2b duplicate finder**, and a **non-destructive Safe Copy Organizer** (Dry-Run preview + `Theme/Project/File` copy without ever moving original files).
+  - **AI Vision 3D Shape Recognition**: Plug in **Google Gemini** (free AI Studio tier), **OpenRouter (`:free`)**, **local Ollama** (100% free GPU), **OpenAI / ChatGPT**, or **Anthropic Claude** — plus a built-in **free offline 3D geometric shape analyzer** — to identify unlabeled 3D models from 4-angle renders.
+  - **Expanded 3D Printer Build-Plate Filter & Compatibility Badges**: Includes **Bambu Lab X1C / H2D-X2D / P1S / A1 Mini**, **Voron 2.4 R2 (350×350) / Trident / 0.2**, **RatRig V-Core 4.1 (500×500 / 400)**, **Prusa MK4S / CORE One / XL**, **Creality**, **Qidi**, **Elegoo**, and MSLA resin printers.
+  - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
+  - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
 ---
 

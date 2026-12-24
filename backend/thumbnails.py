@@ -122,7 +122,7 @@ def _extract_scene_triangles(scene: trimesh.Scene, default_rgb: tuple[int, int, 
     return np.vstack(all_verts), np.vstack(all_faces), np.vstack(all_colors)
 
 
-def _render_mesh_studio(parsed: ParsedModel, size: int) -> Image.Image:
+def _render_mesh_studio(parsed: ParsedModel, size: int, yaw_deg: float = 38.0, pitch_deg: float = 26.0) -> Image.Image:
     ss = size * 2
     bg = _get_studio_backdrop(ss)
     default_rgb = FAMILY_BASE_RGB.get(parsed.family, (140, 185, 240))
@@ -137,7 +137,7 @@ def _render_mesh_studio(parsed: ParsedModel, size: int) -> Image.Image:
         faces = faces[idx]
         fcols = fcols[idx]
 
-    u, v, depth = _project_iso(verts, ss)
+    u, v, depth = _project_iso(verts, ss, yaw_deg=yaw_deg, pitch_deg=pitch_deg)
     tri_pts_3d = verts[faces]
     v0 = tri_pts_3d[:, 0, :]
     e1 = tri_pts_3d[:, 1, :] - v0
@@ -310,3 +310,24 @@ def generate_model_thumbnail(
 
     img.save(out_png_path, format="PNG", optimize=True)
     return out_png_path
+
+
+def render_multiview_sheet_png(parsed: ParsedModel, size: int = 512) -> bytes:
+    """Render a 2x2 multi-angle studio PNG (Iso, Front, Top, Right) for Vision LLM shape recognition."""
+    half = size // 2
+    sheet = Image.new("RGB", (size, size), (10, 13, 20))
+    angles = [(38.0, 26.0), (0.0, 4.0), (0.0, 88.0), (90.0, 4.0)]
+    positions = [(0, 0), (half, 0), (0, half), (half, half)]
+
+    for (yaw, pitch), (ox, oy) in zip(angles, positions):
+        if parsed.scene is not None and len(parsed.scene.geometry) > 0:
+            tile = _render_mesh_studio(parsed, half, yaw_deg=yaw, pitch_deg=pitch)
+        elif parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0:
+            tile = _render_point_cloud_studio(parsed, half)
+        else:
+            tile = _render_vector_card(parsed, half)
+        sheet.paste(tile, (ox, oy))
+
+    buf = io.BytesIO()
+    sheet.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()

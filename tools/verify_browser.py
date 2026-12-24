@@ -181,9 +181,25 @@ def run_browser_verification() -> None:
             page.screenshot(path=str(shot_proj_en))
             shots.append(("3. Desktop — Auto-Detected Projects (2x2 Mosaics, EN)", shot_proj_en))
 
-            # Duplicates view (EN)
+            # Duplicates view (EN) — verify smart keep recommendation & strategy selector
             page.locator('[data-zone="sidebar"] [data-view="duplicates"]').click()
             page.wait_for_selector(".dup-group-card", timeout=10000)
+            assert page.locator(".keep-badge").count() >= 1
+            assert page.locator("#dup-strategy-select").is_visible()
+
+            # Verify AI Vision settings modal opens & saves cleanly
+            page.locator("#btn-open-ai").click()
+            page.locator('[data-zone="ai-modal"]').wait_for(state="visible")
+            page.wait_for_function(
+                "() => document.querySelectorAll('#ai-provider-select option').length >= 6",
+                timeout=10000,
+            )
+            page.locator("#btn-ai-save").click()
+            page.wait_for_timeout(200)
+
+            # Verify Owner Printer Fleet in build-plate dropdown
+            plate_html = page.locator("#filter-plate").inner_html()
+            assert "RatRig V-Core 4.1" in plate_html and "Voron 2.4 R2" in plate_html and "Bambu Lab X1C" in plate_html
 
             # Gallery view (EN)
             page.locator('[data-zone="sidebar"] [data-view="models"]').click()
@@ -213,6 +229,9 @@ def run_browser_verification() -> None:
             viewer_modal = page.locator('[data-zone="viewer-modal"]')
             viewer_modal.wait_for(state="visible")
             assert "Geometric Metrics" in (viewer_modal.text_content() or "")
+            assert viewer_modal.locator(".fit-pill.ok").count() >= 4
+            viewer_modal.locator("#btn-insp-ai").click()
+            viewer_modal.locator("#inspector-ai-summary").wait_for(state="visible", timeout=10000)
             std_step = _assert_webgl_canvas_rendered(page, "Desktop STEP gear EN")
             viewer_modal.locator("#btn-3d-wireframe").click()
             viewer_modal.locator("#section-axis").select_option("y")
