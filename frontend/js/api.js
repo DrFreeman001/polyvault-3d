@@ -1,0 +1,68 @@
+/** PolyVault 3D REST API client */
+
+async function requestJSON(url, options = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    ...options,
+  });
+  const text = await resp.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  if (!resp.ok) {
+    throw new Error(data.error || `Erreur HTTP ${resp.status}`);
+  }
+  return data;
+}
+
+export const api = {
+  getDashboard: () => requestJSON("/api/dashboard"),
+  getDrives: () => requestJSON("/api/drives"),
+  getFormats: () => requestJSON("/api/formats"),
+  browseDir: (path = "") => requestJSON(`/api/fs/browse?path=${encodeURIComponent(path)}`),
+  startScan: (payload) => requestJSON("/api/scan/start", { method: "POST", body: JSON.stringify(payload) }),
+  getScanStatus: () => requestJSON("/api/scan/status"),
+  cancelScan: () => requestJSON("/api/scan/cancel", { method: "POST" }),
+
+  queryModels: (params = {}) => {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "" && v !== false) {
+        qs.set(k, String(v));
+      }
+    }
+    return requestJSON(`/api/models?${qs.toString()}`);
+  },
+  getModel: (id) => requestJSON(`/api/models/${id}`),
+  patchModel: (id, payload) => requestJSON(`/api/models/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  batchModels: (modelIds, action, payload) =>
+    requestJSON("/api/models/batch", {
+      method: "POST",
+      body: JSON.stringify({ model_ids: modelIds, action, payload }),
+    }),
+  uploadThumbnail: (id, imageDataUrl) =>
+    requestJSON(`/api/models/${id}/thumbnail`, {
+      method: "POST",
+      body: JSON.stringify({ image_data: imageDataUrl }),
+    }),
+  revealModel: (id) => requestJSON(`/api/models/${id}/reveal`, { method: "POST", body: JSON.stringify({}) }),
+
+  getProjects: () => requestJSON("/api/projects"),
+  getDuplicates: () => requestJSON("/api/duplicates"),
+
+  getCollections: () => requestJSON("/api/collections"),
+  createCollection: (payload) => requestJSON("/api/collections", { method: "POST", body: JSON.stringify(payload) }),
+  deleteCollection: (id) => requestJSON(`/api/collections/${id}`, { method: "DELETE" }),
+  addToCollection: (id, modelIds) =>
+    requestJSON(`/api/collections/${id}/items`, { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
+
+  getRules: () => requestJSON("/api/rules"),
+  createRule: (payload) => requestJSON("/api/rules", { method: "POST", body: JSON.stringify(payload) }),
+  deleteRule: (id) => requestJSON(`/api/rules/${id}`, { method: "DELETE" }),
+  reclassifyAll: () => requestJSON("/api/rules/reclassify", { method: "POST", body: JSON.stringify({}) }),
+
+  organizeExport: (payload) => requestJSON("/api/organize/export", { method: "POST", body: JSON.stringify(payload) }),
+};

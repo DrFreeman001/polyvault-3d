@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+data/
+demo_models/
+frontend/vendor/
+artifacts/
+*.db
+*.db-wal
+*.db-shm

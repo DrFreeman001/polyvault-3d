@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyVault 3D — Bibliothèque 3D Universelle</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpolygon points='16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5' stroke='%2338bdf8' stroke-width='2.5' fill='%230b0e16'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles/app.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.module.js",
+      "three/addons/": "/vendor/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside class="sidebar" data-zone="sidebar" aria-label="Navigation">
+      <div class="brand-header">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+            <polygon points="16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5" stroke="#38bdf8" stroke-width="2.2" fill="rgba(56,189,248,0.14)"/>
+            <polyline points="3,9.5 16,17 29,9.5" stroke="#38bdf8" stroke-width="1.8"/>
+            <line x1="16" y1="17" x2="16" y2="30" stroke="#6366f1" stroke-width="2"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">PolyVault 3D</span>
+          <span class="brand-sub" data-i18n="brand_sub">Bibliothèque Studio</span>
+        </div>
+        <button id="btn-close-sidebar" class="icon-btn mobile-only" aria-label="Fermer le menu">✕</button>
+      </div>
+
+      <nav class="sidebar-scroll">
+        <div class="nav-section">
+          <div class="nav-label" data-i18n="nav_main">Vues principales</div>
+          <button class="nav-item active" data-view="dashboard" role="tab">
+            <span class="nav-icon">◈</span><span data-i18n="nav_dashboard">Tableau de bord</span>
+          </button>
+          <button class="nav-item" data-view="models" role="tab">
+            <span class="nav-icon">⬡</span><span data-i18n="nav_models">Tous les modèles</span>
+            <span class="nav-count" id="count-all">0</span>
+          </button>
+          <button class="nav-item" data-view="projects" role="tab">
+            <span class="nav-icon">◫</span><span data-i18n="nav_projects">Projets détectés</span>
+            <span class="nav-count" id="count-projects">0</span>
+          </button>
+          <button class="nav-item" data-view="favorites" role="tab">
+            <span class="nav-icon">★</span><span data-i18n="nav_favorites">Favoris</span>
+            <span class="nav-count" id="count-favorites">0</span>
+          </button>
+          <button class="nav-item" data-view="duplicates" role="tab">
+            <span class="nav-icon">⧉</span><span data-i18n="nav_duplicates">Doublons</span>
+            <span class="nav-count badge-warn" id="count-duplicates">0</span>
+          </button>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-section-head">
+            <span class="nav-label" data-i18n="nav_collections">Collections</span>
+            <button id="btn-new-collection" class="mini-btn" data-i18n="nav_new_col">+ Nouvelle</button>
+          </div>
+          <div id="sidebar-collections" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-section-head">
+            <span class="nav-label" data-i18n="nav_themes">Thèmes automatiques</span>
+            <button id="btn-open-rules" class="mini-btn" data-i18n="nav_rules">Règles</button>
+          </div>
+          <div id="sidebar-themes" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-label" data-i18n="nav_drives">Disques indexés</div>
+          <div id="sidebar-drives" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-label" data-i18n="nav_formats">Formats 3D</div>
+          <div id="sidebar-formats" class="format-chips-sidebar"></div>
+        </div>
+      </nav>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar" data-zone="topbar">
+        <div class="topbar-left">
+          <button id="btn-open-sidebar" class="icon-btn mobile-only" aria-label="Menu">☰</button>
+          <div class="search-box">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input id="search-input" type="search" data-i18n-placeholder="search_placeholder" placeholder="Rechercher un modèle, projet, format, tag... (Ctrl+K)" aria-label="Search 3D models" />
+            <button id="btn-clear-search" class="clear-btn" hidden aria-label="Clear search">✕</button>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <select id="filter-format" class="select-ctrl" aria-label="Format">
+            <option value="" data-i18n="filter_all_formats">Tous les formats</option>
+          </select>
+
+          <select id="filter-plate" class="select-ctrl" aria-label="Build plate">
+            <option value="" data-i18n="filter_plate_any">Tout plateau</option>
+            <option value="180x180x180" data-i18n="filter_plate_180">Plateau 180³ (Mini)</option>
+            <option value="220x220x250" data-i18n="filter_plate_220">Plateau 220×220×250</option>
+            <option value="256x256x256" data-i18n="filter_plate_256">Plateau 256³ (Bambu/Prusa)</option>
+            <option value="350x350x350" data-i18n="filter_plate_350">Plateau 350³ (Voron)</option>
+          </select>
+
+          <select id="sort-select" class="select-ctrl" aria-label="Sort">
+            <option value="recent" data-i18n="sort_recent">Récents</option>
+            <option value="name_asc" data-i18n="sort_name">Nom (A → Z)</option>
+            <option value="size_desc" data-i18n="sort_size">Taille (Décroissant)</option>
+            <option value="faces_desc" data-i18n="sort_faces">Polygones (Décroissant)</option>
+            <option value="volume_desc" data-i18n="sort_volume">Volume (Décroissant)</option>
+          </select>
+
+          <div class="zoom-ctrl">
+            <span aria-hidden="true">⊞</span>
+            <input id="card-size-slider" type="range" min="180" max="340" step="20" value="240" aria-label="Card size" />
+          </div>
+
+          <button id="btn-toggle-layout" class="icon-btn" aria-label="Grid or List">▤</button>
+          <button id="btn-toggle-ui-theme" class="icon-btn" aria-label="Theme">◐</button>
+          <button id="btn-toggle-lang" class="icon-btn lang-btn" aria-label="Switch language">EN</button>
+          <button id="btn-open-scan" class="btn-primary">
+            <span data-i18n="btn_scan_drives">⌕ Scanner les disques</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="active-filters-bar" class="filters-bar" hidden></div>
+      <main id="main-gallery" class="main-gallery" data-zone="main-gallery"></main>
+
+      <div id="batch-bar" class="batch-bar" data-zone="batch-bar" hidden>
+        <div class="batch-info">
+          <strong id="batch-count">0</strong> <span data-i18n="batch_selected">modèle(s) sélectionné(s)</span>
+          <button id="btn-batch-clear" class="link-btn" data-i18n="batch_clear">Tout désélectionner</button>
+        </div>
+        <div class="batch-actions">
+          <select id="batch-theme-select" class="select-ctrl" aria-label="Batch theme"></select>
+          <button id="btn-batch-apply-theme" class="btn-secondary" data-i18n="batch_apply_theme">Appliquer thème</button>
+          <select id="batch-collection-select" class="select-ctrl" aria-label="Batch collection"></select>
+          <button id="btn-batch-add-col" class="btn-secondary" data-i18n="batch_add_col">+ Collection</button>
+          <button id="btn-batch-organize" class="btn-primary" data-i18n="batch_organize">Ranger / Exporter une copie</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive 3D Studio Modal -->
+  <div id="viewer-modal" class="modal-overlay" data-zone="viewer-modal" hidden role="dialog" aria-modal="true" aria-label="Studio 3D">
+    <div class="viewer-dialog">
+      <div class="viewer-header">
+        <div class="viewer-title-group">
+          <span id="viewer-badge" class="format-badge">STL</span>
+          <div>
+            <h2 id="viewer-filename">3D Model</h2>
+            <div id="viewer-subtitle" class="viewer-subtitle"></div>
+          </div>
+        </div>
+        <div class="viewer-header-actions">
+          <button id="btn-viewer-fav" class="icon-btn" aria-label="Favorite">☆</button>
+          <button id="btn-viewer-capture" class="btn-secondary" data-i18n="viewer_capture">📷 Capturer la miniature</button>
+          <button id="btn-viewer-reveal" class="btn-secondary" data-i18n="viewer_reveal">📂 Ouvrir dans l'Explorateur</button>
+          <button id="btn-viewer-close" class="icon-btn" aria-label="Close">✕</button>
+        </div>
+      </div>
+
+      <div class="viewer-body">
+        <div class="viewer-stage">
+          <canvas id="studio-canvas" class="studio-canvas"></canvas>
+          <div id="viewer-loading" class="viewer-overlay-msg" hidden data-i18n="viewer_loading">Chargement de la géométrie 3D…</div>
+          <div id="viewer-fallback" class="viewer-overlay-msg" hidden></div>
+
+          <div class="viewer-hud-top">
+            <div class="hud-group" role="group" aria-label="Camera views">
+              <button class="hud-btn" data-cam="iso" data-i18n="viewer_cam_iso">Iso</button>
+              <button class="hud-btn" data-cam="front" data-i18n="viewer_cam_front">Face</button>
+              <button class="hud-btn" data-cam="top" data-i18n="viewer_cam_top">Dessus</button>
+              <button class="hud-btn" data-cam="right" data-i18n="viewer_cam_right">Droite</button>
+              <button class="hud-btn" data-cam="fit" data-i18n="viewer_cam_fit">Recadrer</button>
+            </div>
+            <div class="hud-group" role="group" aria-label="Display">
+              <button id="btn-3d-wireframe" class="hud-btn" aria-pressed="false" data-i18n="viewer_wireframe">Filaire</button>
+              <button id="btn-3d-xray" class="hud-btn" aria-pressed="false" data-i18n="viewer_xray">Rayons X</button>
+              <button id="btn-3d-grid" class="hud-btn active" aria-pressed="true" data-i18n="viewer_grid">Grille &amp; Cotes</button>
+              <button id="btn-3d-turntable" class="hud-btn" aria-pressed="false" data-i18n="viewer_turntable">Rotation</button>
+            </div>
+          </div>
+
+          <div class="viewer-hud-bottom">
+            <div class="hud-group">
+              <label for="viewer-material" class="hud-label" data-i18n="viewer_material">Matériau</label>
+              <select id="viewer-material" class="hud-select" aria-label="Material">
+                <option value="original" data-i18n="mat_original">Couleurs d'origine</option>
+                <option value="titanium" data-i18n="mat_titanium">Titane Studio</option>
+                <option value="ceramic" data-i18n="mat_ceramic">Céramique Blanche</option>
+                <option value="gold" data-i18n="mat_gold">Or CAO</option>
+                <option value="emerald" data-i18n="mat_emerald">Émeraude</option>
+              </select>
+            </div>
+            <div class="hud-group section-cut-group">
+              <label for="section-axis" class="hud-label" data-i18n="viewer_section">Coupe</label>
+              <select id="section-axis" class="hud-select" aria-label="Section axis">
+                <option value="off" data-i18n="sec_off">Désactivée</option>
+                <option value="x" data-i18n="sec_x">Axe X</option>
+                <option value="y" data-i18n="sec_y">Axe Y</option>
+                <option value="z" data-i18n="sec_z">Axe Z</option>
+              </select>
+              <input id="section-slider" type="range" min="-50" max="50" value="50" aria-label="Section position" disabled />
+            </div>
+            <div id="viewer-dim-pill" class="dim-pill">—</div>
+          </div>
+        </div>
+
+        <aside class="viewer-inspector">
+          <div class="inspector-section">
+            <h3 data-i18n="insp_metrics">Métriques géométriques</h3>
+            <div id="inspector-metrics" class="metrics-grid"></div>
+          </div>
+
+          <div class="inspector-section">
+            <h3 data-i18n="insp_org">Classement &amp; Organisation</h3>
+            <label class="field-label" for="insp-theme" data-i18n="insp_theme_label">Thème (verrouillé après modification)</label>
+            <select id="insp-theme" class="input-ctrl"></select>
+
+            <label class="field-label" for="insp-project" data-i18n="insp_project_label">Projet</label>
+            <input id="insp-project" type="text" class="input-ctrl" />
+
+            <label class="field-label" for="insp-notes" data-i18n="insp_notes_label">Notes personnelles</label>
+            <textarea id="insp-notes" class="input-ctrl" rows="2" data-i18n-placeholder="insp_notes_ph" placeholder="Paramètres d'impression, révision, tolérances..."></textarea>
+
+            <button id="btn-insp-save" class="btn-primary full-width" data-i18n="insp_save">Enregistrer les modifications</button>
+          </div>
+
+          <div class="inspector-section">
+            <h3 data-i18n="insp_tags">Tags</h3>
+            <div id="inspector-tags" class="tags-wrap"></div>
+            <div class="inline-form">
+              <input id="insp-new-tag" type="text" class="input-ctrl" data-i18n-placeholder="insp_new_tag_ph" placeholder="Ajouter un tag..." aria-label="New tag" />
+              <button id="btn-insp-add-tag" class="btn-secondary" data-i18n="insp_add_tag">Ajouter</button>
+            </div>
+          </div>
+
+          <div class="inspector-section">
+            <h3 data-i18n="insp_location">Emplacement &amp; Détails</h3>
+            <div id="inspector-extra" class="extra-meta-list"></div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- Multi-Drive Scanner Modal -->
+  <div id="scan-modal" class="modal-overlay" data-zone="scan-modal" hidden role="dialog" aria-modal="true" aria-label="Scan drives">
+    <div class="dialog-card dialog-lg">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="scan_title">Scanner vos disques durs &amp; dossiers 3D</h2>
+          <p class="muted" data-i18n="scan_sub">Détection automatique : Draco (.drc), STL, STEP, IGES, 3MF, GLB, OBJ, PLY, FBX, VOX, FreeCAD, Blender, G-Code…</p>
+        </div>
+        <button id="btn-scan-close" class="icon-btn" aria-label="Close scan">✕</button>
+      </div>
+
+      <div class="dialog-body">
+        <div class="scan-quick-cta">
+          <button id="btn-scan-all-drives" class="btn-primary" data-i18n="scan_all_btn">⚡ Scanner tous les disques du PC</button>
+          <label class="check-inline">
+            <input type="checkbox" id="chk-force-reindex" />
+            <span data-i18n="scan_force">Forcer la ré-analyse complète</span>
+          </label>
+        </div>
+
+        <h3 class="sub-heading" data-i18n="scan_drives_heading">Disques détectés sur le PC</h3>
+        <div id="scan-drives-grid" class="drives-grid"></div>
+
+        <h3 class="sub-heading" data-i18n="scan_folder_heading">Ou parcourir un dossier spécifique</h3>
+        <div class="folder-browser">
+          <div class="folder-browser-bar">
+            <input id="scan-custom-path" type="text" class="input-ctrl" data-i18n-placeholder="scan_path_ph" placeholder="Ex: D:\Projets_3D ou sélectionnez ci-dessous" aria-label="Folder path" />
+            <button id="btn-browse-up" class="btn-secondary" data-i18n="scan_parent">↑ Parent</button>
+            <button id="btn-scan-selected" class="btn-primary" data-i18n="scan_start">Lancer le scan</button>
+          </div>
+          <div id="folder-browser-list" class="folder-list"></div>
+        </div>
+
+        <div id="scan-progress-box" class="scan-progress-box" hidden>
+          <div class="progress-head">
+            <strong id="scan-status-label"></strong>
+            <button id="btn-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+          </div>
+          <div class="progress-bar-track"><div id="scan-progress-fill" class="progress-bar-fill"></div></div>
+          <div id="scan-telemetry" class="scan-telemetry"></div>
+          <div id="scan-recent-list" class="scan-recent"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-Classification Rules Modal -->
+  <div id="rules-modal" class="modal-overlay" data-zone="rules-modal" hidden role="dialog" aria-modal="true" aria-label="Rules">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <h2 data-i18n="rules_title">Règles de rangement automatique</h2>
+        <button id="btn-rules-close" class="icon-btn" aria-label="Close rules">✕</button>
+      </div>
+      <div class="dialog-body">
+        <div class="rules-form">
+          <select id="rule-type" class="input-ctrl" aria-label="Rule type">
+            <option value="keyword" data-i18n="rule_type_keyword">Mot-clé (nom / chemin)</option>
+            <option value="folder" data-i18n="rule_type_folder">Dossier contenant</option>
+            <option value="ext" data-i18n="rule_type_ext">Extension (.step, .drc...)</option>
+          </select>
+          <input id="rule-pattern" type="text" class="input-ctrl" data-i18n-placeholder="rule_pattern_ph" placeholder="Mot-clé ou dossier..." aria-label="Rule pattern" />
+          <select id="rule-theme" class="input-ctrl" aria-label="Target theme"></select>
+          <button id="btn-rule-add" class="btn-primary" data-i18n="rule_add">+ Ajouter</button>
+        </div>
+        <div id="rules-list" class="rules-list"></div>
+        <div class="dialog-footer-bar">
+          <button id="btn-reclassify-all" class="btn-secondary" data-i18n="rule_reclassify">↻ Ré-appliquer sur les modèles non verrouillés</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Safe Non-Destructive Organizer Modal -->
+  <div id="organize-modal" class="modal-overlay" data-zone="organize-modal" hidden role="dialog" aria-modal="true" aria-label="Organize copy">
+    <div class="dialog-card">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="org_title">Ranger / Exporter une copie sécurisée</h2>
+          <p class="muted" data-i18n="org_sub">Vos fichiers d'origine ne sont jamais déplacés ni modifiés. Copie organisée en Thème/Projet/Fichier.</p>
+        </div>
+        <button id="btn-organize-close" class="icon-btn" aria-label="Close organizer">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field-label" for="org-target-path" data-i18n="org_target_label">Dossier de destination</label>
+        <div class="inline-form">
+          <input id="org-target-path" type="text" class="input-ctrl" data-i18n-placeholder="org_target_ph" placeholder="C:\Bibliotheque_3D_Rangee" />
+          <button id="btn-org-preview" class="btn-secondary" data-i18n="org_preview">Aperçu (Dry-Run)</button>
+          <button id="btn-org-execute" class="btn-primary" disabled data-i18n="org_execute">Copier les fichiers</button>
+        </div>
+        <div id="org-preview-list" class="org-preview-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Collection Modal -->
+  <div id="collection-modal" class="modal-overlay" data-zone="collection-modal" hidden role="dialog" aria-modal="true" aria-label="New collection">
+    <div class="dialog-card dialog-sm">
+      <div class="dialog-header">
+        <h2 data-i18n="col_title">Nouvelle collection</h2>
+        <button id="btn-col-close" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field-label" for="col-name-input" data-i18n="col_name_label">Nom de la collection</label>
+        <input id="col-name-input" type="text" class="input-ctrl" data-i18n-placeholder="col_name_ph" placeholder="Ex: Impression Prioritaire" />
+        <label class="field-label" for="col-color-input" data-i18n="col_color_label">Couleur</label>
+        <input id="col-color-input" type="color" class="color-input" value="#10b981" />
+        <div class="dialog-footer-bar">
+          <button id="btn-col-save" class="btn-primary full-width" data-i18n="col_create">Créer la collection</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

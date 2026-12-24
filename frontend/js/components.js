@@ -1,0 +1,291 @@
+/** Visual UI rendering helpers for PolyVault 3D (EN/FR i18n-aware) */
+
+import { formatBytesLocale, getLang, t, translateProject, translateTheme } from "./i18n.js";
+
+export function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function formatBytes(bytes) {
+  return formatBytesLocale(bytes, getLang());
+}
+
+export function formatDims(m) {
+  if (!m.dim_x && !m.dim_y && !m.dim_z) return "—";
+  return `${Math.round(m.dim_x)}×${Math.round(m.dim_y)}×${Math.round(m.dim_z)} mm`;
+}
+
+export function formatNumber(n) {
+  const locale = getLang() === "en" ? "en-US" : "fr-FR";
+  return Number(n || 0).toLocaleString(locale);
+}
+
+export function renderModelCard(m, selectedSet, thumbBust) {
+  const isSel = selectedSet.has(m.id);
+  const favClass = m.favorite ? "is-fav" : "";
+  const favChar = m.favorite ? "★" : "☆";
+  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  const dims = formatDims(m);
+  const faces = m.is_point_cloud
+    ? `${formatNumber(m.vertex_count)} pts`
+    : m.face_count > 0
+      ? `${formatNumber(m.face_count)} tris`
+      : formatBytes(m.size_bytes);
+
+  const dispProject = translateProject(m.project_name);
+  const dispTheme = translateTheme(m.theme);
+
+  return `
+    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}">
+      <div class="card-thumb-wrap">
+        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" />
+        <div class="card-top-overlay">
+          <div style="display:flex;align-items:center;gap:6px;">
+            <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
+            <span class="format-badge" style="background:${escapeHtml(m.badge_color)}">${escapeHtml(m.format_label)}</span>
+          </div>
+          <button class="card-fav-btn ${favClass}" data-fav-id="${m.id}" title="${escapeHtml(t("nav_favorites"))}" aria-label="${escapeHtml(m.filename)}">${favChar}</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="card-title" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</div>
+        <div class="card-meta-row">
+          <span>${escapeHtml(dispProject)}</span>
+          <span>${escapeHtml(faces)}</span>
+        </div>
+        <div class="card-meta-row">
+          <span class="card-theme-pill">
+            <span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span>
+            <span>${escapeHtml(dispTheme)}</span>
+          </span>
+          <span>${escapeHtml(dims)}</span>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+export function renderModelListRow(m, selectedSet, thumbBust) {
+  const isSel = selectedSet.has(m.id);
+  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  return `
+    <div class="list-row ${isSel ? "selected" : ""}" data-model-id="${m.id}">
+      <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
+      <img class="list-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" />
+      <div style="min-width:0;">
+        <div class="card-title">${escapeHtml(m.filename)}</div>
+        <div class="mono-path" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(translateProject(m.project_name))}</div>
+      </div>
+      <span class="format-badge" style="background:${escapeHtml(m.badge_color)};justify-self:start;">${escapeHtml(m.format_label)}</span>
+      <span class="card-theme-pill hide-mobile"><span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span>${escapeHtml(translateTheme(m.theme))}</span>
+      <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);">${escapeHtml(formatDims(m))}</span>
+      <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);text-align:right;">${escapeHtml(formatBytes(m.size_bytes))}</span>
+    </div>
+  `;
+}
+
+export function renderDashboard(dash, drives, selectedSet, thumbBust) {
+  const maxTheme = Math.max(1, ...(dash.themes || []).map((x) => x.count));
+  const themeBars = (dash.themes || [])
+    .map(
+      (th) => `
+      <div class="bar-row" data-jump-theme="${escapeHtml(th.theme)}">
+        <div class="bar-row-head">
+          <span><span class="theme-dot" style="display:inline-block;margin-right:6px;background:${escapeHtml(th.color)}"></span>${escapeHtml(translateTheme(th.theme))}</span>
+          <strong>${th.count}</strong>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.round((th.count / maxTheme) * 100)}%;background:${escapeHtml(th.color)}"></div></div>
+      </div>`
+    )
+    .join("");
+
+  const driveCards = (drives || [])
+    .map((d) => {
+      const pct = d.total_bytes > 0 ? Math.round((d.used_bytes / d.total_bytes) * 100) : 0;
+      const indexed = (dash.drives || []).find((x) => x.drive.toUpperCase() === d.drive.toUpperCase());
+      const modelCount = indexed ? indexed.count : 0;
+      const subText = d.accessible
+        ? t("drive_free_of", { free: formatBytes(d.free_bytes), total: formatBytes(d.total_bytes) })
+        : t("drive_detected", { fs: d.fstype });
+      return `
+        <div class="drive-card" data-jump-drive="${escapeHtml(d.drive)}" style="cursor:pointer;">
+          <div class="drive-card-top">
+            <span>💾 ${escapeHtml(t("drive_prefix"))} ${escapeHtml(d.drive)}</span>
+            <span class="nav-count">${modelCount} 3D</span>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(subText)}</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:var(--accent)"></div></div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const fmtBadges = (dash.formats || [])
+    .map(
+      (f) => `
+      <button class="format-chip-btn" data-jump-format="${escapeHtml(f.ext)}">
+        <span class="theme-dot" style="background:${escapeHtml(f.badge_color)}"></span>
+        <span>${escapeHtml(f.label)}</span>
+        <strong>${f.count}</strong>
+      </button>`
+    )
+    .join("");
+
+  const recentCards = (dash.recent_models || []).map((m) => renderModelCard(m, selectedSet, thumbBust)).join("");
+
+  return `
+    <div class="section-header">
+      <div>
+        <h1>${escapeHtml(t("dash_title"))}</h1>
+        <p class="muted">${escapeHtml(t("dash_sub"))}</p>
+      </div>
+      <button id="btn-dash-scan" class="btn-primary">${escapeHtml(t("dash_scan_cta"))}</button>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(t("kpi_models"))}</div>
+        <div class="kpi-value">${formatNumber(dash.total_models)}</div>
+        <div class="kpi-sub">${escapeHtml(t("kpi_models_sub", { n: (dash.formats || []).length }))}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(t("kpi_projects"))}</div>
+        <div class="kpi-value">${formatNumber(dash.projects_count)}</div>
+        <div class="kpi-sub">${escapeHtml(t("kpi_projects_sub"))}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(t("kpi_volume"))}</div>
+        <div class="kpi-value">${formatBytes(dash.total_size_bytes)}</div>
+        <div class="kpi-sub">${escapeHtml(t("kpi_volume_sub", { n: formatNumber(dash.total_faces) }))}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(t("kpi_dups"))}</div>
+        <div class="kpi-value" style="color:${dash.duplicates_count > 0 ? "var(--warn)" : "var(--success)"}">${formatBytes(dash.wasted_bytes)}</div>
+        <div class="kpi-sub">${escapeHtml(t("kpi_dups_sub", { n: dash.duplicates_count }))}</div>
+      </div>
+    </div>
+
+    <div class="dashboard-split">
+      <section class="panel-card">
+        <h2>${escapeHtml(t("dash_theme_chart"))}</h2>
+        ${themeBars || `<p class="muted">${escapeHtml(t("dash_empty"))}</p>`}
+      </section>
+      <section class="panel-card">
+        <h2>${escapeHtml(t("dash_drives_formats"))}</h2>
+        <div class="drives-grid" style="margin-bottom:14px;">${driveCards}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">${fmtBadges}</div>
+      </section>
+    </div>
+
+    <div class="section-header">
+      <h2 style="margin:0;font-size:17px;">${escapeHtml(t("dash_recent"))}</h2>
+      <button class="btn-secondary" data-switch-view="models">${escapeHtml(t("dash_see_all"))}</button>
+    </div>
+    <div class="models-grid">${recentCards}</div>
+  `;
+}
+
+export function renderProjectsView(projects, thumbBust) {
+  const cards = projects
+    .map((p) => {
+      const cells = [];
+      for (let i = 0; i < 4; i++) {
+        const mid = p.preview_model_ids[i];
+        if (mid) {
+          cells.push(`<img src="/api/models/${mid}/thumbnail?v=${thumbBust.get(mid) || 1}" alt="" loading="lazy" />`);
+        } else {
+          cells.push(`<div class="project-mosaic-placeholder"></div>`);
+        }
+      }
+      const fmts = p.formats.map((f) => `<span class="tag-chip">${escapeHtml(f)}</span>`).join("");
+      return `
+        <article class="project-card" data-open-project="${escapeHtml(p.project_name)}">
+          <div class="project-mosaic">${cells.join("")}</div>
+          <div class="project-card-body">
+            <div class="card-title">${escapeHtml(translateProject(p.project_name))}</div>
+            <div class="card-meta-row" style="margin-top:4px;">
+              <span>${escapeHtml(t("project_files_count", { n: p.model_count }))}</span>
+              <span>${formatBytes(p.total_size_bytes)}</span>
+            </div>
+            <div class="card-theme-pill" style="margin-top:6px;">
+              <span class="theme-dot" style="background:${escapeHtml(p.theme_color)}"></span>
+              <span>${escapeHtml(translateTheme(p.dominant_theme))}</span>
+            </div>
+            <div class="project-formats">${fmts}</div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="section-header">
+      <div>
+        <h1>${escapeHtml(t("projects_title", { n: projects.length }))}</h1>
+        <p class="muted">${escapeHtml(t("projects_sub"))}</p>
+      </div>
+    </div>
+    <div class="projects-grid">${cards || `<p class="muted">${escapeHtml(t("projects_empty"))}</p>`}</div>
+  `;
+}
+
+export function renderDuplicatesView(dups) {
+  if (!dups.groups || dups.groups.length === 0) {
+    return `
+      <div class="section-header">
+        <div>
+          <h1>${escapeHtml(t("dups_empty_title"))}</h1>
+          <p class="muted">${escapeHtml(t("dups_empty_sub"))}</p>
+        </div>
+      </div>
+    `;
+  }
+
+  const groupsHtml = dups.groups
+    .map(
+      (g) => `
+      <div class="dup-group-card">
+        <div class="section-header" style="margin-bottom:8px;">
+          <div>
+            <strong>${escapeHtml(g.items[0].filename)}</strong>
+            <span class="muted"> — ${escapeHtml(
+              t("dups_copies_info", {
+                count: g.count,
+                size: formatBytes(g.size_bytes),
+                wasted: formatBytes(g.wasted_bytes),
+              })
+            )}</span>
+          </div>
+          <span class="tag-chip">BLAKE2b ${escapeHtml(g.hash.slice(0, 10))}</span>
+        </div>
+        ${g.items
+          .map(
+            (it) => `
+          <div class="dup-item-row">
+            <div class="mono-path">${escapeHtml(it.path)}</div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn-secondary" data-model-id="${it.id}">${escapeHtml(t("btn_view_3d"))}</button>
+              <button class="btn-secondary" data-reveal-id="${it.id}">${escapeHtml(t("btn_explorer_short"))}</button>
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>`
+    )
+    .join("");
+
+  return `
+    <div class="section-header">
+      <div>
+        <h1>${escapeHtml(t("dups_title", { n: dups.total_groups }))}</h1>
+        <p class="muted">${escapeHtml(t("dups_wasted_label"))} <strong style="color:var(--warn)">${formatBytes(dups.total_wasted_bytes)}</strong>.</p>
+      </div>
+    </div>
+    ${groupsHtml}
+  `;
+}

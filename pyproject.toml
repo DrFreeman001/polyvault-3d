@@ -1,0 +1,54 @@
+[project]
+name = "polyvault-3d"
+version = "1.0.0"
+description = "Universal multi-drive 3D model library, automatic organizer & interactive WebGL2 Studio (EN/FR)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+keywords = ["3d", "stl", "step", "draco", "3mf", "cad", "opencascade", "threejs", "asset-manager", "3d-printing"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Topic :: Multimedia :: Graphics :: Viewers",
+]
+dependencies = [
+    "numpy>=2.0",
+    "pillow>=10.0",
+    "psutil>=6.0",
+    "trimesh>=4.4",
+    "lxml>=5.0",
+    "scipy>=1.13",
+    "manifold3d>=3.0",
+    "mapbox_earcut>=1.0",
+    "networkx>=3.2",
+    "DracoPy>=1.4",
+    "cadquery-ocp-novtk>=7.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.9",
+    "playwright>=1.50",
+]
+
+[project.scripts]
+polyvault = "polyvault:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py314"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
