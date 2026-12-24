@@ -133,7 +133,13 @@
           </button>
         </div>
       </header>
-      <div id="live-scan-banner" class="live-scan-banner" hidden></div>
+      <div id="live-scan-banner" class="live-scan-banner" hidden>
+        <span id="live-scan-banner-text"></span>
+        <div class="live-scan-banner-actions">
+          <button id="btn-banner-scan-details" class="btn-secondary" data-i18n="scan_banner_details">Détails</button>
+          <button id="btn-banner-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+        </div>
+      </div>
 
       <div id="active-filters-bar" class="filters-bar" hidden></div>
       <main id="main-gallery" class="main-gallery" data-zone="main-gallery"></main>

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import io
+import time
 from pathlib import Path
 
+import pytest
 import trimesh
 from PIL import Image
 
+import backend.scanner as scanner_mod
 from backend.ai_classifier import AI_PROVIDERS, classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.database import LibraryDatabase
 from backend.parsers import parse_3d_file
@@ -138,3 +141,56 @@ def test_multiview_sheet_and_ai_shape_classifier(tmp_path: Path) -> None:
     assert res["shape_en"] and res["shape_fr"]
     assert res["theme"]
     assert len(res["tags"]) >= 1
+
+
+def test_engaged_scan_cancel_aborts_fast_and_allows_rescan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "slow_nas_share"
+    sample_bytes = trimesh.creation.box((20.0, 20.0, 20.0)).export(file_type="stl")
+    assert isinstance(sample_bytes, bytes)
+    for i in range(30):
+        sub = root / f"folder_{i:02d}"
+        sub.mkdir(parents=True)
+        (sub / f"part_{i:02d}.stl").write_bytes(sample_bytes)
+
+    orig_valid = scanner_mod.is_valid_3d_file
+
+    def slow_valid(p: Path) -> bool:
+        time.sleep(0.08)
+        return orig_valid(p)
+
+    monkeypatch.setattr(scanner_mod, "is_valid_3d_file", slow_valid)
+
+    data_dir = tmp_path / "data"
+    db = LibraryDatabase(data_dir / "polyvault.db")
+    db.set_storage_override(str(root), "nas", "Slow SMB NAS")
+    scanner = ScanManager(db=db, data_dir=data_dir)
+
+    try:
+        scanner.start_scan([str(root)])
+        deadline = time.time() + 2.0
+        while time.time() < deadline and scanner.get_status()["status"] != "scanning":
+            time.sleep(0.01)
+
+        t0 = time.time()
+        cancel_snap = scanner.cancel()
+        assert cancel_snap["status"] in ("cancelling", "cancelled")
+
+        cancel_deadline = time.time() + 1.0
+        while time.time() < cancel_deadline and scanner.get_status()["status"] != "cancelled":
+            time.sleep(0.02)
+
+        final_snap = scanner.get_status()
+        assert final_snap["status"] == "cancelled"
+        assert (time.time() - t0) < 1.0
+
+        # Ensure a subsequent scan works cleanly after cancellation
+        monkeypatch.setattr(scanner_mod, "is_valid_3d_file", orig_valid)
+        res2 = scanner.scan_sync([str(root)])
+        assert res2["status"] == "completed"
+        assert res2["matched_3d"] == 30
+    finally:
+        if scanner._thread is not None and scanner._thread.is_alive():
+            scanner._thread.join(timeout=2.0)
+        db.close()

@@ -382,6 +382,11 @@ html, body {
   cursor: pointer;
 }
 
+.btn-danger-sm:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .icon-btn {
   min-width: 36px;
   min-height: 36px;
@@ -417,6 +422,18 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.live-scan-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.live-scan-banner-actions .btn-secondary {
+  padding: 4px 10px;
+  font-size: 12px;
 }
 
 .scan-active-drive-row {

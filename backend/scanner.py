@@ -12,7 +12,7 @@ import string
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -260,8 +260,10 @@ def browse_directory(path_str: str | None) -> dict[str, Any]:
     }
 
 
-def _compute_partial_prehash(path: Path, size: int) -> str | None:
+def _compute_partial_prehash(path: Path, size: int, cancel_event: threading.Event | None = None) -> str | None:
     """Stage-2 fast SMB-friendly pre-hash (64KB head + 64KB middle + 64KB tail + size)."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     try:
         h = hashlib.blake2b(digest_size=16)
         h.update(str(size).encode("ascii"))
@@ -271,8 +273,12 @@ def _compute_partial_prehash(path: Path, size: int) -> str | None:
                 h.update(fh.read())
             else:
                 h.update(fh.read(chunk_sz))
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 fh.seek(size // 2 - chunk_sz // 2)
                 h.update(fh.read(chunk_sz))
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 fh.seek(max(0, size - chunk_sz))
                 h.update(fh.read(chunk_sz))
         return h.hexdigest()
@@ -280,12 +286,16 @@ def _compute_partial_prehash(path: Path, size: int) -> str | None:
         return None
 
 
-def _compute_file_blake2b_full(path: Path) -> str | None:
+def _compute_file_blake2b_full(path: Path, cancel_event: threading.Event | None = None) -> str | None:
     """Stage-3 full cryptographic BLAKE2b-256 hash using 1 MB SMB3-optimized sequential buffer."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
     try:
         h = hashlib.blake2b(digest_size=32)
         with path.open("rb") as fh:
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 chunk = fh.read(1048576)
                 if not chunk:
                     break
@@ -356,13 +366,19 @@ class ScanManager:
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             snap = dict(self._state)
-            if snap["status"] == "scanning" and snap["started_at"] > 0:
+            if snap["status"] in ("scanning", "cancelling") and snap["started_at"] > 0:
                 snap["elapsed_sec"] = round(max(0.0, time.time() - snap["started_at"]), 1)
             snap["per_drive"] = [dict(d) for d in self._state["per_drive"]]
             return snap
 
     def cancel(self) -> dict[str, Any]:
         self._cancel_event.set()
+        with self._lock:
+            if self._state["status"] == "scanning":
+                self._state["status"] = "cancelling"
+                for d in self._state["per_drive"]:
+                    if d.get("status") in ("queued", "scanning"):
+                        d["status"] = "cancelled"
         return self.get_status()
 
     def start_scan(
@@ -372,9 +388,16 @@ class ScanManager:
         extra_exclusions: list[str] | None = None,
         hydrate_cloud: bool = False,
     ) -> dict[str, Any]:
+        prev_thread = self._thread
+        if prev_thread is not None and prev_thread.is_alive() and self._state.get("status") == "cancelling":
+            prev_thread.join(timeout=1.5)
         with self._lock:
-            if self._state["status"] == "scanning":
-                return self.get_status()
+            if (
+                self._state["status"] in ("scanning", "cancelling")
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                return dict(self._state)
             self._cancel_event.clear()
             self._init_scan_state(paths)
             self._thread = threading.Thread(
@@ -445,6 +468,8 @@ class ScanManager:
             local_cands: list[tuple[Path, Path, int, int, bool, bool]] = []
             f_cnt = 0
             e_cnt = 0
+            if self._cancel_event.is_set():
+                return sub_dirs, local_cands, f_cnt, e_cnt
             try:
                 with os.scandir(cur_dir) as it:
                     for entry in it:
@@ -478,6 +503,8 @@ class ScanManager:
                                 ):
                                     local_cands.append((fpath, root_path, sz, mtime_ns, True, False))
                                     continue
+                                if self._cancel_event.is_set():
+                                    break
                                 is_stub = _is_cloud_placeholder(st)
                                 if is_stub or is_valid_3d_file(fpath):
                                     local_cands.append((fpath, root_path, sz, mtime_ns, False, is_stub))
@@ -487,17 +514,35 @@ class ScanManager:
                 e_cnt += 1
             return sub_dirs, local_cands, f_cnt, e_cnt
 
-        with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
-            while pending_dirs and not self._cancel_event.is_set():
-                batch = pending_dirs[: max_workers * 4]
-                pending_dirs = pending_dirs[max_workers * 4 :]
-                for sub_dirs, local_cands, f_cnt, e_cnt in pool.map(scan_one_dir, batch):
+        pool = ThreadPoolExecutor(max_workers=max(1, max_workers))
+        try:
+            in_flight: set[Future[Any]] = set()
+            batch_limit = max(2, max_workers * 2)
+            while (pending_dirs or in_flight) and not self._cancel_event.is_set():
+                while pending_dirs and len(in_flight) < batch_limit and not self._cancel_event.is_set():
+                    nxt = pending_dirs.pop(0)
+                    in_flight.add(pool.submit(scan_one_dir, nxt))
+                if not in_flight:
+                    break
+                done, in_flight = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    if self._cancel_event.is_set():
+                        break
+                    try:
+                        sub_dirs, local_cands, f_cnt, e_cnt = fut.result()
+                    except Exception:
+                        sub_dirs, local_cands, f_cnt, e_cnt = [], [], 0, 1
                     with lock:
                         scanned_dirs += 1
                         scanned_files += f_cnt
                         errors_count += e_cnt
                         candidates.extend(local_cands)
                         pending_dirs.extend(sub_dirs)
+            if self._cancel_event.is_set():
+                for fut in in_flight:
+                    fut.cancel()
+        finally:
+            pool.shutdown(wait=not self._cancel_event.is_set(), cancel_futures=True)
 
         return candidates, scanned_dirs, scanned_files, errors_count
 
@@ -550,6 +595,7 @@ class ScanManager:
 
             drv_elapsed = round(max(0.0, time.time() - drv_start), 2)
             elapsed = max(time.time() - started, 0.01)
+            drv_status = "cancelled" if self._cancel_event.is_set() else "completed"
             with self._lock:
                 self._state["scanned_dirs"] = total_dirs
                 self._state["scanned_files"] = total_files
@@ -558,48 +604,59 @@ class ScanManager:
                 self._state["files_per_sec"] = round(total_files / elapsed, 1)
                 if idx < len(self._state["per_drive"]):
                     self._state["per_drive"][idx].update({
-                        "status": "completed",
+                        "status": drv_status,
                         "scanned_files": f_cnt,
                         "matched_3d": len(cands),
                         "elapsed_sec": drv_elapsed,
                     })
+            if self._cancel_event.is_set():
+                break
 
         # 3-Stage Cryptographic Duplicate Hashing (Size -> 3x64KB Pre-hash -> Full 1MB-chunked BLAKE2b-256)
-        size_counts: Counter[int] = self.db.get_all_size_counts()
-        seen_paths = set(existing_idx.keys())
-        for fpath, _, sz, _, _, _, _ in all_candidates:
-            if str(fpath) not in seen_paths and sz > 0:
-                size_counts[sz] += 1
-        colliding_sizes = {sz for sz, cnt in size_counts.items() if cnt >= 2}
-
-        # Collect all paths sharing a colliding size (new + pre-existing unhashed DB rows)
-        prehash_groups: dict[str, list[tuple[Path, int | None]]] = {}
-        for old_id, old_path_str in self.db.get_paths_by_sizes(colliding_sizes):
-            op = Path(old_path_str)
-            if op.is_file():
-                ph = _compute_partial_prehash(op, op.stat().st_size)
-                if ph:
-                    prehash_groups.setdefault(ph, []).append((op, old_id))
-
-        cand_prehashes: dict[str, str] = {}
-        for fpath, _, sz, _, _, is_stub, _ in all_candidates:
-            if sz in colliding_sizes and (not is_stub or hydrate_cloud):
-                ph = _compute_partial_prehash(fpath, sz)
-                if ph:
-                    cand_prehashes[str(fpath)] = ph
-                    prehash_groups.setdefault(ph, []).append((fpath, None))
-
-        # Only run Stage-3 full BLAKE2b-256 hash when >= 2 files share BOTH exact size AND Stage-2 pre-hash!
         full_hashes: dict[str, str] = {}
-        for ph, entries in prehash_groups.items():
-            if len(entries) < 2:
-                continue
-            for p_obj, old_id in entries:
-                fh_digest = _compute_file_blake2b_full(p_obj)
-                if fh_digest:
-                    full_hashes[str(p_obj)] = fh_digest
-                    if old_id is not None:
-                        self.db.set_content_hash(old_id, fh_digest)
+        if not self._cancel_event.is_set():
+            size_counts: Counter[int] = self.db.get_all_size_counts()
+            seen_paths = set(existing_idx.keys())
+            for fpath, _, sz, _, _, _, _ in all_candidates:
+                if str(fpath) not in seen_paths and sz > 0:
+                    size_counts[sz] += 1
+            colliding_sizes = {sz for sz, cnt in size_counts.items() if cnt >= 2}
+
+            # Collect all paths sharing a colliding size (new + pre-existing unhashed DB rows)
+            prehash_groups: dict[str, list[tuple[Path, int | None]]] = {}
+            for old_id, old_path_str in self.db.get_paths_by_sizes(colliding_sizes):
+                if self._cancel_event.is_set():
+                    break
+                op = Path(old_path_str)
+                if op.is_file():
+                    ph = _compute_partial_prehash(op, op.stat().st_size, cancel_event=self._cancel_event)
+                    if ph:
+                        prehash_groups.setdefault(ph, []).append((op, old_id))
+
+            cand_prehashes: dict[str, str] = {}
+            for fpath, _, sz, _, _, is_stub, _ in all_candidates:
+                if self._cancel_event.is_set():
+                    break
+                if sz in colliding_sizes and (not is_stub or hydrate_cloud):
+                    ph = _compute_partial_prehash(fpath, sz, cancel_event=self._cancel_event)
+                    if ph:
+                        cand_prehashes[str(fpath)] = ph
+                        prehash_groups.setdefault(ph, []).append((fpath, None))
+
+            # Only run Stage-3 full BLAKE2b-256 hash when >= 2 files share BOTH exact size AND Stage-2 pre-hash!
+            for ph, entries in prehash_groups.items():
+                if self._cancel_event.is_set():
+                    break
+                if len(entries) < 2:
+                    continue
+                for p_obj, old_id in entries:
+                    if self._cancel_event.is_set():
+                        break
+                    fh_digest = _compute_file_blake2b_full(p_obj, cancel_event=self._cancel_event)
+                    if fh_digest:
+                        full_hashes[str(p_obj)] = fh_digest
+                        if old_id is not None:
+                            self.db.set_content_hash(old_id, fh_digest)
 
         indexed_new = 0
         updated = 0
@@ -683,7 +740,8 @@ class ScanManager:
                     "recent_discoveries": list(recent_disc),
                 })
 
-        self.db.recompute_duplicates()
+        if not self._cancel_event.is_set() or indexed_new > 0 or updated > 0:
+            self.db.recompute_duplicates()
         finished = time.time()
         final_status = "cancelled" if self._cancel_event.is_set() else "completed"
         self.db.record_scan_history(paths, started, finished, len(all_candidates), indexed_new, skipped_unchanged, final_status)

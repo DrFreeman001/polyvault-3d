@@ -139,6 +139,8 @@ def run_browser_verification() -> None:
             page.goto(f"{base_url}/#view=dashboard&lang=fr", wait_until="networkidle")
             _assert_no_horizontal_overflow(page, "Desktop initial")
             assert page.locator("#batch-bar").is_hidden(), "Batch bar should be hidden when 0 models selected"
+            assert page.locator("#btn-banner-scan-cancel").count() == 1, "Live scan banner must include Cancel button"
+            assert page.locator("#btn-banner-scan-details").count() == 1, "Live scan banner must include Details button"
 
             # Open Scan Modal and scan showcase folder
             page.locator("#btn-open-scan").click()

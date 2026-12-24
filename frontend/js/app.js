@@ -536,6 +536,19 @@ async function openScanModal() {
     .join("");
 
   await loadFolderBrowser("");
+
+  try {
+    const st = await api.getScanStatus();
+    if (st.status === "scanning" || st.status === "cancelling") {
+      document.getElementById("scan-progress-box").hidden = false;
+      document.getElementById("scan-status-label").textContent =
+        st.status === "cancelling" ? t("scan_cancelling") : t("scan_running");
+      setCancelButtonsState(st.status === "cancelling");
+      if (!state.scanTimer) pollScanStatus();
+    }
+  } catch {
+    // ignore
+  }
 }
 
 async function openAiModal() {
@@ -570,9 +583,30 @@ async function loadFolderBrowser(path) {
       .join("") || `<div class="muted" style="padding:10px;">${escapeHtml(t("scan_no_subdir"))}</div>`;
 }
 
+function setCancelButtonsState(cancelling) {
+  for (const id of ["btn-scan-cancel", "btn-banner-scan-cancel"]) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.disabled = Boolean(cancelling);
+    btn.textContent = cancelling ? t("scan_cancel_busy") : t("scan_cancel");
+  }
+}
+
+async function handleCancelScan() {
+  setCancelButtonsState(true);
+  document.getElementById("scan-status-label").textContent = t("scan_cancelling");
+  try {
+    await api.cancelScan();
+  } catch {
+    // ignore transient cancel errors; poll loop will reconcile
+  }
+  if (!state.scanTimer) pollScanStatus();
+}
+
 async function triggerScan(payload) {
   document.getElementById("scan-progress-box").hidden = false;
   document.getElementById("scan-status-label").textContent = t("scan_running");
+  setCancelButtonsState(false);
   await api.startScan(payload);
   pollScanStatus();
 }
@@ -580,9 +614,11 @@ async function triggerScan(payload) {
 function pollScanStatus() {
   if (state.scanTimer) clearInterval(state.scanTimer);
   const liveBanner = document.getElementById("live-scan-banner");
+  const liveBannerText = document.getElementById("live-scan-banner-text");
   state.scanTimer = setInterval(async () => {
     try {
       const st = await api.getScanStatus();
+      const isActive = st.status === "scanning" || st.status === "cancelling";
       const activeText = st.current_drive
         ? t("scan_active_drive", {
             idx: st.current_drive_index || 1,
@@ -597,10 +633,18 @@ function pollScanStatus() {
       const activeRow = document.getElementById("scan-active-drive-row");
       if (activeRow) activeRow.textContent = [activeText, clockText].filter(Boolean).join(" · ");
 
+      if (isActive) {
+        document.getElementById("scan-status-label").textContent =
+          st.status === "cancelling" ? t("scan_cancelling") : t("scan_running");
+        setCancelButtonsState(st.status === "cancelling");
+      }
+
       if (liveBanner) {
-        if (st.status === "scanning") {
+        if (isActive) {
           liveBanner.hidden = false;
-          liveBanner.textContent = `🔄 ${activeText} · ${clockText} · ${st.matched_3d} 3D`;
+          const bannerMsg = `🔄 ${st.status === "cancelling" ? t("scan_cancelling") : activeText} · ${clockText} · ${st.matched_3d} 3D`;
+          if (liveBannerText) liveBannerText.textContent = bannerMsg;
+          else liveBanner.textContent = bannerMsg;
         } else {
           liveBanner.hidden = true;
         }
@@ -610,7 +654,14 @@ function pollScanStatus() {
       if (perDriveBox) {
         perDriveBox.innerHTML = (st.per_drive || [])
           .map((d) => {
-            const icon = d.status === "completed" ? "✓" : d.status === "scanning" ? "🔄" : "⏳";
+            const icon =
+              d.status === "completed"
+                ? "✓"
+                : d.status === "scanning"
+                  ? "🔄"
+                  : d.status === "cancelled"
+                    ? "✕"
+                    : "⏳";
             return `<span class="tag-chip">${icon} ${escapeHtml(d.drive_label)} (${d.matched_3d} 3D · ${d.elapsed_sec}s)</span>`;
           })
           .join("");
@@ -633,10 +684,15 @@ function pollScanStatus() {
       if (st.status === "completed" || st.status === "cancelled") {
         clearInterval(state.scanTimer);
         state.scanTimer = null;
+        setCancelButtonsState(false);
         if (liveBanner) liveBanner.hidden = true;
         document.getElementById("scan-status-label").textContent =
           st.status === "completed" ? t("scan_done", { n: st.matched_3d }) : t("scan_cancelled");
-        showToast(t("toast_scan_done", { n: st.matched_3d }));
+        showToast(
+          st.status === "completed"
+            ? t("toast_scan_done", { n: st.matched_3d })
+            : t("toast_scan_cancelled")
+        );
         await refreshCurrentView();
       }
     } catch {
@@ -1080,7 +1136,9 @@ function bindEvents() {
       hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
     });
   });
-  document.getElementById("btn-scan-cancel").addEventListener("click", () => api.cancelScan());
+  document.getElementById("btn-scan-cancel").addEventListener("click", handleCancelScan);
+  document.getElementById("btn-banner-scan-cancel")?.addEventListener("click", handleCancelScan);
+  document.getElementById("btn-banner-scan-details")?.addEventListener("click", openScanModal);
   document.getElementById("btn-browse-up").addEventListener("click", () => {
     if (!state.browsePath) return;
     const cleaned = state.browsePath.replace(/[\\/]+$/, "");
@@ -1183,5 +1241,11 @@ bindEvents();
 api.getPrinters().then((p) => {
   state.printers = p;
   populatePrinterSelect();
+}).catch(() => {});
+api.getScanStatus().then((st) => {
+  if (st.status === "scanning" || st.status === "cancelling") {
+    document.getElementById("scan-progress-box").hidden = false;
+    pollScanStatus();
+  }
 }).catch(() => {});
 refreshCurrentView();
