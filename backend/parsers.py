@@ -21,7 +21,7 @@ import numpy as np
 import trimesh
 from PIL import Image
 
-from backend.formats import get_format_spec
+from backend.formats import get_format_spec, resolve_3d_extension
 
 CAD_SOLID_PALETTE: list[tuple[int, int, int, int]] = [
     (214, 174, 84, 255),   # Anodized gold
@@ -362,23 +362,130 @@ def _extract_3mf_extras(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     try:
         with zipfile.ZipFile(path, "r") as zf:
             names = zf.namelist()
+            plate_png_count = 0
+            slice_info_name: str | None = None
+            proj_settings_name: str | None = None
+
             for candidate in names:
-                low = candidate.lower()
-                if low.endswith(".png") and ("thumbnail" in low or "plate_" in low):
+                norm = candidate.replace("\\", "/")
+                low = norm.lower()
+                if thumb is None and low.endswith(".png") and ("thumbnail" in low or "plate_" in low):
                     thumb = zf.read(candidate)
-                    break
+                if re.match(r"^metadata/plate_\d+\.png$", low):
+                    plate_png_count += 1
+                elif low == "metadata/slice_info.config":
+                    slice_info_name = candidate
+                elif low == "metadata/project_settings.config":
+                    proj_settings_name = candidate
+
             model_xml = next((n for n in names if n.lower().endswith(".model")), None)
             if model_xml:
-                root = ET.fromstring(zf.read(model_xml))
-                obj_names = []
-                for elem in root.iter():
-                    tag = elem.tag.split("}")[-1].lower()
-                    if tag == "metadata" and elem.attrib.get("name") and elem.text:
-                        meta[elem.attrib["name"]] = elem.text.strip()[:120]
-                    elif tag == "object" and elem.attrib.get("name"):
-                        obj_names.append(elem.attrib["name"])
-                if obj_names:
-                    meta["object_names"] = obj_names[:20]
+                try:
+                    root = ET.fromstring(zf.read(model_xml))
+                    obj_names = []
+                    for elem in root.iter():
+                        tag = elem.tag.split("}")[-1].lower()
+                        if tag == "metadata" and elem.attrib.get("name") and elem.text:
+                            meta[elem.attrib["name"]] = elem.text.strip()[:120]
+                        elif tag == "object" and elem.attrib.get("name"):
+                            obj_names.append(elem.attrib["name"])
+                    if obj_names:
+                        meta["object_names"] = obj_names[:20]
+                except Exception:
+                    pass
+
+            xml_plate_count = 0
+            print_time_sec = 0
+            printer_model = ""
+            nozzle_diameter = ""
+            layer_height = ""
+            filaments: list[dict[str, Any]] = []
+
+            if slice_info_name:
+                try:
+                    sroot = ET.fromstring(zf.read(slice_info_name))
+                    for elem in sroot.iter():
+                        tag = elem.tag.split("}")[-1].lower()
+                        if tag == "plate":
+                            xml_plate_count += 1
+                        elif tag == "metadata":
+                            mkey = (elem.attrib.get("key") or "").strip().lower()
+                            mval = (elem.attrib.get("value") or "").strip()
+                            if mkey == "prediction" and mval:
+                                try:
+                                    print_time_sec += int(round(float(mval)))
+                                except ValueError:
+                                    pass
+                            elif mkey == "printer_model_id" and mval and not printer_model:
+                                printer_model = mval
+                            elif mkey == "nozzle_diameters" and mval and not nozzle_diameter:
+                                nozzle_diameter = mval.split(",")[0].strip()
+                        elif tag == "filament":
+                            ftype = (elem.attrib.get("type") or "").strip()
+                            fcol = (elem.attrib.get("color") or "").strip()
+                            raw_g = (elem.attrib.get("used_g") or "0").strip()
+                            try:
+                                used_g = round(float(raw_g), 2)
+                            except ValueError:
+                                used_g = 0.0
+                            if ftype or fcol or used_g > 0:
+                                filaments.append({"type": ftype, "color": fcol, "used_g": used_g})
+                except Exception:
+                    pass
+
+            if proj_settings_name:
+                try:
+                    pjson = json.loads(zf.read(proj_settings_name).decode("utf-8", errors="ignore"))
+                    if isinstance(pjson, dict):
+                        pm = pjson.get("printer_model") or pjson.get("printer_settings_id") or ""
+                        if isinstance(pm, list):
+                            pm = pm[0] if pm else ""
+                        if pm:
+                            printer_model = str(pm).strip()
+
+                        nd = pjson.get("nozzle_diameter")
+                        if isinstance(nd, list):
+                            nd = nd[0] if nd else ""
+                        if nd is not None and str(nd).strip():
+                            nozzle_diameter = str(nd).strip()
+
+                        lh = pjson.get("layer_height")
+                        if isinstance(lh, list):
+                            lh = lh[0] if lh else ""
+                        if lh is not None and str(lh).strip():
+                            layer_height = str(lh).strip()
+
+                        if not filaments:
+                            ft_raw = pjson.get("filament_type") or []
+                            fc_raw = pjson.get("filament_colour") or []
+                            ft_list = ft_raw if isinstance(ft_raw, list) else [ft_raw]
+                            fc_list = fc_raw if isinstance(fc_raw, list) else [fc_raw]
+                            max_len = max(len(ft_list), len(fc_list))
+                            for i in range(min(max_len, 16)):
+                                ftype = str(ft_list[i]).strip() if i < len(ft_list) and ft_list[i] is not None else ""
+                                fcol = str(fc_list[i]).strip() if i < len(fc_list) and fc_list[i] is not None else ""
+                                if ftype or fcol:
+                                    filaments.append({"type": ftype, "color": fcol, "used_g": 0.0})
+                except Exception:
+                    pass
+
+            plate_count = max(plate_png_count, xml_plate_count)
+            if (
+                plate_count > 0
+                or print_time_sec > 0
+                or printer_model
+                or nozzle_diameter
+                or layer_height
+                or filaments
+            ):
+                meta["slicer_3mf"] = {
+                    "plate_count": int(plate_count),
+                    "print_time_sec": int(print_time_sec),
+                    "printer_model": str(printer_model),
+                    "nozzle_diameter": str(nozzle_diameter),
+                    "layer_height": str(layer_height),
+                    "filaments": filaments,
+                }
     except Exception:
         pass
     return thumb, meta
@@ -871,16 +978,55 @@ def _parse_blend(path: Path, parsed: ParsedModel) -> ParsedModel:
 
 
 def _parse_scad(path: Path, parsed: ParsedModel) -> ParsedModel:
+    from backend.parametric import evaluate_parametric_file
+
     text = path.read_text(encoding="utf-8", errors="ignore")
+    modules = re.findall(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
+    line_count = len(text.splitlines())
+
+    res = evaluate_parametric_file(path)
+    scene = res.get("scene")
+    if res.get("ok") and scene is not None and len(scene.geometry) > 0:
+        parsed.extra_meta["parameters"] = res.get("parameters", [])
+        parsed.extra_meta["parametric_engine"] = res.get("engine", "ocp_scad")
+        parsed.extra_meta["modules"] = modules[:30]
+        parsed.extra_meta["line_count"] = line_count
+        parsed.extra_meta.update(res.get("cad_meta", {}))
+        return _finalize_scene_metrics(
+            parsed,
+            scene,
+            override_vol_cm3=res.get("volume_cm3"),
+            override_area_cm2=res.get("area_cm2"),
+        )
+
     params: dict[str, str] = {}
     for m in re.finditer(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+);", text, re.M):
         key = m.group(1)
         if not key.startswith("$") and len(params) < 30:
             params[key] = m.group(2).strip()
-    modules = re.findall(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
     parsed.extra_meta["parameters"] = params
     parsed.extra_meta["modules"] = modules[:30]
-    parsed.extra_meta["line_count"] = len(text.splitlines())
+    parsed.extra_meta["line_count"] = line_count
+    return parsed
+
+
+def _parse_pycad(path: Path, parsed: ParsedModel) -> ParsedModel:
+    from backend.parametric import evaluate_parametric_file
+
+    res = evaluate_parametric_file(path)
+    parsed.extra_meta["parameters"] = res.get("parameters", [])
+    parsed.extra_meta["parametric_engine"] = res.get("engine", "ocp_python")
+    scene = res.get("scene")
+    if res.get("ok") and scene is not None and len(scene.geometry) > 0:
+        parsed.extra_meta.update(res.get("cad_meta", {}))
+        return _finalize_scene_metrics(
+            parsed,
+            scene,
+            override_vol_cm3=res.get("volume_cm3"),
+            override_area_cm2=res.get("area_cm2"),
+        )
+    if res.get("error"):
+        parsed.extra_meta["parse_error"] = str(res["error"])[:200]
     return parsed
 
 
@@ -906,7 +1052,7 @@ def export_preview_cache(parsed: ParsedModel, cache_glb_path: Path) -> Path | No
 
 def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel:
     """Parse any supported 3D file into a unified ParsedModel and optional GLB/PC cache."""
-    ext = path.suffix.lower()
+    ext = resolve_3d_extension(path.name) or path.suffix.lower()
     spec = get_format_spec(ext)
     family = spec.family if spec else "unknown"
     parsed = ParsedModel(ext=ext, family=family)
@@ -936,6 +1082,8 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
             parsed = _parse_blend(path, parsed)
         elif ext == ".scad":
             parsed = _parse_scad(path, parsed)
+        elif ext == ".pycad":
+            parsed = _parse_pycad(path, parsed)
     except Exception as exc:
         parsed.extra_meta["parse_error"] = str(exc)[:200]
 

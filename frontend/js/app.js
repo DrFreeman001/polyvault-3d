@@ -1,4 +1,4 @@
-/** PolyVault 3D Main Application Controller (State, EN/FR i18n, URL/Storage Sync & Modals) */
+/** PolyVault 3D Main Application Controller (State, EN/FR i18n, URL/Storage Sync, Studio 3D, Compare & Command Palette) */
 
 import { api } from "./api.js";
 import {
@@ -8,6 +8,7 @@ import {
   formatNumber,
   renderDashboard,
   renderDuplicatesView,
+  renderFolderExplorerBar,
   renderModelCard,
   renderModelListRow,
   renderProjectsView,
@@ -22,36 +23,74 @@ import {
 } from "./i18n.js";
 import { Studio3DViewer } from "./viewer3d.js";
 
+const PAGE_SIZE = 120;
+const MV_QUADRANTS = ["0% 0%", "100% 0%", "0% 100%", "100% 100%"];
+
+const FALLBACK_INTEGRATIONS = [
+  { id: "bambu_studio", name: "Bambu Studio", category: "slicer", installed: false },
+  { id: "orca_slicer", name: "OrcaSlicer", category: "slicer", installed: false },
+  { id: "prusa_slicer", name: "PrusaSlicer", category: "slicer", installed: false },
+  { id: "freecad", name: "FreeCAD", category: "cad", installed: false },
+  { id: "blender", name: "Blender", category: "cad", installed: false },
+  { id: "openscad", name: "OpenSCAD", category: "cad", installed: false },
+];
+
 const state = {
   view: "dashboard",
   q: "",
   theme: "",
   project: "",
   drive: "",
+  folder_prefix: "",
+  showFolders: false,
   ext: "",
   collection_id: "",
   plate_mm: "",
+  min_max_dim_mm: "",
+  recent_days: "",
+  offline_only: false,
+  watertight_only: false,
   sort: "recent",
   layout: "grid",
   cardSize: 240,
   uiTheme: "dark",
   lang: "fr",
   selectedIds: new Set(),
+  lastSelectedId: null,
+  draggedModelIds: [],
+  offset: 0,
+  loadedItems: [],
+  totalModels: 0,
+  loadingMore: false,
   thumbBust: new Map(),
   builtinThemes: [],
   printers: null,
+  integrations: [],
+  smartViews: [],
+  activeSmartViewId: "",
   dupStrategy: "nas_first",
+  dupTab: "exact",
+  lastDuplicatesData: null,
   collections: [],
   drives: [],
   activeModel: null,
   scanTimer: null,
   browsePath: "",
+  cmdItems: [],
+  cmdActiveIndex: 0,
 };
 
 let viewer = null;
+let compareViewerA = null;
+let compareViewerB = null;
+let compareModels = [null, null];
+let compareGhostActive = false;
+let galleryObserver = null;
+let queryGeneration = 0;
 
 function showToast(msg) {
   const box = document.getElementById("toast-container");
+  if (!box) return;
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
@@ -81,9 +120,14 @@ function loadPersistedState() {
     if (p.has("theme")) state.theme = p.get("theme");
     if (p.has("project")) state.project = p.get("project");
     if (p.has("drive")) state.drive = p.get("drive");
+    if (p.has("folder")) state.folder_prefix = p.get("folder");
     if (p.has("ext")) state.ext = p.get("ext");
     if (p.has("col")) state.collection_id = p.get("col");
     if (p.has("plate")) state.plate_mm = p.get("plate");
+    if (p.has("min_dim")) state.min_max_dim_mm = p.get("min_dim");
+    if (p.has("recent_days")) state.recent_days = p.get("recent_days");
+    if (p.get("offline") === "1") state.offline_only = true;
+    if (p.get("watertight") === "1") state.watertight_only = true;
     if (p.has("sort")) state.sort = p.get("sort");
     if (p.has("ui")) state.uiTheme = p.get("ui");
     if (p.get("lang") === "en" || p.get("lang") === "fr") state.lang = p.get("lang");
@@ -112,37 +156,82 @@ function syncPersistedState() {
   if (state.theme) p.set("theme", state.theme);
   if (state.project) p.set("project", state.project);
   if (state.drive) p.set("drive", state.drive);
+  if (state.folder_prefix) p.set("folder", state.folder_prefix);
   if (state.ext) p.set("ext", state.ext);
   if (state.collection_id) p.set("col", state.collection_id);
   if (state.plate_mm) p.set("plate", state.plate_mm);
+  if (state.min_max_dim_mm) p.set("min_dim", String(state.min_max_dim_mm));
+  if (state.recent_days) p.set("recent_days", String(state.recent_days));
+  if (state.offline_only) p.set("offline", "1");
+  if (state.watertight_only) p.set("watertight", "1");
   if (state.sort && state.sort !== "recent") p.set("sort", state.sort);
   if (state.uiTheme !== "dark") p.set("ui", state.uiTheme);
   p.set("lang", state.lang);
   window.history.replaceState(null, "", `#${p.toString()}`);
 }
 
+function getAllPrinterSpecs() {
+  if (!state.printers) return [];
+  return [...(state.printers.owner || []), ...(state.printers.market || [])];
+}
+
 function populatePrinterSelect() {
   if (!state.printers) return;
   const sel = document.getElementById("filter-plate");
+  if (sel) {
+    const cur = state.plate_mm;
+    const ownerOpts = (state.printers.owner || [])
+      .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
+      .join("");
+    const marketOpts = (state.printers.market || [])
+      .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
+      .join("");
+    sel.innerHTML =
+      `<option value="">${escapeHtml(t("filter_plate_any"))}</option>` +
+      `<optgroup label="${escapeHtml(t("printers_owner_group"))}">${ownerOpts}</optgroup>` +
+      `<optgroup label="${escapeHtml(t("printers_market_group"))}">${marketOpts}</optgroup>`;
+    sel.value = cur;
+  }
+
+  const bedSel = document.getElementById("viewer-printer-bed");
+  if (bedSel) {
+    const prev = bedSel.value;
+    const ownerBed = (state.printers.owner || [])
+      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+      .join("");
+    const marketBed = (state.printers.market || [])
+      .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+      .join("");
+    bedSel.innerHTML =
+      `<option value="">${escapeHtml(t("viewer_bed_off"))}</option>` +
+      `<optgroup label="${escapeHtml(t("printers_owner_group"))}">${ownerBed}</optgroup>` +
+      `<optgroup label="${escapeHtml(t("printers_market_group"))}">${marketBed}</optgroup>`;
+    bedSel.value = prev;
+  }
+}
+
+function populateIntegrationsSelect() {
+  const sel = document.getElementById("viewer-slicer-select");
   if (!sel) return;
-  const cur = state.plate_mm;
-  const ownerOpts = (state.printers.owner || [])
-    .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
+  const list = state.integrations.length > 0 ? state.integrations : FALLBACK_INTEGRATIONS;
+  const prev = sel.value;
+  const sorted = [...list].sort((a, b) => Number(Boolean(b.installed)) - Number(Boolean(a.installed)));
+  sel.innerHTML = sorted
+    .map((app) => {
+      const mark = app.installed ? "✓ " : "";
+      return `<option value="${escapeHtml(app.id)}">${escapeHtml(mark + app.name)}</option>`;
+    })
     .join("");
-  const marketOpts = (state.printers.market || [])
-    .map((p) => `<option value="${escapeHtml(p.plate_value)}">${escapeHtml(p.name)}</option>`)
-    .join("");
-  sel.innerHTML =
-    `<option value="">${escapeHtml(t("filter_plate_any"))}</option>` +
-    `<optgroup label="${escapeHtml(t("printers_owner_group"))}">${ownerOpts}</optgroup>` +
-    `<optgroup label="${escapeHtml(t("printers_market_group"))}">${marketOpts}</optgroup>`;
-  sel.value = cur;
+  if (prev && sorted.some((a) => a.id === prev)) {
+    sel.value = prev;
+  }
 }
 
 function applyVisualPreferences() {
   setLang(state.lang);
   applyDomTranslations(state.lang);
   populatePrinterSelect();
+  populateIntegrationsSelect();
   document.documentElement.setAttribute("data-theme", state.uiTheme);
   document.documentElement.style.setProperty("--card-min", `${state.cardSize}px`);
   const slider = document.getElementById("card-size-slider");
@@ -171,6 +260,45 @@ function updateBatchBar() {
   const count = state.selectedIds.size;
   bar.hidden = count === 0;
   document.getElementById("batch-count").textContent = String(count);
+  const cmpBtn = document.getElementById("btn-batch-compare");
+  if (cmpBtn) {
+    cmpBtn.disabled = count !== 2;
+  }
+}
+
+function getActiveFilterObject() {
+  const f = {};
+  if (state.q) f.q = state.q;
+  if (state.theme) f.theme = state.theme;
+  if (state.project) f.project = state.project;
+  if (state.drive) f.drive = state.drive;
+  if (state.folder_prefix) f.folder_prefix = state.folder_prefix;
+  if (state.ext) f.ext = state.ext;
+  if (state.collection_id) f.collection_id = state.collection_id;
+  if (state.plate_mm) f.plate_mm = state.plate_mm;
+  if (state.min_max_dim_mm) f.min_max_dim_mm = Number(state.min_max_dim_mm);
+  if (state.recent_days) f.recent_days = Number(state.recent_days);
+  if (state.offline_only) f.offline_only = true;
+  if (state.watertight_only) f.watertight_only = true;
+  if (state.view === "favorites") f.favorites_only = true;
+  if (state.sort && state.sort !== "recent") f.sort = state.sort;
+  return f;
+}
+
+function clearAllModelFilters() {
+  state.q = "";
+  state.theme = "";
+  state.project = "";
+  state.drive = "";
+  state.folder_prefix = "";
+  state.ext = "";
+  state.collection_id = "";
+  state.plate_mm = "";
+  state.min_max_dim_mm = "";
+  state.recent_days = "";
+  state.offline_only = false;
+  state.watertight_only = false;
+  state.activeSmartViewId = "";
 }
 
 function renderActiveFiltersBar() {
@@ -179,8 +307,13 @@ function renderActiveFiltersBar() {
   if (state.theme) pills.push(["theme", `${t("filter_pill_theme")}: ${translateTheme(state.theme)}`]);
   if (state.project) pills.push(["project", `${t("filter_pill_project")}: ${translateProject(state.project)}`]);
   if (state.drive) pills.push(["drive", `${t("filter_pill_drive")}: ${state.drive}`]);
+  if (state.folder_prefix) pills.push(["folder_prefix", `${t("filter_pill_folder")}: ${state.folder_prefix}`]);
   if (state.ext) pills.push(["ext", `${t("filter_pill_format")}: ${state.ext.toUpperCase()}`]);
   if (state.plate_mm) pills.push(["plate_mm", `${t("filter_pill_plate")} ≤ ${state.plate_mm} mm`]);
+  if (state.min_max_dim_mm) pills.push(["min_max_dim_mm", `${t("filter_pill_min_dim")} ${state.min_max_dim_mm} mm`]);
+  if (state.recent_days) pills.push(["recent_days", `${t("filter_pill_recent")}: ${state.recent_days}d`]);
+  if (state.offline_only) pills.push(["offline_only", t("filter_pill_offline")]);
+  if (state.watertight_only) pills.push(["watertight_only", t("filter_pill_watertight")]);
   if (state.collection_id) {
     const c = state.collections.find((x) => String(x.id) === String(state.collection_id));
     pills.push(["collection_id", `${t("filter_pill_collection")}: ${c ? c.name : state.collection_id}`]);
@@ -199,14 +332,51 @@ function renderActiveFiltersBar() {
         ([k, label]) =>
           `<span class="filter-pill">${escapeHtml(label)} <button data-clear-filter="${k}" aria-label="${escapeHtml(label)}">✕</button></span>`
       )
-      .join("") + `<button class="link-btn" id="btn-reset-all-filters">${escapeHtml(t("btn_reset_filters"))}</button>`;
+      .join("") +
+    `<button class="btn-secondary btn-pin-view" id="btn-pin-smart-view">${escapeHtml(t("btn_pin_smart_view"))}</button>` +
+    `<button class="link-btn" id="btn-reset-all-filters">${escapeHtml(t("btn_reset_filters"))}</button>`;
 }
 
-function renderSidebarFacets(facets) {
-  document.getElementById("count-all").textContent = String(facets.total_models || 0);
+function getSmartViewLabel(sv) {
+  if (state.lang === "en") {
+    return sv.name_en || sv.label_en || sv.name || "";
+  }
+  return sv.name_fr || sv.label_fr || sv.name || "";
+}
+
+function renderSidebarFacets(facets = {}) {
+  document.getElementById("count-all").textContent = String(facets.total_models ?? state.totalModels ?? 0);
   document.getElementById("count-projects").textContent = String(facets.projects_count || 0);
   document.getElementById("count-favorites").textContent = String(facets.favorites_count || 0);
   document.getElementById("count-duplicates").textContent = String(facets.duplicates_count || 0);
+
+  if (Array.isArray(facets.smart_views)) {
+    state.smartViews = facets.smart_views;
+  }
+  const svBox = document.getElementById("sidebar-smart-views");
+  if (svBox) {
+    svBox.innerHTML =
+      state.smartViews
+        .map((sv) => {
+          const isBuiltin = Boolean(sv.is_builtin || sv.builtin || String(sv.id).startsWith("builtin_"));
+          const isActive = String(state.activeSmartViewId) === String(sv.id);
+          const icon = sv.icon || "📌";
+          const countHtml =
+            sv.count !== undefined && sv.count !== null ? `<span class="nav-count">${sv.count}</span>` : "";
+          const delHtml = !isBuiltin
+            ? `<span class="smart-view-del" role="button" tabindex="0" data-del-smart-view="${escapeHtml(sv.id)}" title="${escapeHtml(t("rule_delete"))}">✕</span>`
+            : "";
+          return `
+            <button class="nav-item ${isActive ? "active" : ""}" data-smart-view-id="${escapeHtml(sv.id)}">
+              <span class="nav-icon">${escapeHtml(icon)}</span>
+              <span>${escapeHtml(getSmartViewLabel(sv))}</span>
+              ${countHtml}
+              ${delHtml}
+            </button>`;
+        })
+        .join("") ||
+      `<div class="muted" style="padding:4px 10px;font-size:12px;">${escapeHtml(t("nav_no_smart_views"))}</div>`;
+  }
 
   state.collections = facets.collections || [];
 
@@ -289,46 +459,165 @@ function populateThemeSelects(builtinThemes) {
   }
 }
 
+function buildModelQueryParams() {
+  return {
+    q: state.q,
+    theme: state.theme,
+    project: state.project,
+    drive: state.drive,
+    folder_prefix: state.folder_prefix,
+    ext: state.ext,
+    collection_id: state.collection_id,
+    plate_mm: state.plate_mm,
+    min_max_dim_mm: state.min_max_dim_mm,
+    recent_days: state.recent_days,
+    offline_only: state.offline_only,
+    watertight_only: state.watertight_only,
+    sort: state.sort,
+    favorites_only: state.view === "favorites",
+  };
+}
+
+function disconnectGalleryObserver() {
+  if (galleryObserver) {
+    galleryObserver.disconnect();
+    galleryObserver = null;
+  }
+}
+
+function attachGalleryInfiniteScroll(gen) {
+  disconnectGalleryObserver();
+  const sentinel = document.getElementById("gallery-scroll-sentinel");
+  if (!sentinel || state.offset >= state.totalModels) {
+    if (sentinel) sentinel.hidden = true;
+    return;
+  }
+  sentinel.hidden = false;
+  const rootEl = document.getElementById("main-gallery");
+  galleryObserver = new IntersectionObserver(
+    (entries) => {
+      if (entries.some((en) => en.isIntersecting)) {
+        loadMoreModels(gen);
+      }
+    },
+    { root: rootEl, rootMargin: "320px 0px" }
+  );
+  galleryObserver.observe(sentinel);
+}
+
+async function loadMoreModels(gen) {
+  if (state.loadingMore || state.offset >= state.totalModels || gen !== queryGeneration) return;
+  state.loadingMore = true;
+  const sentinel = document.getElementById("gallery-scroll-sentinel");
+  if (sentinel) sentinel.textContent = t("scroll_loading_more");
+
+  try {
+    const res = await api.queryModels({
+      ...buildModelQueryParams(),
+      limit: PAGE_SIZE,
+      offset: state.offset,
+    });
+    if (gen !== queryGeneration) return;
+    const newItems = res.items || [];
+    if (newItems.length === 0) {
+      state.offset = state.totalModels;
+      if (sentinel) sentinel.hidden = true;
+      disconnectGalleryObserver();
+      return;
+    }
+    state.loadedItems.push(...newItems);
+    state.offset += newItems.length;
+    state.totalModels = Number(res.total ?? state.totalModels);
+
+    const moreHtml =
+      state.layout === "list"
+        ? newItems.map((m) => renderModelListRow(m, state.selectedIds, state.thumbBust)).join("")
+        : newItems.map((m) => renderModelCard(m, state.selectedIds, state.thumbBust)).join("");
+
+    if (sentinel) {
+      sentinel.insertAdjacentHTML("beforebegin", moreHtml);
+      sentinel.textContent = "";
+      if (state.offset >= state.totalModels) {
+        sentinel.hidden = true;
+        disconnectGalleryObserver();
+      }
+    }
+  } catch {
+    // ignore transient scroll error
+  } finally {
+    if (gen === queryGeneration) state.loadingMore = false;
+  }
+}
+
 async function refreshCurrentView() {
+  const gen = ++queryGeneration;
+  disconnectGalleryObserver();
   syncPersistedState();
   applyVisualPreferences();
   renderActiveFiltersBar();
 
   document.querySelectorAll(".sidebar .nav-item[data-view]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === state.view && !state.theme && !state.collection_id && !state.drive);
+    btn.classList.toggle(
+      "active",
+      btn.dataset.view === state.view &&
+        !state.theme &&
+        !state.collection_id &&
+        !state.drive &&
+        !state.activeSmartViewId
+    );
   });
 
   const gallery = document.getElementById("main-gallery");
   try {
     if (state.view === "dashboard") {
-      const [dash, drvRes] = await Promise.all([api.getDashboard(), api.getDrives()]);
+      const [dash, drvRes, facetsRes] = await Promise.all([
+        api.getDashboard(),
+        api.getDrives(),
+        api.queryModels({ limit: 1 }),
+      ]);
+      if (gen !== queryGeneration) return;
       state.drives = drvRes.drives || [];
       if (state.builtinThemes.length === 0) populateThemeSelects(dash.builtin_themes);
-      const facetsRes = await api.queryModels({ limit: 1 });
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderDashboard(dash, state.drives, state.selectedIds, state.thumbBust);
     } else if (state.view === "projects") {
       const [projRes, facetsRes] = await Promise.all([api.getProjects(), api.queryModels({ limit: 1 })]);
+      if (gen !== queryGeneration) return;
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderProjectsView(projRes.projects || [], state.thumbBust);
     } else if (state.view === "duplicates") {
-      const [dupRes, facetsRes] = await Promise.all([api.getDuplicates(state.dupStrategy), api.queryModels({ limit: 1 })]);
+      const [dupRes, facetsRes] = await Promise.all([
+        api.getDuplicates(state.dupStrategy),
+        api.queryModels({ limit: 1 }),
+      ]);
+      if (gen !== queryGeneration) return;
+      state.lastDuplicatesData = dupRes;
       renderSidebarFacets(facetsRes.facets);
-      gallery.innerHTML = renderDuplicatesView(dupRes);
+      gallery.innerHTML = renderDuplicatesView(dupRes, state.dupTab);
     } else {
-      const params = {
-        q: state.q,
-        theme: state.theme,
-        project: state.project,
-        drive: state.drive,
-        ext: state.ext,
-        collection_id: state.collection_id,
-        plate_mm: state.plate_mm,
-        sort: state.sort,
-        favorites_only: state.view === "favorites",
-        limit: 200,
-      };
-      const res = await api.queryModels(params);
+      state.offset = 0;
+      state.loadedItems = [];
+      state.loadingMore = false;
+
+      const shouldShowFolders =
+        state.view === "models" && Boolean(state.showFolders || state.drive || state.folder_prefix);
+
+      const [res, folderData] = await Promise.all([
+        api.queryModels({
+          ...buildModelQueryParams(),
+          limit: PAGE_SIZE,
+          offset: 0,
+        }),
+        shouldShowFolders
+          ? api.getFolders(state.drive, state.folder_prefix).catch(() => ({ folders: [], breadcrumbs: [] }))
+          : Promise.resolve(null),
+      ]);
+      if (gen !== queryGeneration) return;
+
+      state.loadedItems = res.items || [];
+      state.totalModels = Number(res.total || 0);
+      state.offset = state.loadedItems.length;
+
       renderSidebarFacets(res.facets);
       if (state.builtinThemes.length === 0) {
         const dash = await api.getDashboard();
@@ -346,25 +635,39 @@ async function refreshCurrentView() {
                 ? `${t("title_collection_prefix")}: ${(state.collections.find((c) => String(c.id) === String(state.collection_id)) || {}).name || ""}`
                 : t("title_library");
 
-      const countWord = res.total > 1 ? t("model_count_plural") : t("model_count_singular");
+      const countWord = state.totalModels > 1 ? t("model_count_plural") : t("model_count_singular");
+      const folderBarHtml = shouldShowFolders
+        ? renderFolderExplorerBar(state.drive, state.folder_prefix, folderData)
+        : "";
+
+      const sentinelHtml = `<div id="gallery-scroll-sentinel" class="scroll-sentinel" ${state.offset >= state.totalModels ? "hidden" : ""}></div>`;
       const itemsHtml =
-        res.items.length === 0
-          ? `<div class="panel-card"><p class="muted">${escapeHtml(t("empty_filtered"))}</p></div>`
+        state.loadedItems.length === 0
+          ? `<div class="panel-card"><p class="muted">${escapeHtml(t("empty_filtered"))}</p></div>${sentinelHtml}`
           : state.layout === "list"
-            ? `<div class="models-list">${res.items.map((m) => renderModelListRow(m, state.selectedIds, state.thumbBust)).join("")}</div>`
-            : `<div class="models-grid">${res.items.map((m) => renderModelCard(m, state.selectedIds, state.thumbBust)).join("")}</div>`;
+            ? `<div class="models-list">${state.loadedItems.map((m) => renderModelListRow(m, state.selectedIds, state.thumbBust)).join("")}${sentinelHtml}</div>`
+            : `<div class="models-grid">${state.loadedItems.map((m) => renderModelCard(m, state.selectedIds, state.thumbBust)).join("")}${sentinelHtml}</div>`;
+
+      const folderToggleBtn =
+        state.view === "models"
+          ? `<button id="btn-toggle-folders" class="btn-secondary ${shouldShowFolders ? "active" : ""}">${escapeHtml(t("btn_toggle_folders"))}</button>`
+          : "";
 
       gallery.innerHTML = `
         <div class="section-header">
           <div>
-            <h1>${escapeHtml(title)} <span class="muted">(${res.total} ${escapeHtml(countWord)})</span></h1>
+            <h1>${escapeHtml(title)} <span class="muted">(${state.totalModels} ${escapeHtml(countWord)})</span></h1>
           </div>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${folderToggleBtn}
             <button id="btn-select-visible" class="btn-secondary">${escapeHtml(t("btn_select_visible"))}</button>
           </div>
         </div>
+        ${folderBarHtml}
         ${itemsHtml}
       `;
+
+      attachGalleryInfiniteScroll(gen);
     }
     if (state.activeModel && !document.getElementById("viewer-modal").hidden) {
       renderViewerInspector(state.activeModel);
@@ -375,6 +678,112 @@ async function refreshCurrentView() {
 }
 
 /* ---------- 3D Studio Viewer Modal ---------- */
+function updateBedFitPill(fitInfo) {
+  const pill = document.getElementById("viewer-bed-fit-pill");
+  if (!pill) return;
+  if (!fitInfo) {
+    pill.hidden = true;
+    pill.textContent = "";
+    return;
+  }
+  const dims = `${Math.round(fitInfo.partW)}×${Math.round(fitInfo.partD)}×${Math.round(fitInfo.partH)}`;
+  pill.hidden = false;
+  pill.className = `fit-pill ${fitInfo.fits ? "ok" : "no"}`;
+  pill.textContent = fitInfo.fits ? t("viewer_bed_fits", { dims }) : t("viewer_bed_overflow", { dims });
+}
+
+function applySelectedViewerBed() {
+  if (!viewer) return;
+  const sel = document.getElementById("viewer-printer-bed");
+  const val = sel ? sel.value : "";
+  if (!val) {
+    viewer.setPrinterBed(null);
+    updateBedFitPill(null);
+    return;
+  }
+  const spec = getAllPrinterSpecs().find((p) => p.id === val || p.plate_value === val);
+  if (!spec) {
+    viewer.setPrinterBed(null);
+    updateBedFitPill(null);
+    return;
+  }
+  const fit = viewer.setPrinterBed({
+    ...spec,
+    dim_x: spec.x_mm ?? spec.dim_x,
+    dim_y: spec.y_mm ?? spec.dim_y,
+    dim_z: spec.z_mm ?? spec.dim_z,
+  });
+  updateBedFitPill(fit);
+}
+
+function renderInspectorParts() {
+  const sec = document.getElementById("inspector-parts-section");
+  const listEl = document.getElementById("inspector-parts-list");
+  if (!sec || !listEl || !viewer) return;
+  const parts = viewer.getPartsList();
+  if (!parts || parts.length <= 1) {
+    sec.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+  sec.hidden = false;
+  listEl.innerHTML = parts
+    .map((p) => {
+      const isSolo = viewer._soloIndex === p.index;
+      return `
+        <div class="part-row">
+          <button class="part-vis-btn ${p.visible ? "is-vis" : "is-muted"}" data-part-vis="${p.index}" aria-label="Toggle ${escapeHtml(p.name)}">👁</button>
+          <span class="part-name" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
+          <span class="muted" style="margin:0;font-size:11px;">${formatNumber(p.faces)}</span>
+          <button class="mini-btn part-solo-btn ${isSolo ? "active" : ""}" data-part-solo="${p.index}">${escapeHtml(t("insp_part_solo"))}</button>
+        </div>`;
+    })
+    .join("");
+}
+
+function normalizeParametricEntries(m) {
+  const raw = m?.extra_meta?.parameters;
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((p) => p && p.name)
+      .map((p) => ({
+        name: String(p.name),
+        value: p.value,
+        type:
+          p.type ||
+          (typeof p.value === "boolean"
+            ? "boolean"
+            : typeof p.value === "number"
+              ? "number"
+              : "string"),
+      }));
+  }
+  if (typeof raw === "object") {
+    return Object.entries(raw).map(([name, val]) => {
+      if (typeof val === "boolean" || val === "true" || val === "false") {
+        return { name, value: val === true || val === "true", type: "boolean" };
+      }
+      const num = Number(val);
+      if (val !== "" && !Number.isNaN(num)) {
+        return { name, value: num, type: "number" };
+      }
+      return { name, value: String(val ?? "").replace(/^"|"$/g, ""), type: "string" };
+    });
+  }
+  return [];
+}
+
+function contrastColorForHex(hexStr) {
+  const clean = String(hexStr || "").replace("#", "");
+  if (clean.length < 6) return "#ffffff";
+  const r = parseInt(clean.slice(0, 2), 16) || 0;
+  const g = parseInt(clean.slice(2, 4), 16) || 0;
+  const b = parseInt(clean.slice(4, 6), 16) || 0;
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  return lum > 155 ? "#0b0e16" : "#f8fafc";
+}
+
 async function openViewer(modelId) {
   const modal = document.getElementById("viewer-modal");
   modal.hidden = false;
@@ -399,17 +808,33 @@ async function openViewer(modelId) {
     const sSlider = document.getElementById("section-slider");
     sSlider.value = "50";
     sSlider.disabled = true;
+    const expSlider = document.getElementById("explode-slider");
+    if (expSlider) expSlider.value = "0";
+    const convSel = document.getElementById("viewer-convert-select");
+    if (convSel) convSel.value = "";
+
     viewer.setMaterialMode("original");
     viewer.setWireframe(false);
     viewer.setXRay(false);
     viewer.setTurntable(false);
     viewer.setSectionCut("off", 50);
-    document.getElementById("btn-3d-wireframe").classList.remove("active");
-    document.getElementById("btn-3d-xray").classList.remove("active");
-    document.getElementById("btn-3d-turntable").classList.remove("active");
+    viewer.setLayFlatMode(false);
+    viewer.setMeasureMode(false);
+    for (const id of ["btn-3d-wireframe", "btn-3d-xray", "btn-3d-turntable", "btn-3d-layflat", "btn-3d-measure"]) {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.classList.remove("active");
+        btn.setAttribute("aria-pressed", "false");
+      }
+    }
+    const measPill = document.getElementById("viewer-measure-pill");
+    if (measPill) measPill.hidden = true;
 
     const res = await viewer.loadModel(m);
     loading.hidden = true;
+    renderInspectorParts();
+    applySelectedViewerBed();
+
     if (!res.loaded) {
       fallback.textContent = t("viewer_unavailable");
       fallback.hidden = false;
@@ -457,6 +882,85 @@ function renderViewerInspector(m) {
       .join("");
   }
 
+  // Parametric CAD Section
+  const paramSec = document.getElementById("inspector-parametric-section");
+  const paramBox = document.getElementById("inspector-parametric-inputs");
+  const paramsList = normalizeParametricEntries(m);
+  if (paramSec && paramBox) {
+    if (paramsList.length > 0) {
+      paramSec.hidden = false;
+      paramBox.innerHTML = paramsList
+        .map((p) => {
+          if (p.type === "boolean") {
+            return `
+              <div class="param-field-row">
+                <label>${escapeHtml(p.name)}</label>
+                <input type="checkbox" class="param-input" data-param-name="${escapeHtml(p.name)}" data-param-type="boolean" ${p.value ? "checked" : ""} />
+              </div>`;
+          }
+          if (p.type === "number") {
+            return `
+              <div class="param-field-row">
+                <label>${escapeHtml(p.name)}</label>
+                <input type="number" step="any" class="input-ctrl param-input" data-param-name="${escapeHtml(p.name)}" data-param-type="number" value="${escapeHtml(p.value)}" />
+              </div>`;
+          }
+          return `
+            <div class="param-field-row">
+              <label>${escapeHtml(p.name)}</label>
+              <input type="text" class="input-ctrl param-input" data-param-name="${escapeHtml(p.name)}" data-param-type="string" value="${escapeHtml(p.value)}" />
+            </div>`;
+        })
+        .join("");
+    } else {
+      paramSec.hidden = true;
+      paramBox.innerHTML = "";
+    }
+  }
+
+  // 3MF / AMS Filaments Section
+  const s3Sec = document.getElementById("inspector-3mf-section");
+  const s3Box = document.getElementById("inspector-3mf-content");
+  const s3 = m.extra_meta?.slicer_3mf;
+  if (s3Sec && s3Box) {
+    if (s3 && typeof s3 === "object") {
+      s3Sec.hidden = false;
+      const plates = s3.plate_count ?? s3.plates_count ?? (Array.isArray(s3.plates) ? s3.plates.length : null);
+      const pTime = s3.print_time ?? s3.estimated_time ?? s3.time_str ?? null;
+      const pWeight = s3.total_weight_g ?? s3.filament_weight_g ?? s3.weight_g ?? null;
+      const metaRows = [];
+      if (plates !== null && plates !== undefined) {
+        metaRows.push(`<div><strong>${escapeHtml(t("insp_3mf_plates"))}:</strong> ${escapeHtml(plates)}</div>`);
+      }
+      if (pTime) {
+        metaRows.push(`<div><strong>${escapeHtml(t("insp_3mf_time"))}:</strong> ${escapeHtml(pTime)}</div>`);
+      }
+      if (pWeight) {
+        metaRows.push(`<div><strong>${escapeHtml(t("insp_3mf_weight"))}:</strong> ${escapeHtml(pWeight)} g</div>`);
+      }
+      const filaments = s3.filaments || s3.ams_filaments || [];
+      const pillsHtml = filaments
+        .map((f) => {
+          const rawCol = typeof f === "string" ? f : f.color || f.hex || "#38bdf8";
+          const hex = rawCol.startsWith("#") ? rawCol.slice(0, 7) : `#${rawCol.slice(0, 6)}`;
+          const fg = contrastColorForHex(hex);
+          const lbl =
+            typeof f === "string"
+              ? hex
+              : [f.type || f.material || "PLA", f.weight_g ? `${f.weight_g}g` : ""].filter(Boolean).join(" · ") || hex;
+          return `<span class="filament-pill" style="background:${escapeHtml(hex)};color:${fg};">${escapeHtml(lbl)}</span>`;
+        })
+        .join("");
+      s3Box.innerHTML =
+        metaRows.join("") + (pillsHtml ? `<div class="filament-pills-wrap">${pillsHtml}</div>` : "");
+    } else {
+      s3Sec.hidden = true;
+      s3Box.innerHTML = "";
+    }
+  }
+
+  renderInspectorParts();
+
   const aiBox = document.getElementById("inspector-ai-summary");
   if (aiBox) {
     const shapeTxt = state.lang === "en" ? m.extra_meta?.ai_shape_en : m.extra_meta?.ai_shape_fr;
@@ -491,7 +995,7 @@ function renderViewerInspector(m) {
 
   const extras = [`<div><strong>${escapeHtml(t("insp_path"))}:</strong> <span class="mono-path">${escapeHtml(m.path)}</span></div>`];
   for (const [k, v] of Object.entries(m.extra_meta || {})) {
-    if (k === "parse_error" || k === "export_error") continue;
+    if (k === "parse_error" || k === "export_error" || k === "parameters" || k === "slicer_3mf") continue;
     const valStr = typeof v === "object" ? JSON.stringify(v) : String(v);
     extras.push(`<div><strong>${escapeHtml(k)}:</strong> ${escapeHtml(valStr.slice(0, 140))}</div>`);
   }
@@ -500,11 +1004,300 @@ function renderViewerInspector(m) {
 
 function closeViewer() {
   document.getElementById("viewer-modal").hidden = true;
-  if (viewer) viewer.stop();
+  if (viewer) {
+    viewer.setLayFlatMode(false);
+    viewer.setMeasureMode(false);
+    viewer.stop();
+  }
   state.activeModel = null;
 }
 
-/* ---------- Multi-Drive Scan Modal ---------- */
+/* ---------- Side-by-Side 3D Comparison Modal ---------- */
+function renderCompareDiffStrip(mA, mB) {
+  const strip = document.getElementById("compare-diff-strip");
+  if (!strip || !mA || !mB) return;
+
+  const dx = ((mB.dim_x || 0) - (mA.dim_x || 0)).toFixed(1);
+  const dy = ((mB.dim_y || 0) - (mA.dim_y || 0)).toFixed(1);
+  const dz = ((mB.dim_z || 0) - (mA.dim_z || 0)).toFixed(1);
+  const sign = (v) => (Number(v) > 0 ? `+${v}` : String(v));
+
+  const volA = Number(mA.volume_cm3 || 0);
+  const volB = Number(mB.volume_cm3 || 0);
+  const dVol = (volB - volA).toFixed(2);
+  const dPla = ((volB - volA) * 1.24).toFixed(1);
+
+  const fA = Number(mA.face_count || mA.vertex_count || 0);
+  const fB = Number(mB.face_count || mB.vertex_count || 0);
+  const dFaces = fB - fA;
+
+  const tierA = t(`tier_${mA.storage_tier || "local"}`);
+  const tierB = t(`tier_${mB.storage_tier || "local"}`);
+
+  strip.innerHTML = `
+    <div class="diff-metric-card">
+      <div class="k">${escapeHtml(t("compare_diff_dims"))}</div>
+      <div class="v">A: ${escapeHtml(formatDims(mA))} · B: ${escapeHtml(formatDims(mB))}</div>
+      <div class="sub">ΔX ${sign(dx)} · ΔY ${sign(dy)} · ΔZ ${sign(dz)} mm</div>
+    </div>
+    <div class="diff-metric-card">
+      <div class="k">${escapeHtml(t("compare_diff_vol"))}</div>
+      <div class="v">A: ${volA.toFixed(2)} cm³ · B: ${volB.toFixed(2)} cm³</div>
+      <div class="sub">Δ ${sign(dVol)} cm³ (${sign(dPla)} g PLA)</div>
+    </div>
+    <div class="diff-metric-card">
+      <div class="k">${escapeHtml(t("compare_diff_faces"))}</div>
+      <div class="v">A: ${formatNumber(fA)} · B: ${formatNumber(fB)}</div>
+      <div class="sub">Δ ${dFaces > 0 ? "+" : ""}${formatNumber(dFaces)}</div>
+    </div>
+    <div class="diff-metric-card">
+      <div class="k">${escapeHtml(t("compare_diff_storage"))}</div>
+      <div class="v">A: [${escapeHtml(tierA)}] ${formatBytes(mA.size_bytes)} · B: [${escapeHtml(tierB)}] ${formatBytes(mB.size_bytes)}</div>
+      <div class="sub">A: ${escapeHtml(mA.mtime_iso || "—")} · B: ${escapeHtml(mB.mtime_iso || "—")}</div>
+    </div>
+  `;
+}
+
+async function openCompareModal(idA, idB) {
+  closeCompareModal();
+  const modal = document.getElementById("compare-modal");
+  modal.hidden = false;
+
+  const syncChk = document.getElementById("chk-compare-sync");
+  if (syncChk) syncChk.checked = true;
+  const ghostBtn = document.getElementById("btn-compare-ghost");
+  if (ghostBtn) {
+    ghostBtn.classList.remove("active");
+    ghostBtn.setAttribute("aria-pressed", "false");
+  }
+  compareGhostActive = false;
+
+  compareViewerA = new Studio3DViewer(document.getElementById("compare-canvas-a"));
+  compareViewerB = new Studio3DViewer(document.getElementById("compare-canvas-b"));
+  compareViewerA.start();
+  compareViewerB.start();
+
+  try {
+    const [mA, mB] = await Promise.all([api.getModel(idA), api.getModel(idB)]);
+    compareModels = [mA, mB];
+
+    document.getElementById("compare-title-a").textContent = mA.filename;
+    document.getElementById("compare-sub-a").textContent = `${mA.format_label} · ${mA.drive} · ${formatBytes(mA.size_bytes)}`;
+    document.getElementById("compare-title-b").textContent = mB.filename;
+    document.getElementById("compare-sub-b").textContent = `${mB.format_label} · ${mB.drive} · ${formatBytes(mB.size_bytes)}`;
+    renderCompareDiffStrip(mA, mB);
+
+    await Promise.all([compareViewerA.loadModel(mA), compareViewerB.loadModel(mB)]);
+    if (compareViewerA && compareViewerB) {
+      compareViewerA.syncCameraTo(compareViewerB, true);
+      compareViewerB.syncCameraTo(compareViewerA, true);
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function closeCompareModal() {
+  const modal = document.getElementById("compare-modal");
+  if (modal) modal.hidden = true;
+  if (compareViewerA) {
+    compareViewerA.dispose();
+    compareViewerA = null;
+  }
+  if (compareViewerB) {
+    compareViewerB.dispose();
+    compareViewerB = null;
+  }
+  compareModels = [null, null];
+  compareGhostActive = false;
+}
+
+/* ---------- Command Palette (Ctrl+P) ---------- */
+function buildCommandPaletteItems() {
+  const items = [];
+  const add = (label, categoryKey, run) => items.push({ label, category: t(categoryKey), run });
+
+  add(`◈ ${t("nav_dashboard")}`, "cmd_cat_view", () => {
+    clearAllModelFilters();
+    state.view = "dashboard";
+    refreshCurrentView();
+  });
+  add(`⬡ ${t("nav_models")}`, "cmd_cat_view", () => {
+    clearAllModelFilters();
+    state.view = "models";
+    refreshCurrentView();
+  });
+  add(`◫ ${t("nav_projects")}`, "cmd_cat_view", () => {
+    clearAllModelFilters();
+    state.view = "projects";
+    refreshCurrentView();
+  });
+  add(`★ ${t("nav_favorites")}`, "cmd_cat_view", () => {
+    clearAllModelFilters();
+    state.view = "favorites";
+    refreshCurrentView();
+  });
+  add(`⧉ ${t("nav_duplicates")}`, "cmd_cat_view", () => {
+    clearAllModelFilters();
+    state.view = "duplicates";
+    refreshCurrentView();
+  });
+  add(t("btn_toggle_folders"), "cmd_cat_view", () => {
+    state.view = "models";
+    state.showFolders = !state.showFolders;
+    refreshCurrentView();
+  });
+
+  for (const sv of state.smartViews) {
+    add(`${sv.icon || "📌"} ${getSmartViewLabel(sv)}`, "cmd_cat_smart", () => applySmartView(sv));
+  }
+
+  for (const p of getAllPrinterSpecs()) {
+    add(`🖨️ ${p.name}`, "cmd_cat_plate", () => {
+      state.view = "models";
+      state.plate_mm = p.plate_value;
+      refreshCurrentView();
+    });
+  }
+
+  add(t("btn_scan_drives"), "cmd_cat_action", () => openScanModal());
+  add(`🔄 ${t("cmd_reconcile_nas")}`, "cmd_cat_action", async () => {
+    const res = await api.reconcileLibrary();
+    showToast(
+      t("toast_reconciled", {
+        missing: res.marked_missing ?? res.missing ?? 0,
+        restored: res.restored ?? res.relocated ?? 0,
+      })
+    );
+    refreshCurrentView();
+  });
+  add(t("btn_open_ai"), "cmd_cat_action", () => openAiModal());
+  add(`⚙️ ${t("rules_title")}`, "cmd_cat_action", () => openRulesModal());
+  add(`+ ${t("col_title")}`, "cmd_cat_action", () => {
+    document.getElementById("col-name-input").value = "";
+    document.getElementById("collection-modal").hidden = false;
+  });
+
+  add(`🌐 ${t("cmd_toggle_lang")}`, "cmd_cat_pref", () => {
+    state.lang = state.lang === "fr" ? "en" : "fr";
+    refreshCurrentView();
+  });
+  add(`◐ ${t("cmd_toggle_theme")}`, "cmd_cat_pref", () => {
+    state.uiTheme = state.uiTheme === "dark" ? "light" : "dark";
+    applyVisualPreferences();
+    syncPersistedState();
+  });
+  add(`▤ ${t("cmd_toggle_layout")}`, "cmd_cat_pref", () => {
+    state.layout = state.layout === "grid" ? "list" : "grid";
+    refreshCurrentView();
+  });
+
+  return items;
+}
+
+function renderCommandPaletteList() {
+  const q = (document.getElementById("cmd-palette-input")?.value || "").trim().toLowerCase();
+  const all = buildCommandPaletteItems();
+  state.cmdItems = q
+    ? all.filter((it) => it.label.toLowerCase().includes(q) || it.category.toLowerCase().includes(q))
+    : all;
+  if (state.cmdActiveIndex >= state.cmdItems.length) state.cmdActiveIndex = 0;
+
+  const box = document.getElementById("cmd-palette-list");
+  if (!box) return;
+  if (state.cmdItems.length === 0) {
+    box.innerHTML = `<div class="muted" style="padding:12px;">${escapeHtml(t("cmd_palette_empty"))}</div>`;
+    return;
+  }
+  box.innerHTML = state.cmdItems
+    .map(
+      (it, idx) => `
+      <button class="cmd-item ${idx === state.cmdActiveIndex ? "active" : ""}" data-cmd-idx="${idx}" role="option" aria-selected="${idx === state.cmdActiveIndex}">
+        <span>${escapeHtml(it.label)}</span>
+        <span class="cmd-item-cat">${escapeHtml(it.category)}</span>
+      </button>`
+    )
+    .join("");
+  box.querySelector(".cmd-item.active")?.scrollIntoView({ block: "nearest" });
+}
+
+function openCommandPalette() {
+  const modal = document.getElementById("cmd-palette-modal");
+  if (!modal) return;
+  modal.hidden = false;
+  const inp = document.getElementById("cmd-palette-input");
+  inp.value = "";
+  state.cmdActiveIndex = 0;
+  renderCommandPaletteList();
+  inp.focus();
+}
+
+function closeCommandPalette() {
+  const modal = document.getElementById("cmd-palette-modal");
+  if (modal) modal.hidden = true;
+}
+
+function applySmartView(sv) {
+  let f = sv.filters || {};
+  if (typeof f === "string") {
+    try {
+      f = JSON.parse(f);
+    } catch {
+      f = {};
+    }
+  }
+  clearAllModelFilters();
+  state.activeSmartViewId = String(sv.id);
+  if (f.q) state.q = String(f.q);
+  if (f.theme) state.theme = String(f.theme);
+  if (f.project) state.project = String(f.project);
+  if (f.drive) state.drive = String(f.drive);
+  if (f.folder_prefix) state.folder_prefix = String(f.folder_prefix);
+  if (f.ext) state.ext = String(f.ext);
+  if (f.collection_id) state.collection_id = String(f.collection_id);
+  if (f.plate_mm) state.plate_mm = String(f.plate_mm);
+  if (f.max_dim_mm && Array.isArray(f.max_dim_mm)) state.plate_mm = f.max_dim_mm.join("x");
+  if (f.min_max_dim_mm) state.min_max_dim_mm = String(f.min_max_dim_mm);
+  if (f.recent_days) state.recent_days = String(f.recent_days);
+  if (f.offline_only) state.offline_only = true;
+  if (f.watertight_only) state.watertight_only = true;
+  if (f.sort) state.sort = String(f.sort);
+
+  if (f.favorites_only) {
+    state.view = "favorites";
+  } else if (f.duplicates_only) {
+    state.view = "duplicates";
+  } else {
+    state.view = "models";
+  }
+  refreshCurrentView();
+}
+
+/* ---------- Multi-Drive Scan & Watcher Modal ---------- */
+async function loadWatchedFoldersUI() {
+  const listEl = document.getElementById("watcher-folders-list");
+  if (!listEl) return;
+  try {
+    const res = await api.getWatcher();
+    const folders = res.folders || res.watched_folders || (Array.isArray(res) ? res : []);
+    if (!folders.length) {
+      listEl.innerHTML = `<span class="muted" style="font-size:12px;">${escapeHtml(t("watcher_empty"))}</span>`;
+      return;
+    }
+    listEl.innerHTML = folders
+      .map(
+        (w) => `
+        <span class="tag-chip">
+          👁 <span class="mono-path">${escapeHtml(w.path || w)}</span>
+          ${w.id !== undefined ? `<button data-del-watcher="${w.id}" aria-label="Remove watcher">✕</button>` : ""}
+        </span>`
+      )
+      .join("");
+  } catch {
+    listEl.innerHTML = `<span class="muted" style="font-size:12px;">${escapeHtml(t("watcher_empty"))}</span>`;
+  }
+}
+
 async function openScanModal() {
   document.getElementById("scan-modal").hidden = false;
   const drvRes = await api.getDrives();
@@ -535,7 +1328,7 @@ async function openScanModal() {
     })
     .join("");
 
-  await loadFolderBrowser("");
+  await Promise.all([loadFolderBrowser(""), loadWatchedFoldersUI()]);
 
   try {
     const st = await api.getScanStatus();
@@ -734,14 +1527,37 @@ function bindEvents() {
   document.getElementById("btn-close-sidebar").addEventListener("click", closeMobileSidebar);
   document.getElementById("sidebar-backdrop").addEventListener("click", closeMobileSidebar);
 
-  document.querySelector('[data-zone="sidebar"]').addEventListener("click", (e) => {
+  const sidebarEl = document.querySelector('[data-zone="sidebar"]');
+  sidebarEl.addEventListener("click", async (e) => {
+    const delSv = e.target.closest("[data-del-smart-view]");
+    if (delSv) {
+      e.stopPropagation();
+      const svId = delSv.dataset.delSmartView;
+      await api.deleteSmartView(svId);
+      state.smartViews = state.smartViews.filter((s) => String(s.id) !== String(svId));
+      if (String(state.activeSmartViewId) === String(svId)) state.activeSmartViewId = "";
+      showToast(t("toast_smart_view_deleted"));
+      refreshCurrentView();
+      return;
+    }
+    const svBtn = e.target.closest("[data-smart-view-id]");
+    if (svBtn) {
+      const sv = state.smartViews.find((s) => String(s.id) === String(svBtn.dataset.smartViewId));
+      if (sv) {
+        closeMobileSidebar();
+        applySmartView(sv);
+      }
+      return;
+    }
     const viewBtn = e.target.closest("[data-view]");
     if (viewBtn) {
       state.view = viewBtn.dataset.view;
       state.theme = "";
       state.project = "";
       state.drive = "";
+      state.folder_prefix = "";
       state.collection_id = "";
+      state.activeSmartViewId = "";
       closeMobileSidebar();
       refreshCurrentView();
       return;
@@ -749,6 +1565,7 @@ function bindEvents() {
     const themeBtn = e.target.closest("[data-filter-theme]");
     if (themeBtn) {
       state.view = "models";
+      state.activeSmartViewId = "";
       state.theme = state.theme === themeBtn.dataset.filterTheme ? "" : themeBtn.dataset.filterTheme;
       state.project = "";
       closeMobileSidebar();
@@ -758,6 +1575,7 @@ function bindEvents() {
     const colBtn = e.target.closest("[data-filter-col]");
     if (colBtn) {
       state.view = "models";
+      state.activeSmartViewId = "";
       state.collection_id = state.collection_id === colBtn.dataset.filterCol ? "" : colBtn.dataset.filterCol;
       closeMobileSidebar();
       refreshCurrentView();
@@ -766,7 +1584,10 @@ function bindEvents() {
     const drvBtn = e.target.closest("[data-filter-drive]");
     if (drvBtn) {
       state.view = "models";
-      state.drive = state.drive === drvBtn.dataset.filterDrive ? "" : drvBtn.dataset.filterDrive;
+      state.activeSmartViewId = "";
+      const nextDrv = state.drive === drvBtn.dataset.filterDrive ? "" : drvBtn.dataset.filterDrive;
+      state.drive = nextDrv;
+      state.folder_prefix = "";
       closeMobileSidebar();
       refreshCurrentView();
       return;
@@ -774,8 +1595,60 @@ function bindEvents() {
     const extBtn = e.target.closest("[data-filter-ext]");
     if (extBtn) {
       state.view = "models";
+      state.activeSmartViewId = "";
       state.ext = state.ext === extBtn.dataset.filterExt ? "" : extBtn.dataset.filterExt;
       closeMobileSidebar();
+      refreshCurrentView();
+    }
+  });
+
+  // HTML5 Drag-and-Drop onto Sidebar Collections & Themes
+  sidebarEl.addEventListener("dragover", (e) => {
+    const dropTarget = e.target.closest("[data-filter-col], [data-filter-theme]");
+    if (!dropTarget) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    sidebarEl.querySelectorAll(".drag-over").forEach((el) => {
+      if (el !== dropTarget) el.classList.remove("drag-over");
+    });
+    dropTarget.classList.add("drag-over");
+  });
+  sidebarEl.addEventListener("dragleave", (e) => {
+    const dropTarget = e.target.closest("[data-filter-col], [data-filter-theme]");
+    if (dropTarget && (!e.relatedTarget || !dropTarget.contains(e.relatedTarget))) {
+      dropTarget.classList.remove("drag-over");
+    }
+  });
+  sidebarEl.addEventListener("drop", async (e) => {
+    const dropTarget = e.target.closest("[data-filter-col], [data-filter-theme]");
+    sidebarEl.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+    if (!dropTarget) return;
+    e.preventDefault();
+
+    let ids = [];
+    try {
+      const rawJson = e.dataTransfer?.getData("application/x-polyvault-models");
+      if (rawJson) ids = JSON.parse(rawJson);
+      else {
+        const rawTxt = e.dataTransfer?.getData("text/plain");
+        if (rawTxt) ids = rawTxt.split(",").map(Number).filter(Boolean);
+      }
+    } catch {
+      ids = [];
+    }
+    if (!ids.length && state.draggedModelIds.length) {
+      ids = [...state.draggedModelIds];
+    }
+    state.draggedModelIds = [];
+    if (!ids.length) return;
+
+    if (dropTarget.dataset.filterCol) {
+      await api.addToCollection(Number(dropTarget.dataset.filterCol), ids);
+      showToast(t("toast_col_added"));
+      refreshCurrentView();
+    } else if (dropTarget.dataset.filterTheme) {
+      await api.batchModels(ids, "set_theme", { theme: dropTarget.dataset.filterTheme });
+      showToast(t("toast_theme_applied", { n: ids.length }));
       refreshCurrentView();
     }
   });
@@ -783,6 +1656,7 @@ function bindEvents() {
   let searchTimer = null;
   document.getElementById("search-input").addEventListener("input", (e) => {
     state.q = e.target.value.trim();
+    state.activeSmartViewId = "";
     document.getElementById("btn-clear-search").hidden = !state.q;
     if (state.view === "dashboard" && state.q) state.view = "models";
     clearTimeout(searchTimer);
@@ -796,11 +1670,13 @@ function bindEvents() {
   });
   document.getElementById("filter-format").addEventListener("change", (e) => {
     state.ext = e.target.value;
+    state.activeSmartViewId = "";
     if (state.view === "dashboard" && state.ext) state.view = "models";
     refreshCurrentView();
   });
   document.getElementById("filter-plate").addEventListener("change", (e) => {
     state.plate_mm = e.target.value;
+    state.activeSmartViewId = "";
     if (state.view === "dashboard" && state.plate_mm) state.view = "models";
     refreshCurrentView();
   });
@@ -826,8 +1702,73 @@ function bindEvents() {
     state.lang = state.lang === "fr" ? "en" : "fr";
     refreshCurrentView();
   });
+  document.getElementById("btn-open-cmd").addEventListener("click", openCommandPalette);
   document.getElementById("btn-open-ai").addEventListener("click", openAiModal);
   document.getElementById("btn-open-scan").addEventListener("click", openScanModal);
+
+  // Command Palette events
+  document.getElementById("btn-cmd-close").addEventListener("click", closeCommandPalette);
+  document.getElementById("cmd-palette-modal").addEventListener("click", (e) => {
+    if (e.target.id === "cmd-palette-modal") closeCommandPalette();
+  });
+  document.getElementById("cmd-palette-input").addEventListener("input", () => {
+    state.cmdActiveIndex = 0;
+    renderCommandPaletteList();
+  });
+  document.getElementById("cmd-palette-input").addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      if (state.cmdItems.length > 0) {
+        state.cmdActiveIndex = (state.cmdActiveIndex + 1) % state.cmdItems.length;
+        renderCommandPaletteList();
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      if (state.cmdItems.length > 0) {
+        state.cmdActiveIndex = (state.cmdActiveIndex - 1 + state.cmdItems.length) % state.cmdItems.length;
+        renderCommandPaletteList();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const chosen = state.cmdItems[state.cmdActiveIndex];
+      if (chosen) {
+        closeCommandPalette();
+        chosen.run();
+      }
+    }
+  });
+  document.getElementById("cmd-palette-list").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-cmd-idx]");
+    if (!btn) return;
+    const chosen = state.cmdItems[Number(btn.dataset.cmdIdx)];
+    if (chosen) {
+      closeCommandPalette();
+      chosen.run();
+    }
+  });
+
+  // Smart View Pin Modal events
+  document.getElementById("btn-smart-view-close").addEventListener("click", () => {
+    document.getElementById("smart-view-modal").hidden = true;
+  });
+  document.getElementById("btn-smart-view-save").addEventListener("click", async () => {
+    const name = document.getElementById("smart-view-name-input").value.trim();
+    if (!name) return;
+    const color = document.getElementById("smart-view-color-input").value;
+    const filters = getActiveFilterObject();
+    const created = await api.createSmartView({ name, icon: "📌", color, filters });
+    const svObj = created.smart_view || created;
+    if (svObj && svObj.id !== undefined) {
+      state.smartViews.push(svObj);
+      state.activeSmartViewId = String(svObj.id);
+    } else {
+      const svRes = await api.getSmartViews().catch(() => ({}));
+      if (Array.isArray(svRes.smart_views)) state.smartViews = svRes.smart_views;
+    }
+    document.getElementById("smart-view-modal").hidden = true;
+    showToast(t("toast_smart_view_created", { name }));
+    refreshCurrentView();
+  });
 
   // AI Modal events
   document.getElementById("btn-ai-close").addEventListener("click", () => {
@@ -860,36 +1801,154 @@ function bindEvents() {
     showToast(t("toast_tier_saved"));
   });
 
-  // Duplicate strategy dropdown inside main gallery
-  document.getElementById("main-gallery").addEventListener("change", (e) => {
+  // Watched Folders & NAS Reconcile inside Scan Modal
+  document.getElementById("btn-watcher-add").addEventListener("click", async () => {
+    const inp = document.getElementById("watcher-folder-input");
+    const path = inp.value.trim() || document.getElementById("scan-custom-path").value.trim();
+    if (!path) {
+      showToast(t("toast_select_drive"));
+      return;
+    }
+    await api.addWatchedFolder(path);
+    inp.value = "";
+    showToast(t("toast_watcher_added"));
+    await loadWatchedFoldersUI();
+  });
+  document.getElementById("watcher-folders-list").addEventListener("click", async (e) => {
+    const delBtn = e.target.closest("[data-del-watcher]");
+    if (!delBtn) return;
+    await api.deleteWatchedFolder(delBtn.dataset.delWatcher);
+    showToast(t("toast_watcher_removed"));
+    await loadWatchedFoldersUI();
+  });
+  document.getElementById("btn-reconcile-nas").addEventListener("click", async () => {
+    const res = await api.reconcileLibrary();
+    showToast(
+      t("toast_reconciled", {
+        missing: res.marked_missing ?? res.missing ?? 0,
+        restored: res.restored ?? res.relocated ?? 0,
+      })
+    );
+    await refreshCurrentView();
+  });
+
+  // Main gallery events (clicks, Shift+Click range selection, hover multiview scrub, dragstart)
+  const mainGallery = document.getElementById("main-gallery");
+
+  mainGallery.addEventListener("change", (e) => {
     if (e.target.id === "dup-strategy-select") {
       state.dupStrategy = e.target.value;
       refreshCurrentView();
     }
   });
 
+  mainGallery.addEventListener("dragstart", (e) => {
+    const card = e.target.closest("[data-model-id]");
+    if (!card) return;
+    const id = Number(card.dataset.modelId);
+    const ids = state.selectedIds.has(id) ? [...state.selectedIds] : [id];
+    state.draggedModelIds = ids;
+    card.classList.add("is-dragging");
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "copyMove";
+      e.dataTransfer.setData("application/x-polyvault-models", JSON.stringify(ids));
+      e.dataTransfer.setData("text/plain", ids.join(","));
+    }
+  });
+  mainGallery.addEventListener("dragend", (e) => {
+    e.target.closest("[data-model-id]")?.classList.remove("is-dragging");
+  });
+
+  mainGallery.addEventListener("mousemove", (e) => {
+    const wrap = e.target.closest(".card-thumb-wrap");
+    if (!wrap || wrap.dataset.canMv === "0") return;
+    if (e.target.closest(".card-top-overlay")) return;
+    const mv = wrap.querySelector(".card-hover-mv");
+    if (!mv) return;
+    const id = mv.dataset.mvId;
+    if (!mv.dataset.mvLoaded) {
+      mv.dataset.mvLoaded = "1";
+      mv.style.backgroundImage = `url('/api/models/${id}/multiview.png')`;
+    }
+    const rect = wrap.getBoundingClientRect();
+    const relX = Math.max(0, Math.min(0.999, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const q = Math.floor(relX * 4);
+    mv.style.backgroundPosition = MV_QUADRANTS[q];
+    wrap.classList.add("is-scrubbing");
+    const dots = wrap.querySelectorAll(".card-mv-indicator span");
+    dots.forEach((d, idx) => d.classList.toggle("active", idx === q));
+  });
+
+  mainGallery.addEventListener("mouseout", (e) => {
+    const wrap = e.target.closest(".card-thumb-wrap");
+    if (wrap && (!e.relatedTarget || !wrap.contains(e.relatedTarget))) {
+      wrap.classList.remove("is-scrubbing");
+    }
+  });
+
   document.getElementById("active-filters-bar").addEventListener("click", (e) => {
     const clearBtn = e.target.closest("[data-clear-filter]");
     if (clearBtn) {
-      state[clearBtn.dataset.clearFilter] = "";
+      const k = clearBtn.dataset.clearFilter;
+      state[k] = typeof state[k] === "boolean" ? false : "";
+      state.activeSmartViewId = "";
       refreshCurrentView();
       return;
     }
+    if (e.target.id === "btn-pin-smart-view") {
+      const parts = [
+        state.ext ? state.ext.toUpperCase() : "",
+        state.theme ? translateTheme(state.theme) : "",
+        state.drive || "",
+        state.q || "",
+      ].filter(Boolean);
+      const inp = document.getElementById("smart-view-name-input");
+      inp.value = parts.join(" · ") || t("title_library");
+      document.getElementById("smart-view-modal").hidden = false;
+      inp.focus();
+      return;
+    }
     if (e.target.id === "btn-reset-all-filters") {
-      state.q = "";
-      state.theme = "";
-      state.project = "";
-      state.drive = "";
-      state.ext = "";
-      state.collection_id = "";
-      state.plate_mm = "";
+      clearAllModelFilters();
       refreshCurrentView();
     }
   });
 
-  document.getElementById("main-gallery").addEventListener("click", async (e) => {
+  mainGallery.addEventListener("click", async (e) => {
     if (e.target.id === "btn-dash-scan") {
       openScanModal();
+      return;
+    }
+    if (e.target.id === "btn-toggle-folders") {
+      state.showFolders = !state.showFolders;
+      if (!state.showFolders) state.folder_prefix = "";
+      refreshCurrentView();
+      return;
+    }
+    const folderBtn = e.target.closest("[data-folder-prefix]");
+    if (folderBtn) {
+      state.view = "models";
+      state.drive = folderBtn.dataset.folderDrive || "";
+      state.folder_prefix = folderBtn.dataset.folderPrefix || "";
+      state.showFolders = true;
+      refreshCurrentView();
+      return;
+    }
+    const dupTabBtn = e.target.closest("[data-dup-tab]");
+    if (dupTabBtn) {
+      state.dupTab = dupTabBtn.dataset.dupTab;
+      if (state.lastDuplicatesData) {
+        mainGallery.innerHTML = renderDuplicatesView(state.lastDuplicatesData, state.dupTab);
+      } else {
+        refreshCurrentView();
+      }
+      return;
+    }
+    const compareBtn = e.target.closest("[data-compare-ids]");
+    if (compareBtn) {
+      e.stopPropagation();
+      const [id1, id2] = compareBtn.dataset.compareIds.split(",").map(Number);
+      if (id1 && id2) openCompareModal(id1, id2);
       return;
     }
     const switchBtn = e.target.closest("[data-switch-view]");
@@ -911,9 +1970,29 @@ function bindEvents() {
     if (chk) {
       e.stopPropagation();
       const id = Number(chk.dataset.selectId);
-      if (chk.checked) state.selectedIds.add(id);
-      else state.selectedIds.delete(id);
-      chk.closest(".model-card, .list-row")?.classList.toggle("selected", chk.checked);
+      const targetChecked = chk.checked;
+      if (e.shiftKey && state.lastSelectedId !== null) {
+        const allChks = Array.from(mainGallery.querySelectorAll(".card-select-chk"));
+        const idxA = allChks.findIndex((c) => Number(c.dataset.selectId) === state.lastSelectedId);
+        const idxB = allChks.findIndex((c) => Number(c.dataset.selectId) === id);
+        if (idxA !== -1 && idxB !== -1) {
+          const lo = Math.min(idxA, idxB);
+          const hi = Math.max(idxA, idxB);
+          for (let i = lo; i <= hi; i++) {
+            const c = allChks[i];
+            const cid = Number(c.dataset.selectId);
+            c.checked = targetChecked;
+            if (targetChecked) state.selectedIds.add(cid);
+            else state.selectedIds.delete(cid);
+            c.closest(".model-card, .list-row")?.classList.toggle("selected", targetChecked);
+          }
+        }
+      } else {
+        if (targetChecked) state.selectedIds.add(id);
+        else state.selectedIds.delete(id);
+        chk.closest(".model-card, .list-row")?.classList.toggle("selected", targetChecked);
+      }
+      state.lastSelectedId = id;
       updateBatchBar();
       return;
     }
@@ -960,6 +2039,7 @@ function bindEvents() {
     if (jDrive) {
       state.view = "models";
       state.drive = jDrive.dataset.jumpDrive;
+      state.folder_prefix = "";
       refreshCurrentView();
       return;
     }
@@ -978,8 +2058,14 @@ function bindEvents() {
 
   document.getElementById("btn-batch-clear").addEventListener("click", () => {
     state.selectedIds.clear();
+    state.lastSelectedId = null;
     updateBatchBar();
     refreshCurrentView();
+  });
+  document.getElementById("btn-batch-compare").addEventListener("click", () => {
+    if (state.selectedIds.size !== 2) return;
+    const [idA, idB] = [...state.selectedIds];
+    openCompareModal(idA, idB);
   });
   document.getElementById("btn-batch-apply-theme").addEventListener("click", async () => {
     const theme = document.getElementById("batch-theme-select").value;
@@ -1009,6 +2095,30 @@ function bindEvents() {
   });
   document.getElementById("btn-batch-organize").addEventListener("click", openOrganizeModal);
 
+  // Compare Modal events
+  document.getElementById("btn-compare-close").addEventListener("click", closeCompareModal);
+  document.getElementById("compare-modal").addEventListener("click", (e) => {
+    if (e.target.id === "compare-modal") closeCompareModal();
+  });
+  document.getElementById("chk-compare-sync").addEventListener("change", (e) => {
+    const on = e.target.checked;
+    compareViewerA?.syncCameraTo(compareViewerB, on);
+    compareViewerB?.syncCameraTo(compareViewerA, on);
+  });
+  document.getElementById("btn-compare-ghost").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (!compareViewerA || !compareModels[1]) return;
+    compareGhostActive = !compareGhostActive;
+    btn.classList.toggle("active", compareGhostActive);
+    btn.setAttribute("aria-pressed", String(compareGhostActive));
+    if (compareGhostActive) {
+      await compareViewerA.loadGhostOverlay(compareModels[1]);
+    } else {
+      compareViewerA.clearGhostOverlay();
+    }
+  });
+
+  // 3D Studio Modal events
   document.getElementById("btn-viewer-close").addEventListener("click", closeViewer);
   document.getElementById("viewer-modal").addEventListener("click", (e) => {
     if (e.target.id === "viewer-modal") closeViewer();
@@ -1040,6 +2150,53 @@ function bindEvents() {
     e.currentTarget.setAttribute("aria-pressed", String(on));
     viewer?.setTurntable(on);
   });
+  document.getElementById("btn-3d-layflat").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    const on = !btn.classList.contains("active");
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+    if (on) {
+      const mBtn = document.getElementById("btn-3d-measure");
+      mBtn.classList.remove("active");
+      mBtn.setAttribute("aria-pressed", "false");
+      document.getElementById("viewer-measure-pill").hidden = true;
+      showToast(t("viewer_layflat_hint"));
+    }
+    viewer?.setLayFlatMode(on, (fitInfo) => {
+      btn.classList.remove("active");
+      btn.setAttribute("aria-pressed", "false");
+      if (fitInfo) updateBedFitPill(fitInfo);
+      showToast(t("toast_layflat_applied"));
+    });
+  });
+  document.getElementById("btn-3d-measure").addEventListener("click", (e) => {
+    const btn = e.currentTarget;
+    const on = !btn.classList.contains("active");
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+    const pill = document.getElementById("viewer-measure-pill");
+    if (on) {
+      const lfBtn = document.getElementById("btn-3d-layflat");
+      lfBtn.classList.remove("active");
+      lfBtn.setAttribute("aria-pressed", "false");
+      pill.hidden = false;
+      pill.textContent = t("viewer_measure_hint");
+      viewer?.setMeasureMode(true, ({ distance_mm, dx_mm, dy_mm, dz_mm }) => {
+        pill.hidden = false;
+        pill.textContent = `📏 ${distance_mm.toFixed(1)} mm (ΔX ${dx_mm.toFixed(1)} · ΔY ${dy_mm.toFixed(1)} · ΔZ ${dz_mm.toFixed(1)})`;
+      });
+    } else {
+      pill.hidden = true;
+      viewer?.setMeasureMode(false, null);
+      viewer?.clearMeasurements();
+    }
+  });
+  document.getElementById("viewer-printer-bed").addEventListener("change", () => {
+    applySelectedViewerBed();
+  });
+  document.getElementById("explode-slider").addEventListener("input", (e) => {
+    viewer?.setExplodeFactor(Number(e.target.value));
+  });
   document.getElementById("viewer-material").addEventListener("change", (e) => {
     viewer?.setMaterialMode(e.target.value);
   });
@@ -1052,6 +2209,103 @@ function bindEvents() {
   document.getElementById("section-slider").addEventListener("input", (e) => {
     const axis = document.getElementById("section-axis").value;
     viewer?.setSectionCut(axis, e.target.value);
+  });
+  document.getElementById("viewer-convert-select").addEventListener("change", async (e) => {
+    const target = e.target.value;
+    e.target.value = "";
+    if (!target || !state.activeModel) return;
+    const url = api.getConvertUrl(state.activeModel.id, target);
+    const stem = state.activeModel.filename.replace(/\.[^.]+$/, "");
+    const outName = `${stem}.${target}`;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        const errObj = await resp.json().catch(() => ({}));
+        throw new Error(errObj.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = outName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 2000);
+      showToast(t("toast_convert_started", { fmt: target.toUpperCase(), name: outName }));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  document.getElementById("btn-viewer-open-slicer").addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    const sel = document.getElementById("viewer-slicer-select");
+    const appId = sel.value;
+    if (!appId) return;
+    try {
+      await api.openInExternalApp(appId, [state.activeModel.id]);
+      const appName = sel.options[sel.selectedIndex]?.textContent?.replace(/^✓\s*/, "") || appId;
+      showToast(t("toast_opened_external", { app: appName }));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  document.getElementById("inspector-parts-list").addEventListener("click", (e) => {
+    if (!viewer) return;
+    const visBtn = e.target.closest("[data-part-vis]");
+    if (visBtn) {
+      const idx = Number(visBtn.dataset.partVis);
+      const cur = viewer.getPartsList().find((p) => p.index === idx);
+      if (cur) {
+        viewer.setPartVisible(idx, !cur.visible);
+        renderInspectorParts();
+      }
+      return;
+    }
+    const soloBtn = e.target.closest("[data-part-solo]");
+    if (soloBtn) {
+      viewer.soloPart(Number(soloBtn.dataset.partSolo));
+      renderInspectorParts();
+    }
+  });
+  document.getElementById("btn-insp-rebuild-param").addEventListener("click", async (e) => {
+    if (!state.activeModel) return;
+    const btn = e.currentTarget;
+    const params = {};
+    document.querySelectorAll("#inspector-parametric-inputs .param-input").forEach((inp) => {
+      const name = inp.dataset.paramName;
+      const pType = inp.dataset.paramType;
+      if (pType === "boolean") params[name] = inp.checked;
+      else if (pType === "number") params[name] = Number(inp.value);
+      else params[name] = inp.value;
+    });
+
+    btn.disabled = true;
+    btn.textContent = t("insp_rebuilding_param");
+    const loading = document.getElementById("viewer-loading");
+    loading.hidden = false;
+    try {
+      const res = await api.rebuildParametric(state.activeModel.id, params);
+      const updated = res.model || res;
+      state.activeModel = updated;
+      state.thumbBust.set(updated.id, Date.now());
+      renderViewerInspector(updated);
+      await fetch(`/api/models/${updated.id}/preview.glb`, { cache: "reload" }).catch(() => {});
+      if (viewer) {
+        const loadRes = await viewer.loadModel(updated);
+        document.getElementById("viewer-fallback").hidden = Boolean(loadRes.loaded);
+        renderInspectorParts();
+        applySelectedViewerBed();
+      }
+      showToast(t("toast_param_rebuilt"));
+      refreshCurrentView();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      loading.hidden = true;
+      btn.disabled = false;
+      btn.textContent = t("insp_rebuild_param");
+    }
   });
   document.getElementById("btn-viewer-fav").addEventListener("click", async () => {
     if (!state.activeModel) return;
@@ -1220,12 +2474,24 @@ function bindEvents() {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       document.getElementById("search-input").focus();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
+      e.preventDefault();
+      openCommandPalette();
     } else if (e.key === "Escape") {
+      if (!document.getElementById("cmd-palette-modal").hidden) {
+        closeCommandPalette();
+        return;
+      }
+      if (!document.getElementById("compare-modal").hidden) {
+        closeCompareModal();
+        return;
+      }
       closeViewer();
       document.getElementById("scan-modal").hidden = true;
       document.getElementById("rules-modal").hidden = true;
       document.getElementById("organize-modal").hidden = true;
       document.getElementById("collection-modal").hidden = true;
+      document.getElementById("smart-view-modal").hidden = true;
       document.getElementById("ai-modal").hidden = true;
       closeMobileSidebar();
     } else if (state.activeModel && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
@@ -1238,14 +2504,37 @@ function bindEvents() {
 
 loadPersistedState();
 bindEvents();
-api.getPrinters().then((p) => {
-  state.printers = p;
-  populatePrinterSelect();
-}).catch(() => {});
-api.getScanStatus().then((st) => {
-  if (st.status === "scanning" || st.status === "cancelling") {
-    document.getElementById("scan-progress-box").hidden = false;
-    pollScanStatus();
-  }
-}).catch(() => {});
+api.getPrinters()
+  .then((p) => {
+    state.printers = p;
+    populatePrinterSelect();
+  })
+  .catch(() => {});
+api.getIntegrations()
+  .then((res) => {
+    const apps = res.apps || res.integrations || (Array.isArray(res) ? res : []);
+    if (apps.length) {
+      state.integrations = apps;
+      populateIntegrationsSelect();
+    }
+  })
+  .catch(() => {});
+api.getSmartViews()
+  .then((res) => {
+    const sv = res.smart_views || (Array.isArray(res) ? res : []);
+    if (sv.length && !state.smartViews.length) {
+      state.smartViews = sv;
+      const svBox = document.getElementById("sidebar-smart-views");
+      if (svBox) renderSidebarFacets({ smart_views: sv, collections: state.collections });
+    }
+  })
+  .catch(() => {});
+api.getScanStatus()
+  .then((st) => {
+    if (st.status === "scanning" || st.status === "cancelling") {
+      document.getElementById("scan-progress-box").hidden = false;
+      pollScanStatus();
+    }
+  })
+  .catch(() => {});
 refreshCurrentView();

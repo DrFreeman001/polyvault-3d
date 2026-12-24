@@ -32,6 +32,19 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.0
+- **Parametric CAD & Live Customizer (T1)**: Real OpenCASCADE 3D B-Rep rendering & live parameter editing for `.scad` (OpenSCAD) and `.pycad` / `*.cad.py` / `*.ocp.py` OpenCASCADE Python scripts with `.step`/`.stl` export.
+- **Zero-Extraction Archives & Slicer `.3mf` (T2)**: Zero-extraction `.zip` 3D archive indexing (`archive.zip::part.stl`) plus Bambu Studio, OrcaSlicer, and PrusaSlicer `.3mf` multi-plate & AMS filament color metadata.
+- **Parallel Engine, FTS5 & Geometric Deduplication (T3)**: Multi-core parallel 3D parsing/thumbnailing, SQLite `FTS5` instant full-text search, and rotation-invariant 3D geometric near-duplicate detection across formats.
+- **Live Watcher, Offline NAS & Auto-Relink (T4)**: Live background folder watcher, smart NAS offline preservation (`Offline NAS` badge), and `BLAKE2b-256` moved-file auto-relinking.
+- **Slicer/CAD Bridge & Format Converter (T5)**: 1-click launch into Bambu Studio, OrcaSlicer, PrusaSlicer, Cura, FreeCAD, Blender, or OpenSCAD, plus a built-in universal 3D format converter (`STL`, `3MF`, `GLB`, `OBJ`, `PLY`, `STEP`).
+- **Pro Studio & Ergonomics (U1–U5)**:
+  - **U1**: True 1:1 printer build-volume cage (X1C, H2D/X2D, Voron 350, RatRig 500), Lay-Flat on clicked face, and 3D point-to-point caliper (`mm`).
+  - **U2**: Infinite-scroll gallery, folder tree breadcrumbs, and 4-angle hover scrubbing.
+  - **U3**: Multi-body assembly tree and Exploded View slider.
+  - **U4**: Synchronized side-by-side 3D Comparison and Ghost A/B overlay.
+  - **U5**: Smart Views, `Shift+Click` multi-select, Drag & Drop, and `Ctrl+P` Command Palette.
+
 ---
 
 ## Quick Start

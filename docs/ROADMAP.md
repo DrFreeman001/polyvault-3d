@@ -2,13 +2,32 @@
 
 # PolyVault 3D — Roadmap
 
-## v1.1 / v2.0 — Parametric CAD Script Integration & Real 3D Model Rendering
+## v2.0 — Released (Completed)
 
-### 1. OpenCASCADE Parametric Scripts (`OCP`, `CadQuery`, `Build123d`)
-- **Automatic Discovery**: Detect Python CAD scripts using `OCP`, `cadquery`, or `build123d` during multi-drive disk scans.
-- **Script & Operation Visualization**: Parse AST / feature steps and exposed dimensional parameters so users can immediately see *what the script builds* and which operations (extrudes, fillets, booleans, holes) it performs.
-- **True 3D Model Generation (Primary Goal)**: Execute scripts inside an isolated, time-limited sandbox worker to evaluate the resulting `TopoDS_Shape`, tessellate it via OpenCASCADE, and render the **actual interactive 3D B-Rep model** directly in the WebGL2 Studio (with real studio thumbnails, exact volume/dimensions, and live X/Y/Z cross-section cuts).
+### T1 — Parametric CAD Script Integration & Real 3D Model Rendering
+- [x] **OpenCASCADE Parametric Scripts (`.pycad`, `*.cad.py`, `*.ocp.py`)**: Isolated sandbox evaluation of `OCP`, `CadQuery`, and `Build123d` scripts with real B-Rep tessellation, live parameter editing, and `.step`/`.stl` export.
+- [x] **OpenSCAD (`.scad`) Live 3D Evaluation**: Real 3D geometry rendering and interactive customizer sliders in the WebGL2 Studio.
 
-### 2. OpenSCAD (`.scad`) Live 3D Evaluation
-- Upgrade `.scad` support from parameter/module extraction to **real 3D geometry rendering** via `openscad` CLI or an in-process `manifold3d` CSG evaluator.
-- Interactive customizer sliders in the Studio inspector to tweak parametric variables and regenerate the live 3D preview on the fly.
+### T2 — Zero-Extraction Archives & Slicer `.3mf` Metadata
+- [x] **Zero-Extraction `.zip` 3D Indexing**: Index and preview 3D models inside `.zip` archives (`archive.zip::part.stl`) without extracting to disk.
+- [x] **Bambu Studio / OrcaSlicer / PrusaSlicer `.3mf`**: Multi-plate & AMS filament color metadata extraction.
+
+### T3 — Parallel Engine, Instant Search & Geometric Deduplication
+- [x] **Multi-Core Parallel Parsing & Thumbnailing**: Concurrent 3D geometry parsing and studio thumbnail generation.
+- [x] **SQLite `FTS5` Instant Search**: Sub-millisecond full-text search across filenames, tags, projects, and metadata.
+- [x] **Rotation-Invariant 3D Geometric Near-Duplicate Detection**: Cross-format geometric similarity matching.
+
+### T4 — Live Watcher, Offline NAS & Auto-Relink
+- [x] **Live Background Folder Watcher**: Automatic incremental updates when files are added, modified, or removed.
+- [x] **Smart NAS Offline Preservation & Auto-Relink**: `Offline NAS` badge when network shares are disconnected, plus `BLAKE2b-256` moved-file auto-relinking.
+
+### T5 — Slicer/CAD Bridge & Universal Format Converter
+- [x] **1-Click Slicer/CAD Bridge**: Direct handoff to Bambu Studio, OrcaSlicer, PrusaSlicer, Cura, FreeCAD, Blender, and OpenSCAD.
+- [x] **Built-in Universal 3D Format Converter**: Convert between `STL`, `3MF`, `GLB`, `OBJ`, `PLY`, and `STEP`.
+
+### U1–U5 — Pro WebGL2 Studio & Ergonomics
+- [x] **U1**: True 1:1 printer build-volume cage (X1C, H2D/X2D, Voron 350, RatRig 500), Lay-Flat on clicked face, and 3D point-to-point caliper (`mm`).
+- [x] **U2**: Infinite-scroll gallery, folder tree breadcrumbs, and 4-angle hover scrubbing.
+- [x] **U3**: Multi-body assembly tree and Exploded View slider.
+- [x] **U4**: Synchronized side-by-side 3D Comparison and Ghost A/B overlay.
+- [x] **U5**: Smart Views, `Shift+Click` multi-select, Drag & Drop, and `Ctrl+P` Command Palette.

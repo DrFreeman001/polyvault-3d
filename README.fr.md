@@ -32,6 +32,19 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.0
+- **CAO Paramétrique & Personnalisation en direct (T1)** : rendu 3D B-Rep OpenCASCADE réel et édition de paramètres en direct pour `.scad` (OpenSCAD) et scripts Python OpenCASCADE `.pycad` / `*.cad.py` / `*.ocp.py` avec export `.step`/`.stl`.
+- **Archives sans extraction & `.3mf` Slicer (T2)** : indexation `.zip` sans extraction (`archive.zip::part.stl`) et métadonnées `.3mf` multi-plateaux & couleurs de filaments AMS (Bambu Studio, OrcaSlicer, PrusaSlicer).
+- **Moteur parallèle, FTS5 & Déduplication géométrique (T3)** : parsing/miniatures 3D multi-cœurs en parallèle, recherche instantanée SQLite `FTS5` et détection de quasi-doublons géométriques 3D invariants par rotation multi-formats.
+- **Surveillance en direct, NAS hors-ligne & Réassociation (T4)** : surveillance de dossiers en arrière-plan, préservation intelligente des NAS hors-ligne (badge `Offline NAS`) et réassociation automatique des fichiers déplacés via `BLAKE2b-256`.
+- **Passerelle Slicer/CAO & Convertisseur universel (T5)** : ouverture en 1 clic vers Bambu Studio, OrcaSlicer, PrusaSlicer, Cura, FreeCAD, Blender ou OpenSCAD, plus convertisseur 3D universel intégré (`STL`, `3MF`, `GLB`, `OBJ`, `PLY`, `STEP`).
+- **Studio Pro & Ergonomie (U1–U5)** :
+  - **U1** : Cage de volume d'impression 1:1 (X1C, H2D/X2D, Voron 350, RatRig 500), mise à plat sur face cliquée (*Lay-Flat*) et pied à coulisse 3D point-à-point (`mm`).
+  - **U2** : Galerie à défilement infini, fil d'Ariane arborescent et survol 4 angles.
+  - **U3** : Arbre d'assemblage multi-corps et curseur de vue éclatée (*Exploded View*).
+  - **U4** : Comparaison 3D côte à côte synchronisée et superposition Fantôme A/B.
+  - **U5** : Vues intelligentes, sélection multiple `Shift+Click`, glisser-déposer et palette de commandes `Ctrl+P`.
+
 ---
 
 ## Démarrage rapide

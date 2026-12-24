@@ -35,11 +35,68 @@ export const api = {
   getScanStatus: () => requestJSON("/api/scan/status"),
   cancelScan: () => requestJSON("/api/scan/cancel", { method: "POST" }),
 
+  getFolders: (drive = "", prefix = "") => {
+    const qs = new URLSearchParams();
+    if (drive) qs.set("drive", drive);
+    if (prefix) qs.set("prefix", prefix);
+    const q = qs.toString();
+    return requestJSON(q ? `/api/folders?${q}` : "/api/folders");
+  },
+
+  getSmartViews: () => requestJSON("/api/smart-views"),
+  createSmartView: (payload) =>
+    requestJSON("/api/smart-views", { method: "POST", body: JSON.stringify(payload) }),
+  deleteSmartView: (id) => requestJSON("/api/smart-views/" + id, { method: "DELETE" }),
+
+  getWatcher: () => requestJSON("/api/watcher"),
+  addWatchedFolder: (path) =>
+    requestJSON("/api/watcher", { method: "POST", body: JSON.stringify({ path }) }),
+  deleteWatchedFolder: (id) => requestJSON("/api/watcher/" + id, { method: "DELETE" }),
+  reconcileLibrary: () =>
+    requestJSON("/api/library/reconcile", { method: "POST", body: JSON.stringify({}) }),
+
+  getIntegrations: () => requestJSON("/api/integrations"),
+  openInExternalApp: (appId, modelIds) =>
+    requestJSON("/api/integrations/open", {
+      method: "POST",
+      body: JSON.stringify({ app_id: appId, model_ids: modelIds }),
+    }),
+
+  rebuildParametric: (id, parameters) =>
+    requestJSON("/api/models/" + id + "/parametric", {
+      method: "POST",
+      body: JSON.stringify({ parameters }),
+    }),
+  getConvertUrl: (id, target) =>
+    "/api/models/" + id + "/convert?target=" + encodeURIComponent(target),
+
   queryModels: (params = {}) => {
     const qs = new URLSearchParams();
+    const allowedKeys = [
+      "q",
+      "theme",
+      "project",
+      "drive",
+      "folder_prefix",
+      "ext",
+      "family",
+      "tag",
+      "collection_id",
+      "plate_mm",
+      "min_max_dim_mm",
+      "recent_days",
+      "offline_only",
+      "favorites_only",
+      "duplicates_only",
+      "watertight_only",
+      "sort",
+      "limit",
+      "offset",
+    ];
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== "" && v !== false) {
-        qs.set(k, String(v));
+      if (v === undefined || v === null || v === "" || v === false) continue;
+      if (allowedKeys.includes(k) || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        qs.set(k, v === true ? "true" : String(v));
       }
     }
     return requestJSON(`/api/models?${qs.toString()}`);
@@ -59,7 +116,8 @@ export const api = {
   revealModel: (id) => requestJSON(`/api/models/${id}/reveal`, { method: "POST", body: JSON.stringify({}) }),
 
   getProjects: () => requestJSON("/api/projects"),
-  getDuplicates: (strategy = "nas_first") => requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}`),
+  getDuplicates: (strategy = "nas_first") =>
+    requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}&include_near=1`),
   quarantineDuplicates: (modelIds) =>
     requestJSON("/api/duplicates/quarantine", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
 

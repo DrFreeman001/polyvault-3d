@@ -195,6 +195,34 @@ def generate_showcase_library(base_dir: Path) -> list[Path]:
         zf.writestr("thumbnails/Thumbnail.png", _make_preview_png((245, 158, 11)))
     created.append(fcstd_fp)
 
+    pycad_fp = p("Bras_Robotique_6Axes/cad/bride_moteur_ocp.pycad")
+    pycad_fp.write_text(
+        '"""Parametric OpenCASCADE motor flange (.pycad)."""\n\n'
+        "import math\n"
+        "from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse\n"
+        "from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder\n"
+        "from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt\n\n"
+        "OUTER_R = 28.0\n"
+        "INNER_R = 10.0\n"
+        "THICKNESS = 8.0\n"
+        "BOLT_HOLES = 4\n\n"
+        "disc = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1)), float(OUTER_R), float(THICKNESS)).Shape()\n"
+        "boss = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, float(THICKNESS)), gp_Dir(0, 0, 1)), float(INNER_R) + 5.0, float(THICKNESS) * 0.75).Shape()\n"
+        "shape = BRepAlgoAPI_Fuse(disc, boss).Shape()\n"
+        "bore = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, -1.0), gp_Dir(0, 0, 1)), float(INNER_R), float(THICKNESS) * 2.0 + 2.0).Shape()\n"
+        "shape = BRepAlgoAPI_Cut(shape, bore).Shape()\n"
+        "pitch_r = (float(OUTER_R) + float(INNER_R) + 5.0) * 0.5\n"
+        "for idx in range(max(0, int(BOLT_HOLES))):\n"
+        "    ang = 2.0 * math.pi * idx / max(1, int(BOLT_HOLES))\n"
+        "    hx = pitch_r * math.cos(ang)\n"
+        "    hy = pitch_r * math.sin(ang)\n"
+        "    hole = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(hx, hy, -1.0), gp_Dir(0, 0, 1)), 2.2, float(THICKNESS) + 2.0).Shape()\n"
+        "    shape = BRepAlgoAPI_Cut(shape, hole).Shape()\n"
+        "result = shape\n",
+        encoding="utf-8",
+    )
+    created.append(pycad_fp)
+
     # 2. Project: Figurines_Fantaisie (Draco .drc + vertex-colored .ply)
     torus_knot = trimesh.creation.torus(major_radius=24.0, minor_radius=8.5, major_sections=48, minor_sections=24)
     # Twist vertices to look like a sculpted crystal guardian
@@ -251,6 +279,14 @@ def generate_showcase_library(base_dir: Path) -> list[Path]:
     gcode_fp = p("Drone_FPV_5Pouces/print/chassis_bras_0.2mm_PETG.gcode")
     _write_demo_gcode(gcode_fp)
     created.append(gcode_fp)
+
+    zip_kit_fp = p("Drone_FPV_5Pouces/kit_entretoises_fpv.zip")
+    spacer_20 = trimesh.creation.annulus(r_min=1.6, r_max=3.2, height=20.0, sections=20)
+    spacer_28 = trimesh.creation.annulus(r_min=1.6, r_max=3.2, height=28.0, sections=20)
+    with zipfile.ZipFile(zip_kit_fp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("entretoises/entretoise_m3_20mm.stl", bytes(spacer_20.export(file_type="stl")))
+        zf.writestr("entretoises/entretoise_m3_28mm.stl", bytes(spacer_28.export(file_type="stl")))
+    created.append(zip_kit_fp)
 
     # 4. Project: Atelier_Gridfinity (Multi-body colored .3mf + Parametric .scad)
     bin_base = trimesh.creation.box((84.0, 126.0, 28.0))

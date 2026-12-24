@@ -13,9 +13,17 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from backend.ai_classifier import classify_shape_with_ai, load_ai_config, save_ai_config
+from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
 from backend.formats import list_formats_grouped
-from backend.parsers import parse_3d_file
+from backend.integrations import (
+    convert_model_to_bytes,
+    list_external_apps,
+    open_models_in_app,
+    save_external_apps_config,
+)
+from backend.parametric import evaluate_parametric_file
+from backend.parsers import ParsedModel, _finalize_scene_metrics, export_preview_cache, parse_3d_file
 from backend.printers import list_printer_presets
 from backend.scanner import (
     ScanManager,
@@ -24,7 +32,8 @@ from backend.scanner import (
     export_organized_library,
     list_system_drives,
 )
-from backend.thumbnails import generate_model_thumbnail
+from backend.thumbnails import generate_model_thumbnail, render_multiview_sheet_png
+from backend.watcher import FolderWatchManager
 
 MIME_MAP: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -62,13 +71,23 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.scanner = scanner
         self.data_dir = Path(data_dir)
         self.frontend_dir = Path(frontend_dir)
+        self.watcher = FolderWatchManager(
+            get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
+            on_folder_changed_fn=lambda folder: self.scanner.scan_folder_quick(folder),
+            is_busy_fn=lambda: self.scanner.get_status().get("status") in ("scanning", "cancelling"),
+        )
         super().__init__(server_address, handler_cls)
+        self.watcher.start()
 
     def server_close(self) -> None:
         try:
-            self.db.close()
+            if getattr(self, "watcher", None) is not None:
+                self.watcher.stop()
         finally:
-            super().server_close()
+            try:
+                self.db.close()
+            finally:
+                super().server_close()
 
 
 class PolyVaultHandler(BaseHTTPRequestHandler):
@@ -79,18 +98,34 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def _send_bytes(self, data: bytes, content_type: str, cache_control: str = "no-cache") -> None:
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def _send_attachment(self, data: bytes, content_type: str, filename: str) -> None:
+        safe_name = filename.replace('"', "_")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", cache_control)
+        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
 
@@ -167,6 +202,18 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"collections": self.server.db.list_collections()})
             elif path == "/api/rules":
                 self._send_json({"rules": self.server.db.list_rules()})
+            elif path == "/api/folders":
+                drive = qs.get("drive", [""])[0]
+                prefix = qs.get("prefix", [""])[0]
+                self._send_json(self.server.db.get_folder_tree(drive=drive, prefix=prefix))
+            elif path == "/api/smart-views":
+                self._send_json({"smart_views": self.server.db.list_smart_views()})
+            elif path == "/api/watcher":
+                active = bool(self.server.watcher and self.server.watcher._thread and self.server.watcher._thread.is_alive())
+                self._send_json({"folders": self.server.db.list_watched_folders(), "active": active})
+            elif path == "/api/integrations":
+                apps = list_external_apps(self.server.data_dir / "integrations.json")
+                self._send_json({"apps": apps})
             elif path == "/api/models":
                 filters: dict[str, Any] = {}
                 for key in ("q", "theme", "project", "drive", "folder_prefix", "ext", "family", "tag", "sort"):
@@ -180,6 +227,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     filters["duplicates_only"] = True
                 if qs.get("watertight_only", [""])[0] in ("1", "true", "yes"):
                     filters["watertight_only"] = True
+                if qs.get("offline_only", [""])[0] in ("1", "true", "yes"):
+                    filters["offline_only"] = True
+                if qs.get("min_max_dim_mm", [""])[0]:
+                    filters["min_max_dim_mm"] = float(qs["min_max_dim_mm"][0])
+                if qs.get("recent_days", [""])[0]:
+                    filters["recent_days"] = float(qs["recent_days"][0])
                 if qs.get("plate_mm", [""])[0]:
                     parts = [float(x) for x in qs["plate_mm"][0].split("x") if x.strip()]
                     if len(parts) == 3:
@@ -190,13 +243,13 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     filters["offset"] = int(qs["offset"][0])
                 self._send_json(self.server.db.query_models(filters))
             elif path.startswith("/api/models/"):
-                self._handle_model_get(path)
+                self._handle_model_get(path, qs)
             else:
                 self._send_json({"error": "Endpoint inconnu"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
-    def _handle_model_get(self, path: str) -> None:
+    def _handle_model_get(self, path: str, qs: dict[str, list[str]]) -> None:
         parts = [p for p in path.split("/") if p]
         # ['api', 'models', '<id>', optional_sub]
         if len(parts) < 3 or not parts[2].isdigit():
@@ -216,22 +269,55 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         if sub == "thumbnail":
             tpath = Path(model["thumb_path"]) if model["thumb_path"] else None
             if not tpath or not tpath.is_file():
-                src = Path(model["path"])
                 tpath = self.server.scanner.thumbs_dir / f"model_{model_id}.png"
-                parsed = parse_3d_file(src) if src.is_file() else None
-                if parsed is not None:
-                    generate_model_thumbnail(parsed, tpath, size=512)
+                try:
+                    with materialize_model_path(model["path"]) as src:
+                        parsed = parse_3d_file(src) if src.is_file() else None
+                    if parsed is not None:
+                        generate_model_thumbnail(parsed, tpath, size=512)
+                except (OSError, ValueError):
+                    pass
             if tpath and tpath.is_file():
                 self._send_bytes(tpath.read_bytes(), "image/png", cache_control="no-cache")
             else:
                 self._send_json({"error": "Miniature indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "multiview.png":
+            base_thumb = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+            mv_path = base_thumb.parent / f"{base_thumb.stem}_mv.png"
+            if not mv_path.is_file():
+                try:
+                    with materialize_model_path(model["path"]) as src:
+                        parsed = parse_3d_file(src) if src.is_file() else None
+                    if parsed is not None:
+                        mv_path.parent.mkdir(parents=True, exist_ok=True)
+                        mv_path.write_bytes(render_multiview_sheet_png(parsed, size=512))
+                except (OSError, ValueError):
+                    pass
+            if mv_path.is_file():
+                self._send_bytes(mv_path.read_bytes(), "image/png", cache_control="no-cache")
+            else:
+                self._send_json({"error": "Planche multi-vues indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "convert":
+            target = qs.get("target", ["stl"])[0]
+            try:
+                data_bytes, mime_type, out_filename = convert_model_to_bytes(model, target)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                return
+            self._send_attachment(data_bytes, mime_type, out_filename)
         elif sub == "preview.glb":
             gpath = Path(model["preview_glb_path"]) if model["preview_glb_path"] else None
             if not gpath or not gpath.is_file() or gpath.suffix.lower() != ".glb":
-                src = Path(model["path"])
                 gpath = self.server.scanner.cache_dir / f"model_{model_id}.glb"
-                if src.is_file():
-                    parse_3d_file(src, cache_glb_path=gpath)
+                try:
+                    with materialize_model_path(model["path"]) as src:
+                        if src.is_file():
+                            parse_3d_file(src, cache_glb_path=gpath)
+                except (OSError, ValueError):
+                    pass
             if gpath and gpath.is_file():
                 self._send_bytes(gpath.read_bytes(), "model/gltf-binary", cache_control="private, max-age=300")
             else:
@@ -241,22 +327,28 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             if ppath and not str(ppath).endswith(".pc.json"):
                 ppath = ppath.with_suffix(".pc.json")
             if not ppath or not ppath.is_file():
-                src = Path(model["path"])
                 base_glb = self.server.scanner.cache_dir / f"model_{model_id}.glb"
-                if src.is_file():
-                    parse_3d_file(src, cache_glb_path=base_glb)
-                    ppath = base_glb.with_suffix(".pc.json")
+                try:
+                    with materialize_model_path(model["path"]) as src:
+                        if src.is_file():
+                            parse_3d_file(src, cache_glb_path=base_glb)
+                            ppath = base_glb.with_suffix(".pc.json")
+                except (OSError, ValueError):
+                    pass
             if ppath and ppath.is_file():
                 self._send_bytes(ppath.read_bytes(), "application/json; charset=utf-8")
             else:
                 self._send_json({"error": "Nuage de points indisponible"}, HTTPStatus.NOT_FOUND)
         elif sub == "raw":
-            src = Path(model["path"])
-            if src.is_file():
-                ct = MIME_MAP.get(src.suffix.lower(), "application/octet-stream")
-                self._send_bytes(src.read_bytes(), ct)
-            else:
-                self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
+            try:
+                with materialize_model_path(model["path"]) as src:
+                    if src.is_file():
+                        ct = MIME_MAP.get(src.suffix.lower(), "application/octet-stream")
+                        self._send_bytes(src.read_bytes(), ct)
+                        return
+            except (OSError, ValueError):
+                pass
+            self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
         else:
             self._send_json({"error": "Sous-ressource inconnue"}, HTTPStatus.NOT_FOUND)
 
@@ -303,8 +395,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     m = self.server.db.get_model(int(mid))
                     if not m:
                         continue
-                    src = Path(m["path"])
-                    parsed = parse_3d_file(src) if src.is_file() else None
+                    parsed = None
+                    try:
+                        with materialize_model_path(m["path"]) as src:
+                            parsed = parse_3d_file(src) if src.is_file() else None
+                    except (OSError, ValueError):
+                        parsed = None
                     ai_res = classify_shape_with_ai(m, parsed, cfg)
                     self.server.db.update_model_ai_meta(int(mid), ai_res, apply_theme=apply_theme)
                     results.append({"id": int(mid), **ai_res})
@@ -316,11 +412,98 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 cfg = load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=False)
-                src = Path(m["path"])
-                parsed = parse_3d_file(src) if src.is_file() else None
+                parsed = None
+                try:
+                    with materialize_model_path(m["path"]) as src:
+                        parsed = parse_3d_file(src) if src.is_file() else None
+                except (OSError, ValueError):
+                    parsed = None
                 ai_res = classify_shape_with_ai(m, parsed, cfg)
                 updated_model = self.server.db.update_model_ai_meta(model_id, ai_res, apply_theme=bool(body.get("apply", True)))
                 self._send_json({"ai": ai_res, "model": updated_model})
+            elif path.startswith("/api/models/") and path.endswith("/parametric"):
+                model_id = int(path.split("/")[3])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                if m["ext"].lower() not in (".scad", ".pycad"):
+                    self._send_json({"error": "Ce modèle n'est pas un script CAO paramétrique"}, HTTPStatus.BAD_REQUEST)
+                    return
+                raw_params = body.get("parameters", {})
+                if isinstance(raw_params, list):
+                    overrides = {
+                        str(item["name"]): item["value"]
+                        for item in raw_params
+                        if isinstance(item, dict) and "name" in item and "value" in item
+                    }
+                elif isinstance(raw_params, dict):
+                    overrides = dict(raw_params)
+                else:
+                    overrides = {}
+
+                with materialize_model_path(m["path"]) as src_path:
+                    res = evaluate_parametric_file(src_path, overrides=overrides)
+
+                scene = res.get("scene")
+                if not res.get("ok") or scene is None or len(scene.geometry) == 0:
+                    self._send_json(
+                        {"ok": False, "error": res.get("error") or "Échec de compilation paramétrique"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                extra_meta = dict(m.get("extra_meta", {}))
+                extra_meta["parameters"] = res.get("parameters", [])
+                extra_meta["parametric_engine"] = res.get("engine", "")
+                extra_meta.update(res.get("cad_meta", {}))
+                extra_meta.pop("parse_error", None)
+
+                parsed_param = ParsedModel(ext=m["ext"], family=m["family"], extra_meta=extra_meta)
+                _finalize_scene_metrics(
+                    parsed_param,
+                    scene,
+                    override_vol_cm3=res.get("volume_cm3"),
+                    override_area_cm2=res.get("area_cm2"),
+                )
+
+                glb_path = (
+                    Path(m["preview_glb_path"])
+                    if m.get("preview_glb_path") and str(m["preview_glb_path"]).lower().endswith(".glb")
+                    else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
+                )
+                thumb_path = (
+                    Path(m["thumb_path"])
+                    if m.get("thumb_path")
+                    else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                )
+                export_preview_cache(parsed_param, glb_path)
+                generate_model_thumbnail(parsed_param, thumb_path, size=512)
+                mv_cached = thumb_path.parent / f"{thumb_path.stem}_mv.png"
+                if mv_cached.is_file():
+                    try:
+                        mv_cached.unlink()
+                    except OSError:
+                        pass
+
+                updated_model = self.server.db.update_model_geometry(
+                    model_id,
+                    vertex_count=parsed_param.vertex_count,
+                    face_count=parsed_param.face_count,
+                    body_count=parsed_param.body_count,
+                    is_watertight=parsed_param.is_watertight,
+                    is_point_cloud=parsed_param.is_point_cloud,
+                    dim_x=parsed_param.dim_x,
+                    dim_y=parsed_param.dim_y,
+                    dim_z=parsed_param.dim_z,
+                    volume_cm3=parsed_param.volume_cm3,
+                    area_cm2=parsed_param.area_cm2,
+                    can_render_3d=parsed_param.can_render_3d,
+                    thumb_path=str(thumb_path),
+                    preview_glb_path=str(glb_path),
+                    extra_meta=parsed_param.extra_meta,
+                )
+                self._send_json({"ok": True, "model": updated_model})
             elif path == "/api/scan/cancel":
                 self._send_json(self.server.scanner.cancel())
             elif path == "/api/models/batch":
@@ -381,13 +564,70 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 tpath.parent.mkdir(parents=True, exist_ok=True)
                 tpath.write_bytes(raw_png)
                 self._send_json({"ok": True, "size": len(raw_png)})
+            elif path == "/api/smart-views":
+                name = str(body.get("name", "")).strip()
+                if not name:
+                    self._send_json({"error": "Nom de vue intelligente requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                icon = str(body.get("icon", "⚡")).strip() or "⚡"
+                raw_filters = body.get("filters", {})
+                if isinstance(raw_filters, str):
+                    try:
+                        raw_filters = json.loads(raw_filters)
+                    except Exception:
+                        raw_filters = {}
+                view = self.server.db.create_smart_view(
+                    name=name,
+                    icon=icon,
+                    filters=raw_filters if isinstance(raw_filters, dict) else {},
+                )
+                self._send_json(view)
+            elif path == "/api/watcher":
+                folder_path = str(body.get("path", "")).strip()
+                if not folder_path:
+                    self._send_json({"error": "Chemin de dossier requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                enabled = bool(body.get("enabled", True))
+                self._send_json(self.server.db.add_watched_folder(folder_path, enabled=enabled))
+            elif path == "/api/library/reconcile":
+                self._send_json(self.server.db.reconcile_library_paths())
+            elif path == "/api/integrations/config":
+                overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else body
+                apps = save_external_apps_config(self.server.data_dir / "integrations.json", overrides)
+                self._send_json({"ok": True, "apps": apps})
+            elif path == "/api/integrations/open":
+                app_id = str(body.get("app_id", "")).strip()
+                if not app_id:
+                    self._send_json({"error": "Application cible requise"}, HTTPStatus.BAD_REQUEST)
+                    return
+                model_ids = body.get("model_ids", [])
+                if not model_ids and body.get("model_id") is not None:
+                    model_ids = [body["model_id"]]
+                records = [m for mid in model_ids if (m := self.server.db.get_model(int(mid))) is not None]
+                if not records:
+                    self._send_json({"error": "Aucun modèle valide sélectionné"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    res = open_models_in_app(
+                        app_id=app_id,
+                        model_records=records,
+                        config_path=self.server.data_dir / "integrations.json",
+                        staging_dir=self.server.data_dir / "staging",
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             elif path.startswith("/api/models/") and path.endswith("/reveal"):
                 model_id = int(path.split("/")[3])
                 model = self.server.db.get_model(model_id)
                 if not model:
                     self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
                     return
-                win_path = str(Path(model["path"]))
+                disk_target = split_archive_path(model["path"])[0] if is_virtual_archive_path(model["path"]) else Path(model["path"])
+                win_path = str(disk_target)
                 cmd = f'explorer.exe /select,"{win_path}"'
                 if not body.get("dry_run") and os.name == "nt":
                     subprocess.Popen(["explorer.exe", f"/select,{win_path}"])
@@ -432,6 +672,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok})
             elif len(parts) == 3 and parts[0] == "api" and parts[1] == "rules" and parts[2].isdigit():
                 ok = self.server.db.delete_rule(int(parts[2]))
+                self._send_json({"ok": ok})
+            elif len(parts) == 3 and parts[0] == "api" and parts[1] == "smart-views" and parts[2].isdigit():
+                ok = self.server.db.delete_smart_view(int(parts[2]))
+                self._send_json({"ok": ok})
+            elif len(parts) == 3 and parts[0] == "api" and parts[1] == "watcher" and parts[2].isdigit():
+                ok = self.server.db.delete_watched_folder(int(parts[2]))
                 self._send_json({"ok": ok})
             else:
                 self._send_json({"error": "Endpoint DELETE inconnu"}, HTTPStatus.NOT_FOUND)
