@@ -203,15 +203,43 @@ def list_external_apps(config_path: Path) -> list[dict[str, Any]]:
     return apps
 
 
+def validate_local_executable_path(raw_path: str) -> str:
+    """Validate that an external app path is an existing local executable (never UNC or network share)."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("\\\\") or cleaned.startswith("//"):
+        raise ValueError("Network / UNC executable paths are forbidden for security")
+    p = Path(cleaned)
+    try:
+        resolved = p.resolve()
+    except OSError as exc:
+        raise ValueError("Invalid executable path") from exc
+    if str(resolved).startswith("\\\\") or str(resolved).startswith("//"):
+        raise ValueError("Network / UNC executable paths are forbidden for security")
+    if os.name == "nt":
+        if resolved.suffix.lower() != ".exe":
+            raise ValueError("Only local .exe executables are allowed on Windows")
+        if resolved.drive:
+            import ctypes
+
+            drive_root = f"{resolved.drive}\\"
+            if int(ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(drive_root))) == 4:
+                raise ValueError("Remote / mapped network drive executables are forbidden for security")
+    if not resolved.is_file():
+        raise ValueError("Local executable file does not exist")
+    return str(resolved)
+
+
 def save_external_apps_config(config_path: Path, overrides: dict[str, str]) -> list[dict[str, Any]]:
-    """Persist user executable path overrides to integrations.json and return updated app list."""
+    """Persist validated local executable path overrides to integrations.json and return updated app list."""
     existing = _load_overrides(config_path)
     for app_id, path_val in (overrides or {}).items():
         if app_id not in KNOWN_APPS:
             continue
         cleaned = str(path_val or "").strip()
         if cleaned:
-            existing[app_id] = cleaned
+            existing[app_id] = validate_local_executable_path(cleaned)
         else:
             existing.pop(app_id, None)
 
@@ -276,11 +304,32 @@ def convert_model_to_bytes(model_record: dict[str, Any], target_ext: str) -> tup
 
         src_lower = src_path.name.lower()
         src_ext = src_path.suffix.lower()
+        is_pycad_src = src_lower.endswith((".pycad", ".cad.py", ".ocp.py", ".cq.py", ".b123d.py"))
+
+        if is_pycad_src:
+            if is_virtual_archive_path(raw_path):
+                raise ValueError("Security refusal: cannot convert Python CAD script inside a ZIP archive")
+            if norm_ext == "step":
+                if not model_record.get("can_render_3d") or model_record.get("extra_meta", {}).get("execution_required"):
+                    raise ValueError("Execute and approve this Python CAD script in 3D Studio first before converting")
+                from backend.parametric import export_parametric_bytes
+
+                data = export_parametric_bytes(src_path, None, "step")
+                return data, mime_type, out_filename
+            cached_glb = Path(str(model_record.get("preview_glb_path") or ""))
+            if not cached_glb.is_file():
+                raise ValueError("Execute and approve this Python CAD script in 3D Studio first before converting")
+            import trimesh
+
+            scene = trimesh.load(str(cached_glb), force="scene")
+            exported = scene.export(file_type=norm_ext)
+            data_bytes = exported.encode("utf-8") if isinstance(exported, str) else bytes(exported)
+            return data_bytes, mime_type, out_filename
 
         if norm_ext == "step":
             if src_ext in (".step", ".stp"):
                 return src_path.read_bytes(), mime_type, out_filename
-            if src_lower.endswith(_PARAMETRIC_CAD_SUFFIXES):
+            if src_lower.endswith(".scad"):
                 from backend.parametric import export_parametric_bytes
 
                 data = export_parametric_bytes(src_path, None, "step")
@@ -346,6 +395,8 @@ def open_models_in_app(
             prepared_paths.append(str(Path(raw_path)))
 
     exe_path = app_info["exe_path"] or app_id
+    if not dry_run:
+        exe_path = validate_local_executable_path(exe_path)
     cmd = [exe_path, *prepared_paths]
     if not dry_run:
         subprocess.Popen(cmd)

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
+import secrets
 import subprocess
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,6 +73,7 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.scanner = scanner
         self.data_dir = Path(data_dir)
         self.frontend_dir = Path(frontend_dir)
+        self.api_token: str = secrets.token_urlsafe(32)
         self.watcher = FolderWatchManager(
             get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
             on_folder_changed_fn=lambda folder: self.scanner.scan_folder_quick(folder),
@@ -139,6 +142,62 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _enforce_request_security(self, *, mutating: bool, is_api: bool) -> bool:
+        """Guard against DNS rebinding, cross-site requests, and CSRF on the local HTTP server."""
+        port = int(self.server.server_address[1])
+        allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+            self._send_json({"error": "Host requis"}, HTTPStatus.FORBIDDEN)
+            return False
+        if host_hdr.startswith("["):
+            bracket_end = host_hdr.find("]")
+            host_only = host_hdr[: bracket_end + 1].lower() if bracket_end != -1 else host_hdr.lower()
+            port_part = host_hdr[bracket_end + 2 :] if bracket_end != -1 and host_hdr[bracket_end + 1 : bracket_end + 2] == ":" else ""
+        elif ":" in host_hdr:
+            host_only, port_part = host_hdr.rsplit(":", 1)
+            host_only = host_only.lower()
+        else:
+            host_only, port_part = host_hdr.lower(), ""
+
+        if host_only not in allowed_hosts:
+            self._send_json({"error": "Host non autorisé"}, HTTPStatus.FORBIDDEN)
+            return False
+        if port_part and (not port_part.isdigit() or int(port_part) != port):
+            self._send_json({"error": "Port Host non autorisé"}, HTTPStatus.FORBIDDEN)
+            return False
+
+        if is_api or mutating:
+            sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                self._send_json({"error": "Requête cross-site refusée"}, HTTPStatus.FORBIDDEN)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if origin.lower() == "null":
+                    self._send_json({"error": "Origin nul refusé"}, HTTPStatus.FORBIDDEN)
+                    return False
+                parsed_o = urlparse(origin)
+                o_host = (parsed_o.hostname or "").lower()
+                o_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
+                if parsed_o.scheme not in ("http", "https") or o_host not in ("127.0.0.1", "localhost", "::1") or o_port != port:
+                    self._send_json({"error": "Origin non autorisé"}, HTTPStatus.FORBIDDEN)
+                    return False
+
+        if mutating:
+            if self.command in ("POST", "PATCH"):
+                ctype = (self.headers.get("Content-Type") or "").strip().lower()
+                if not ctype.startswith("application/json"):
+                    self._send_json({"error": "Content-Type application/json requis"}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                    return False
+            supplied = (self.headers.get("X-PolyVault-Token") or "").strip()
+            if not supplied or not hmac.compare_digest(supplied, self.server.api_token):
+                self._send_json({"error": "Jeton CSRF invalide ou manquant"}, HTTPStatus.FORBIDDEN)
+                return False
+
+        return True
+
     def _serve_static(self, rel_path: str) -> None:
         clean = unquote(rel_path).lstrip("/")
         if not clean or clean == "/":
@@ -154,6 +213,13 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Fichier introuvable"}, HTTPStatus.NOT_FOUND)
             return
         ct = MIME_MAP.get(target.suffix.lower(), "application/octet-stream")
+        if clean == "index.html":
+            html = target.read_text(encoding="utf-8")
+            meta_tag = f'<meta name="polyvault-token" content="{self.server.api_token}" />'
+            if "</head>" in html:
+                html = html.replace("</head>", f"  {meta_tag}\n</head>", 1)
+            self._send_bytes(html.encode("utf-8"), ct, cache_control="no-store")
+            return
         cache = "public, max-age=3600" if "/vendor/" in f"/{clean}" else "no-cache"
         self._send_bytes(target.read_bytes(), ct, cache_control=cache)
 
@@ -161,6 +227,9 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
         qs = parse_qs(parsed_url.query)
+
+        if not self._enforce_request_security(mutating=False, is_api=path.startswith("/api/")):
+            return
 
         if path == "/favicon.ico":
             self.send_response(HTTPStatus.NO_CONTENT)
@@ -246,8 +315,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._handle_model_get(path, qs)
             else:
                 self._send_json({"error": "Endpoint inconnu"}, HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception:
+            self._send_json({"error": "Erreur interne du serveur / Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_model_get(self, path: str, qs: dict[str, list[str]]) -> None:
         parts = [p for p in path.split("/") if p]
@@ -353,6 +422,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Sous-ressource inconnue"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
+        if not self._enforce_request_security(mutating=True, is_api=True):
+            return
         path = urlparse(self.path).path
         body = self._read_json_body()
         try:
@@ -430,6 +501,19 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if m["ext"].lower() not in (".scad", ".pycad"):
                     self._send_json({"error": "Ce modèle n'est pas un script CAO paramétrique"}, HTTPStatus.BAD_REQUEST)
                     return
+                if m["ext"].lower() == ".pycad":
+                    if is_virtual_archive_path(m["path"]):
+                        self._send_json(
+                            {"error": "Refus de sécurité : exécution interdite depuis une archive ZIP"},
+                            HTTPStatus.FORBIDDEN,
+                        )
+                        return
+                    if not bool(body.get("confirm_execute", False)):
+                        self._send_json(
+                            {"error": "Confirmation explicite requise (confirm_execute=true) pour exécuter ce script Python"},
+                            HTTPStatus.FORBIDDEN,
+                        )
+                        return
                 raw_params = body.get("parameters", {})
                 if isinstance(raw_params, list):
                     overrides = {
@@ -443,7 +527,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     overrides = {}
 
                 with materialize_model_path(m["path"]) as src_path:
-                    res = evaluate_parametric_file(src_path, overrides=overrides)
+                    res = evaluate_parametric_file(src_path, overrides=overrides, allow_subprocess=True)
 
                 scene = res.get("scene")
                 if not res.get("ok") or scene is None or len(scene.geometry) == 0:
@@ -456,6 +540,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 extra_meta = dict(m.get("extra_meta", {}))
                 extra_meta["parameters"] = res.get("parameters", [])
                 extra_meta["parametric_engine"] = res.get("engine", "")
+                extra_meta["execution_required"] = False
                 extra_meta.update(res.get("cad_meta", {}))
                 extra_meta.pop("parse_error", None)
 
@@ -593,8 +678,11 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json(self.server.db.reconcile_library_paths())
             elif path == "/api/integrations/config":
                 overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else body
-                apps = save_external_apps_config(self.server.data_dir / "integrations.json", overrides)
-                self._send_json({"ok": True, "apps": apps})
+                try:
+                    apps = save_external_apps_config(self.server.data_dir / "integrations.json", overrides)
+                    self._send_json({"ok": True, "apps": apps})
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/integrations/open":
                 app_id = str(body.get("app_id", "")).strip()
                 if not app_id:
@@ -634,10 +722,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "command": cmd, "path": win_path})
             else:
                 self._send_json({"error": "Endpoint POST inconnu"}, HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception:
+            self._send_json({"error": "Erreur interne du serveur / Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_PATCH(self) -> None:
+        if not self._enforce_request_security(mutating=True, is_api=True):
+            return
         path = urlparse(self.path).path
         body = self._read_json_body()
         try:
@@ -660,10 +750,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json(updated)
             else:
                 self._send_json({"error": "Endpoint PATCH inconnu"}, HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception:
+            self._send_json({"error": "Erreur interne du serveur / Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_DELETE(self) -> None:
+        if not self._enforce_request_security(mutating=True, is_api=True):
+            return
         path = urlparse(self.path).path
         try:
             parts = [p for p in path.split("/") if p]
@@ -681,8 +773,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok})
             else:
                 self._send_json({"error": "Endpoint DELETE inconnu"}, HTTPStatus.NOT_FOUND)
-        except Exception as exc:
-            self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except Exception:
+            self._send_json({"error": "Erreur interne du serveur / Internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
 def create_server(

@@ -27,6 +27,11 @@ def compute_geo_hash(dim_x: float, dim_y: float, dim_z: float) -> str | None:
     return f"g:{round(dims[0], 1)}:{round(dims[1], 1)}:{round(dims[2], 1)}"
 
 
+def _sorted_dims(dim_x: float, dim_y: float, dim_z: float) -> tuple[float, float, float]:
+    d = sorted((float(dim_x or 0.0), float(dim_y or 0.0), float(dim_z or 0.0)))
+    return (d[0], d[1], d[2])
+
+
 def _build_fts5_match_expr(raw_query: str) -> str:
     tokens: list[str] = []
     for raw_tok in raw_query.split():
@@ -41,6 +46,9 @@ class LibraryDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._cache_version = 0
+        self._facets_cache: tuple[int, dict[str, Any]] | None = None
+        self._dashboard_cache: tuple[int, dict[str, Any]] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -48,6 +56,11 @@ class LibraryDatabase:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._init_schema()
+
+    def _invalidate_caches(self) -> None:
+        self._cache_version += 1
+        self._facets_cache = None
+        self._dashboard_cache = None
 
     def close(self) -> None:
         with self._lock:
@@ -85,6 +98,9 @@ class LibraryDatabase:
                 dim_x REAL NOT NULL DEFAULT 0.0,
                 dim_y REAL NOT NULL DEFAULT 0.0,
                 dim_z REAL NOT NULL DEFAULT 0.0,
+                dim_min REAL NOT NULL DEFAULT 0.0,
+                dim_mid REAL NOT NULL DEFAULT 0.0,
+                dim_max REAL NOT NULL DEFAULT 0.0,
                 volume_cm3 REAL NOT NULL DEFAULT 0.0,
                 area_cm2 REAL NOT NULL DEFAULT 0.0,
                 can_render_3d INTEGER NOT NULL DEFAULT 0,
@@ -190,7 +206,27 @@ class LibraryDatabase:
             self._conn.execute("ALTER TABLE models ADD COLUMN geo_hash TEXT")
         if "is_offline" not in cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0")
+        if "dim_min" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_min REAL NOT NULL DEFAULT 0.0")
+        if "dim_mid" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_mid REAL NOT NULL DEFAULT 0.0")
+        if "dim_max" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_max REAL NOT NULL DEFAULT 0.0")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_geohash ON models(geo_hash)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_dims_sorted ON models(dim_max, dim_mid, dim_min)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_indexed_at ON models(indexed_at DESC, id DESC)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_missing_indexed ON models(is_missing, indexed_at DESC, id DESC)")
+
+        # Single-SQL backfill for sorted dimensions on existing databases
+        self._conn.execute(
+            """
+            UPDATE models
+            SET dim_min = MIN(dim_x, dim_y, dim_z),
+                dim_max = MAX(dim_x, dim_y, dim_z),
+                dim_mid = (dim_x + dim_y + dim_z) - MIN(dim_x, dim_y, dim_z) - MAX(dim_x, dim_y, dim_z)
+            WHERE dim_max = 0 AND (dim_x > 0 OR dim_y > 0 OR dim_z > 0)
+            """
+        )
 
         # Seed default Smart Views when table is empty
         sv_cnt = int(self._conn.execute("SELECT COUNT(*) AS c FROM smart_views").fetchone()["c"])
@@ -269,6 +305,7 @@ class LibraryDatabase:
                 "UPDATE models SET storage_tier = ? WHERE LOWER(path) LIKE ?",
                 (clean_tier, f"{clean_prefix.lower()}%"),
             )
+            self._invalidate_caches()
             self._conn.commit()
         return {"prefix": clean_prefix, "tier": clean_tier, "label": label.strip()}
 
@@ -293,6 +330,7 @@ class LibraryDatabase:
         with self._lock:
             self._conn.execute("UPDATE models SET is_missing = 1, duplicate_group = NULL WHERE id = ?", (int(model_id),))
             self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
             self._conn.commit()
 
     def get_all_size_counts(self) -> Counter[int]:
@@ -314,11 +352,13 @@ class LibraryDatabase:
     def set_content_hash(self, model_id: int, content_hash: str) -> None:
         with self._lock:
             self._conn.execute("UPDATE models SET content_hash = ? WHERE id = ?", (content_hash, model_id))
+            self._invalidate_caches()
             self._conn.commit()
 
     def upsert_model(self, record: dict[str, Any], auto_tags: list[str] | None = None) -> int:
         now = time.time()
         geo_hash = compute_geo_hash(record["dim_x"], record["dim_y"], record["dim_z"])
+        dim_min, dim_mid, dim_max = _sorted_dims(record["dim_x"], record["dim_y"], record["dim_z"])
         with self._lock:
             existing = self._conn.execute(
                 "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
@@ -348,7 +388,7 @@ class LibraryDatabase:
                         content_hash=COALESCE(?, content_hash), geo_hash=?,
                         theme=?, theme_color=?, project_name=?, project_root=?,
                         vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
-                        dim_x=?, dim_y=?, dim_z=?, volume_cm3=?, area_cm2=?,
+                        dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
                         can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
                         indexed_at=?, is_missing=0, is_offline=0
                     WHERE id=?
@@ -361,6 +401,7 @@ class LibraryDatabase:
                         record["vertex_count"], record["face_count"], record["body_count"],
                         int(record["is_watertight"]), int(record["is_point_cloud"]),
                         record["dim_x"], record["dim_y"], record["dim_z"],
+                        dim_min, dim_mid, dim_max,
                         record["volume_cm3"], record["area_cm2"],
                         int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                         json.dumps(record.get("extra_meta", {}), ensure_ascii=False),
@@ -374,9 +415,9 @@ class LibraryDatabase:
                         path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash, geo_hash,
                         theme, theme_color, project_name, project_root,
                         vertex_count, face_count, body_count, is_watertight, is_point_cloud,
-                        dim_x, dim_y, dim_z, volume_cm3, area_cm2,
+                        dim_x, dim_y, dim_z, dim_min, dim_mid, dim_max, volume_cm3, area_cm2,
                         can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at, is_missing, is_offline
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
                     """,
                     (
                         record["path"], record["drive"], record.get("storage_tier", "local"),
@@ -386,6 +427,7 @@ class LibraryDatabase:
                         record["vertex_count"], record["face_count"], record["body_count"],
                         int(record["is_watertight"]), int(record["is_point_cloud"]),
                         record["dim_x"], record["dim_y"], record["dim_z"],
+                        dim_min, dim_mid, dim_max,
                         record["volume_cm3"], record["area_cm2"],
                         int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                         json.dumps(record.get("extra_meta", {}), ensure_ascii=False), now,
@@ -399,6 +441,7 @@ class LibraryDatabase:
                     self._attach_tag_unlocked(model_id, tname, is_auto=1)
 
             self._sync_fts_row_unlocked(model_id)
+            self._invalidate_caches()
             self._conn.commit()
             return model_id
 
@@ -422,6 +465,7 @@ class LibraryDatabase:
         extra_meta: dict[str, Any],
     ) -> dict[str, Any] | None:
         geo_hash = compute_geo_hash(dim_x, dim_y, dim_z)
+        dim_min, dim_mid, dim_max = _sorted_dims(dim_x, dim_y, dim_z)
         with self._lock:
             row = self._conn.execute("SELECT id FROM models WHERE id = ?", (int(model_id),)).fetchone()
             if not row:
@@ -431,7 +475,7 @@ class LibraryDatabase:
                 UPDATE models SET
                     geo_hash=?, vertex_count=?, face_count=?, body_count=?,
                     is_watertight=?, is_point_cloud=?,
-                    dim_x=?, dim_y=?, dim_z=?, volume_cm3=?, area_cm2=?,
+                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
                     can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?
                 WHERE id=?
                 """,
@@ -445,6 +489,9 @@ class LibraryDatabase:
                     float(dim_x),
                     float(dim_y),
                     float(dim_z),
+                    dim_min,
+                    dim_mid,
+                    dim_max,
                     float(volume_cm3),
                     float(area_cm2),
                     int(can_render_3d),
@@ -454,6 +501,7 @@ class LibraryDatabase:
                     int(model_id),
                 ),
             )
+            self._invalidate_caches()
             self._conn.commit()
         return self.get_model(int(model_id))
 
@@ -485,6 +533,7 @@ class LibraryDatabase:
                   )
                 """
             )
+            self._invalidate_caches()
             self._conn.commit()
             row = self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL").fetchone()
             return int(row["c"])
@@ -585,8 +634,13 @@ class LibraryDatabase:
         if filters.get("offline_only"):
             where.append("m.is_offline = 1")
         if filters.get("min_max_dim_mm") is not None and str(filters.get("min_max_dim_mm")) != "":
-            where.append("MAX(m.dim_x, m.dim_y, m.dim_z) >= ?")
+            where.append("m.dim_max >= ?")
             params.append(float(filters["min_max_dim_mm"]))
+        max_dim = filters.get("max_dim_mm")
+        if max_dim and len(max_dim) == 3:
+            plate = sorted([float(max_dim[0]), float(max_dim[1]), float(max_dim[2])])
+            where.append("m.dim_max > 0 AND m.dim_min <= ? AND m.dim_mid <= ? AND m.dim_max <= ?")
+            params.extend([plate[0], plate[1], plate[2]])
         if filters.get("recent_days") is not None and str(filters.get("recent_days")) != "":
             cutoff = time.time() - (float(filters["recent_days"]) * 86400.0)
             where.append("m.indexed_at >= ?")
@@ -610,9 +664,12 @@ class LibraryDatabase:
             "volume_desc": "m.volume_cm3 DESC",
         }
         order_sql = order_map.get(sort_key, order_map["recent"])
+        offset = max(0, int(filters.get("offset") or 0))
+        limit = max(1, min(1000, int(filters.get("limit") or 120)))
 
         q = str(filters.get("q") or "").strip()
         rows: list[sqlite3.Row] = []
+        total = 0
         if q:
             fts_expr = _build_fts5_match_expr(q)
             used_fts = False
@@ -622,9 +679,15 @@ class LibraryDatabase:
                 fts_where_sql = " AND ".join(fts_where)
                 try:
                     with self._lock:
+                        total = int(
+                            self._conn.execute(
+                                f"SELECT COUNT(*) AS c FROM models m WHERE {fts_where_sql}",
+                                tuple(fts_params),
+                            ).fetchone()["c"]
+                        )
                         rows = self._conn.execute(
-                            f"SELECT m.* FROM models m WHERE {fts_where_sql} ORDER BY {order_sql}",
-                            tuple(fts_params),
+                            f"SELECT m.* FROM models m WHERE {fts_where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                            (*fts_params, limit, offset),
                         ).fetchall()
                     used_fts = True
                 except sqlite3.OperationalError:
@@ -644,35 +707,31 @@ class LibraryDatabase:
                     like_params.extend([like, like, like, like, like, like, like])
                 like_where_sql = " AND ".join(like_where)
                 with self._lock:
+                    total = int(
+                        self._conn.execute(
+                            f"SELECT COUNT(*) AS c FROM models m WHERE {like_where_sql}",
+                            tuple(like_params),
+                        ).fetchone()["c"]
+                    )
                     rows = self._conn.execute(
-                        f"SELECT m.* FROM models m WHERE {like_where_sql} ORDER BY {order_sql}",
-                        tuple(like_params),
+                        f"SELECT m.* FROM models m WHERE {like_where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                        (*like_params, limit, offset),
                     ).fetchall()
         else:
             where_sql = " AND ".join(where)
             with self._lock:
+                total = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(*) AS c FROM models m WHERE {where_sql}",
+                        tuple(params),
+                    ).fetchone()["c"]
+                )
                 rows = self._conn.execute(
-                    f"SELECT m.* FROM models m WHERE {where_sql} ORDER BY {order_sql}",
-                    tuple(params),
+                    f"SELECT m.* FROM models m WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
                 ).fetchall()
 
-        hydrated = [self._hydrate_row(r) for r in rows]
-
-        # Build-plate sorted-dimension filter (handles rotated parts accurately)
-        max_dim = filters.get("max_dim_mm")
-        if max_dim and len(max_dim) == 3:
-            plate = sorted([float(max_dim[0]), float(max_dim[1]), float(max_dim[2])])
-            filtered_plate = []
-            for it in hydrated:
-                dims = sorted([float(it["dim_x"]), float(it["dim_y"]), float(it["dim_z"])])
-                if dims[2] > 0 and dims[0] <= plate[0] and dims[1] <= plate[1] and dims[2] <= plate[2]:
-                    filtered_plate.append(it)
-            hydrated = filtered_plate
-
-        total = len(hydrated)
-        offset = max(0, int(filters.get("offset") or 0))
-        limit = max(1, min(1000, int(filters.get("limit") or 120)))
-        page_items = self._attach_tags_and_collections(hydrated[offset : offset + limit])
+        page_items = self._attach_tags_and_collections([self._hydrate_row(r) for r in rows])
 
         return {
             "items": page_items,
@@ -684,6 +743,9 @@ class LibraryDatabase:
 
     def get_sidebar_facets(self) -> dict[str, Any]:
         with self._lock:
+            if self._facets_cache is not None and self._facets_cache[0] == self._cache_version:
+                return dict(self._facets_cache[1])
+            ver = self._cache_version
             total = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0").fetchone()["c"])
             favs = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND favorite = 1").fetchone()["c"])
             dups = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL").fetchone()["c"])
@@ -702,29 +764,33 @@ class LibraryDatabase:
                 "FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id "
                 "GROUP BY c.id ORDER BY c.name ASC"
             ).fetchall()
+            smart_views = self.list_smart_views()
 
-        formats = []
-        for r in f_rows:
-            spec = FORMAT_REGISTRY.get(r["ext"].lower())
-            formats.append({
-                "ext": r["ext"],
-                "label": spec.label if spec else r["ext"].lstrip(".").upper(),
-                "family": r["family"],
-                "badge_color": spec.badge_color if spec else "#64748b",
-                "count": int(r["count"]),
-            })
+            formats = []
+            for r in f_rows:
+                spec = FORMAT_REGISTRY.get(r["ext"].lower())
+                formats.append({
+                    "ext": r["ext"],
+                    "label": spec.label if spec else r["ext"].lstrip(".").upper(),
+                    "family": r["family"],
+                    "badge_color": spec.badge_color if spec else "#64748b",
+                    "count": int(r["count"]),
+                })
 
-        return {
-            "total_models": total,
-            "favorites_count": favs,
-            "duplicates_count": dups,
-            "projects_count": projs,
-            "themes": [{"theme": r["theme"], "color": r["theme_color"], "count": int(r["count"])} for r in t_rows],
-            "formats": formats,
-            "drives": [{"drive": r["drive"], "count": int(r["count"]), "size_bytes": int(r["bytes"] or 0)} for r in d_rows],
-            "collections": [dict(r) for r in c_rows],
-            "smart_views": self.list_smart_views(),
-        }
+            result = {
+                "total_models": total,
+                "favorites_count": favs,
+                "duplicates_count": dups,
+                "projects_count": projs,
+                "themes": [{"theme": r["theme"], "color": r["theme_color"], "count": int(r["count"])} for r in t_rows],
+                "formats": formats,
+                "drives": [{"drive": r["drive"], "count": int(r["count"]), "size_bytes": int(r["bytes"] or 0)} for r in d_rows],
+                "collections": [dict(r) for r in c_rows],
+                "smart_views": smart_views,
+            }
+            if self._cache_version == ver:
+                self._facets_cache = (ver, result)
+            return dict(result)
 
     def update_model_user_fields(
         self,
@@ -775,6 +841,7 @@ class LibraryDatabase:
                         (model_id, t.strip()),
                     )
             self._sync_fts_row_unlocked(model_id)
+            self._invalidate_caches()
             self._conn.commit()
         return self.get_model(model_id)
 
@@ -985,6 +1052,7 @@ class LibraryDatabase:
                     (json.dumps(meta, ensure_ascii=False), int(mid)),
                 )
                 self._sync_fts_row_unlocked(int(mid))
+                self._invalidate_caches()
                 self._conn.commit()
             moved += 1
             items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
@@ -1005,6 +1073,7 @@ class LibraryDatabase:
                 "UPDATE models SET extra_meta_json = ? WHERE id = ?",
                 (json.dumps(meta, ensure_ascii=False), model_id),
             )
+            self._invalidate_caches()
             self._conn.commit()
         if apply_theme:
             return self.update_model_user_fields(
@@ -1015,50 +1084,122 @@ class LibraryDatabase:
         return self.get_model(model_id)
 
     def get_dashboard_summary(self) -> dict[str, Any]:
-        facets = self.get_sidebar_facets()
-        dups = self.get_duplicates_summary()
-        projects = self.get_projects_summary()
         with self._lock:
-            total_bytes = int(self._conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS s FROM models WHERE is_missing = 0").fetchone()["s"])
-            total_faces = int(self._conn.execute("SELECT COALESCE(SUM(face_count), 0) AS s FROM models WHERE is_missing = 0").fetchone()["s"])
+            if self._dashboard_cache is not None and self._dashboard_cache[0] == self._cache_version:
+                return dict(self._dashboard_cache[1])
+            ver = self._cache_version
+            facets = self.get_sidebar_facets()
+            totals_row = self._conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) AS s, COALESCE(SUM(face_count), 0) AS f FROM models WHERE is_missing = 0"
+            ).fetchone()
+            total_bytes = int(totals_row["s"])
+            total_faces = int(totals_row["f"])
+
+            wasted_row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(size_bytes * (cnt - 1)), 0) AS wasted
+                FROM (
+                    SELECT duplicate_group, MIN(size_bytes) AS size_bytes, COUNT(*) AS cnt
+                    FROM models
+                    WHERE is_missing = 0 AND duplicate_group IS NOT NULL
+                    GROUP BY duplicate_group
+                    HAVING COUNT(*) > 1
+                )
+                """
+            ).fetchone()
+            wasted_bytes = int(wasted_row["wasted"]) if wasted_row else 0
+
+            proj_rows = self._conn.execute(
+                """
+                SELECT project_name, MIN(project_root) AS project_root, MIN(drive) AS drive,
+                       COUNT(*) AS model_count, COALESCE(SUM(size_bytes), 0) AS total_size_bytes
+                FROM models
+                WHERE is_missing = 0
+                GROUP BY project_name
+                ORDER BY model_count DESC, LOWER(project_name) ASC
+                LIMIT 6
+                """
+            ).fetchall()
+
+            top_projects: list[dict[str, Any]] = []
+            for pr in proj_rows:
+                pname = pr["project_name"]
+                dom_row = self._conn.execute(
+                    """
+                    SELECT theme, theme_color, COUNT(*) AS c
+                    FROM models
+                    WHERE is_missing = 0 AND project_name = ?
+                    GROUP BY theme
+                    ORDER BY c DESC, theme ASC
+                    LIMIT 1
+                    """,
+                    (pname,),
+                ).fetchone()
+                ext_rows = self._conn.execute(
+                    "SELECT DISTINCT ext FROM models WHERE is_missing = 0 AND project_name = ?",
+                    (pname,),
+                ).fetchall()
+                prev_rows = self._conn.execute(
+                    "SELECT id FROM models WHERE is_missing = 0 AND project_name = ? ORDER BY id ASC LIMIT 4",
+                    (pname,),
+                ).fetchall()
+                fmts = sorted({
+                    (FORMAT_REGISTRY.get(er["ext"].lower()).label if FORMAT_REGISTRY.get(er["ext"].lower()) else er["ext"].lstrip(".").upper())
+                    for er in ext_rows
+                })
+                top_projects.append({
+                    "project_name": pname,
+                    "project_root": pr["project_root"],
+                    "drive": pr["drive"],
+                    "model_count": int(pr["model_count"]),
+                    "total_size_bytes": int(pr["total_size_bytes"]),
+                    "formats": fmts,
+                    "dominant_theme": dom_row["theme"] if dom_row else "À classer / Divers",
+                    "theme_color": dom_row["theme_color"] if dom_row else "#6366f1",
+                    "preview_model_ids": [int(r["id"]) for r in prev_rows],
+                })
+
             recent_rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 ORDER BY indexed_at DESC, id DESC LIMIT 8"
             ).fetchall()
             last_scan_row = self._conn.execute(
                 "SELECT * FROM scan_history ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        recent = self._attach_tags_and_collections([self._hydrate_row(r) for r in recent_rows])
-        last_scan = None
-        if last_scan_row:
-            st_ts = float(last_scan_row["started_at"])
-            fin_ts = float(last_scan_row["finished_at"])
-            last_scan = {
-                "roots": json.loads(last_scan_row["roots_json"] or "[]"),
-                "started_at_iso": datetime.datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
-                "finished_at_iso": datetime.datetime.fromtimestamp(fin_ts).strftime("%Y-%m-%d %H:%M:%S") if fin_ts > 0 else "",
-                "elapsed_sec": round(max(0.0, fin_ts - st_ts), 2),
-                "matched_3d": int(last_scan_row["matched_3d"]),
-                "status": last_scan_row["status"],
+            recent = self._attach_tags_and_collections([self._hydrate_row(r) for r in recent_rows])
+            last_scan = None
+            if last_scan_row:
+                st_ts = float(last_scan_row["started_at"])
+                fin_ts = float(last_scan_row["finished_at"])
+                last_scan = {
+                    "roots": json.loads(last_scan_row["roots_json"] or "[]"),
+                    "started_at_iso": datetime.datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+                    "finished_at_iso": datetime.datetime.fromtimestamp(fin_ts).strftime("%Y-%m-%d %H:%M:%S") if fin_ts > 0 else "",
+                    "elapsed_sec": round(max(0.0, fin_ts - st_ts), 2),
+                    "matched_3d": int(last_scan_row["matched_3d"]),
+                    "status": last_scan_row["status"],
+                }
+            result = {
+                "total_models": facets["total_models"],
+                "total_size_bytes": total_bytes,
+                "total_faces": total_faces,
+                "projects_count": facets["projects_count"],
+                "favorites_count": facets["favorites_count"],
+                "duplicates_count": facets["duplicates_count"],
+                "wasted_bytes": wasted_bytes,
+                "themes": facets["themes"],
+                "formats": facets["formats"],
+                "drives": facets["drives"],
+                "top_projects": top_projects,
+                "recent_models": recent,
+                "last_scan": last_scan,
+                "builtin_themes": [
+                    {"label": t.label_fr, "label_en": t.label_en, "color": t.color, "icon": t.icon}
+                    for t in BUILTIN_THEMES
+                ],
             }
-        return {
-            "total_models": facets["total_models"],
-            "total_size_bytes": total_bytes,
-            "total_faces": total_faces,
-            "projects_count": facets["projects_count"],
-            "favorites_count": facets["favorites_count"],
-            "duplicates_count": facets["duplicates_count"],
-            "wasted_bytes": dups["total_wasted_bytes"],
-            "themes": facets["themes"],
-            "formats": facets["formats"],
-            "drives": facets["drives"],
-            "top_projects": projects[:6],
-            "recent_models": recent,
-            "last_scan": last_scan,
-            "builtin_themes": [
-                {"label": t.label_fr, "label_en": t.label_en, "color": t.color, "icon": t.icon}
-                for t in BUILTIN_THEMES
-            ],
-        }
+            if self._cache_version == ver:
+                self._dashboard_cache = (ver, result)
+            return dict(result)
 
     # Collections CRUD
     def list_collections(self) -> list[dict[str, Any]]:
@@ -1070,6 +1211,7 @@ class LibraryDatabase:
                 "INSERT INTO collections (name, color, description, created_at) VALUES (?, ?, ?, ?)",
                 (name.strip(), color, description.strip(), time.time()),
             )
+            self._invalidate_caches()
             self._conn.commit()
             cid = int(cur.lastrowid)
         return {"id": cid, "name": name.strip(), "color": color, "description": description.strip(), "count": 0}
@@ -1077,6 +1219,7 @@ class LibraryDatabase:
     def delete_collection(self, collection_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+            self._invalidate_caches()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1090,6 +1233,7 @@ class LibraryDatabase:
                     (collection_id, int(mid), now),
                 )
                 added += cur.rowcount
+            self._invalidate_caches()
             self._conn.commit()
         return added
 
@@ -1105,6 +1249,7 @@ class LibraryDatabase:
                 "INSERT INTO theme_rules (pattern_type, pattern, target_theme, priority, created_at) VALUES (?, ?, ?, ?, ?)",
                 (pattern_type, pattern.strip(), target_theme.strip(), int(priority), time.time()),
             )
+            self._invalidate_caches()
             self._conn.commit()
             rid = int(cur.lastrowid)
             row = self._conn.execute("SELECT * FROM theme_rules WHERE id = ?", (rid,)).fetchone()
@@ -1113,6 +1258,7 @@ class LibraryDatabase:
     def delete_rule(self, rule_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM theme_rules WHERE id = ?", (rule_id,))
+            self._invalidate_caches()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1130,6 +1276,7 @@ class LibraryDatabase:
                 )
                 self._sync_fts_row_unlocked(int(d["id"]))
                 updated += 1
+            self._invalidate_caches()
             self._conn.commit()
         return updated
 
@@ -1285,6 +1432,7 @@ class LibraryDatabase:
                     )
                     if is_miss:
                         self._sync_fts_row_unlocked(mid)
+                self._invalidate_caches()
                 self._conn.commit()
             if missing > 0:
                 self.recompute_duplicates()
@@ -1325,6 +1473,7 @@ class LibraryDatabase:
                 "INSERT INTO smart_views (name, icon, filters_json, created_at) VALUES (?, ?, ?, ?)",
                 (clean_name, clean_icon, json.dumps(clean_filters, ensure_ascii=False), now),
             )
+            self._invalidate_caches()
             self._conn.commit()
             vid = int(cur.lastrowid)
         return {
@@ -1338,6 +1487,7 @@ class LibraryDatabase:
     def delete_smart_view(self, view_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM smart_views WHERE id = ?", (int(view_id),))
+            self._invalidate_caches()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -1402,4 +1552,5 @@ class LibraryDatabase:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (json.dumps(roots), started_at, finished_at, matched, indexed_new, skipped, status),
             )
+            self._invalidate_caches()
             self._conn.commit()

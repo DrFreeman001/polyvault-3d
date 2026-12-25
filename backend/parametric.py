@@ -1937,13 +1937,15 @@ def _evaluate_scad_via_cli(
 
 def _is_pycad_file(path: Path) -> bool:
     low_name = path.name.lower()
-    return low_name.endswith((".pycad", ".cad.py", ".ocp.py", ".py"))
+    return low_name.endswith((".pycad", ".cad.py", ".ocp.py", ".cq.py", ".b123d.py"))
 
 
 def evaluate_parametric_file(
     path: Path,
     overrides: dict[str, Any] | None = None,
     timeout_sec: float = 12.0,
+    *,
+    allow_subprocess: bool = True,
 ) -> dict[str, Any]:
     """Evaluate a parametric .scad or .pycad/*.cad.py/*.ocp.py file into an OCP shape & trimesh Scene."""
     from backend.parsers import _tessellate_ocp_shape
@@ -1990,9 +1992,10 @@ def evaluate_parametric_file(
                 "error": "",
             }
         except Exception as scad_exc:
-            openscad_bin = _find_openscad_binary()
-            if openscad_bin:
-                return _evaluate_scad_via_cli(file_path, effective_params, merged_overrides or None, openscad_bin, timeout_sec)
+            if allow_subprocess:
+                openscad_bin = _find_openscad_binary()
+                if openscad_bin:
+                    return _evaluate_scad_via_cli(file_path, effective_params, merged_overrides or None, openscad_bin, timeout_sec)
             return {
                 "ok": False,
                 "shape": None,
@@ -2013,6 +2016,19 @@ def evaluate_parametric_file(
 
         raw_params = extract_pycad_parameters(code)
         effective_params = _apply_overrides_to_params(raw_params, overrides)
+
+        if not allow_subprocess:
+            return {
+                "ok": False,
+                "shape": None,
+                "scene": None,
+                "volume_cm3": 0.0,
+                "area_cm2": 0.0,
+                "cad_meta": {},
+                "parameters": effective_params,
+                "engine": "ocp_python",
+                "error": "Explicit execution confirmation required",
+            }
 
         with tempfile.TemporaryDirectory() as tmpd:
             tmp_brep = Path(tmpd) / "result.brep"

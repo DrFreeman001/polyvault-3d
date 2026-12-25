@@ -320,6 +320,9 @@ export const TRANSLATIONS = {
     toast_watcher_added: "Dossier ajouté à la surveillance automatique",
     toast_watcher_removed: "Surveillance retirée",
     toast_reconciled: "Réconciliation terminée : {missing} absent(s), {restored} restauré(s)",
+    confirm_run_pycad: "Sécurité : Voulez-vous exécuter le script Python « {name} » sur votre PC pour générer la géométrie 3D ? N'acceptez que pour un script de confiance.",
+    pycad_zip_blocked: "Sécurité : impossible d'exécuter un script Python directement depuis une archive ZIP.",
+    pycad_unbuilt_hint: "Script Python CAO non exécuté pendant le scan par sécurité. Vérifiez sa provenance puis cliquez sur Régénérer 3D.",
   },
   en: {
     page_title: "PolyVault 3D — Universal 3D Model Library",
@@ -616,6 +619,9 @@ export const TRANSLATIONS = {
     toast_watcher_added: "Folder added to background watcher",
     toast_watcher_removed: "Watched folder removed",
     toast_reconciled: "Reconcile complete: {missing} missing, {restored} restored",
+    confirm_run_pycad: "Security: Run Python script \"{name}\" on your PC to build 3D geometry? Only approve scripts you trust.",
+    pycad_zip_blocked: "Security: executing a Python script from inside a ZIP archive is blocked.",
+    pycad_unbuilt_hint: "Python CAD script was not executed during scan for safety. Verify its source, then click Rebuild 3D.",
   },
 };
 

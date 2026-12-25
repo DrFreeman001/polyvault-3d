@@ -984,7 +984,7 @@ def _parse_scad(path: Path, parsed: ParsedModel) -> ParsedModel:
     modules = re.findall(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
     line_count = len(text.splitlines())
 
-    res = evaluate_parametric_file(path)
+    res = evaluate_parametric_file(path, allow_subprocess=False)
     scene = res.get("scene")
     if res.get("ok") and scene is not None and len(scene.geometry) > 0:
         parsed.extra_meta["parameters"] = res.get("parameters", [])
@@ -1011,22 +1011,13 @@ def _parse_scad(path: Path, parsed: ParsedModel) -> ParsedModel:
 
 
 def _parse_pycad(path: Path, parsed: ParsedModel) -> ParsedModel:
-    from backend.parametric import evaluate_parametric_file
+    from backend.parametric import extract_pycad_parameters
 
-    res = evaluate_parametric_file(path)
-    parsed.extra_meta["parameters"] = res.get("parameters", [])
-    parsed.extra_meta["parametric_engine"] = res.get("engine", "ocp_python")
-    scene = res.get("scene")
-    if res.get("ok") and scene is not None and len(scene.geometry) > 0:
-        parsed.extra_meta.update(res.get("cad_meta", {}))
-        return _finalize_scene_metrics(
-            parsed,
-            scene,
-            override_vol_cm3=res.get("volume_cm3"),
-            override_area_cm2=res.get("area_cm2"),
-        )
-    if res.get("error"):
-        parsed.extra_meta["parse_error"] = str(res["error"])[:200]
+    code = path.read_text(encoding="utf-8", errors="ignore")
+    parsed.extra_meta["parameters"] = extract_pycad_parameters(code)
+    parsed.extra_meta["parametric_engine"] = "ocp_python"
+    parsed.extra_meta["execution_required"] = True
+    parsed.extra_meta["line_count"] = len(code.splitlines())
     return parsed
 
 

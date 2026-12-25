@@ -167,7 +167,10 @@ def run_browser_verification() -> None:
 
             # Switch to ENGLISH (EN) and verify full translation + reload persistence!
             page.locator("#btn-toggle-lang").click()
-            page.wait_for_timeout(300)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-zone=\"sidebar\"]')?.textContent || '').includes('Mechanical & CAD Engineering')",
+                timeout=10000,
+            )
             assert page.evaluate("() => document.documentElement.lang") == "en"
             assert "Overview" in (page.locator('[data-zone="sidebar"]').text_content() or "")
             assert "Mechanical & CAD Engineering" in (page.locator('[data-zone="sidebar"]').text_content() or "")

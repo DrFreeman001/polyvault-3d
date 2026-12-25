@@ -1,9 +1,19 @@
 /** PolyVault 3D REST API client */
 
+function getApiToken() {
+  return document.querySelector('meta[name="polyvault-token"]')?.content || "";
+}
+
 async function requestJSON(url, options = {}) {
+  const token = getApiToken();
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-PolyVault-Token": token } : {}),
+    ...(options.headers || {}),
+  };
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const text = await resp.text();
   let data = {};
@@ -62,10 +72,10 @@ export const api = {
       body: JSON.stringify({ app_id: appId, model_ids: modelIds }),
     }),
 
-  rebuildParametric: (id, parameters) =>
+  rebuildParametric: (id, parameters, confirmExecute = false) =>
     requestJSON("/api/models/" + id + "/parametric", {
       method: "POST",
-      body: JSON.stringify({ parameters }),
+      body: JSON.stringify({ parameters, confirm_execute: Boolean(confirmExecute) }),
     }),
   getConvertUrl: (id, target) =>
     "/api/models/" + id + "/convert?target=" + encodeURIComponent(target),

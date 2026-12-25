@@ -836,7 +836,7 @@ async function openViewer(modelId) {
     applySelectedViewerBed();
 
     if (!res.loaded) {
-      fallback.textContent = t("viewer_unavailable");
+      fallback.textContent = m.ext === ".pycad" ? t("pycad_unbuilt_hint") : t("viewer_unavailable");
       fallback.hidden = false;
     }
   } catch (err) {
@@ -887,7 +887,7 @@ function renderViewerInspector(m) {
   const paramBox = document.getElementById("inspector-parametric-inputs");
   const paramsList = normalizeParametricEntries(m);
   if (paramSec && paramBox) {
-    if (paramsList.length > 0) {
+    if (paramsList.length > 0 || m.ext === ".pycad") {
       paramSec.hidden = false;
       paramBox.innerHTML = paramsList
         .map((p) => {
@@ -2270,6 +2270,17 @@ function bindEvents() {
   });
   document.getElementById("btn-insp-rebuild-param").addEventListener("click", async (e) => {
     if (!state.activeModel) return;
+    let confirmExecute = false;
+    if (state.activeModel.ext === ".pycad") {
+      if (state.activeModel.is_archive_entry) {
+        showToast(t("pycad_zip_blocked"));
+        return;
+      }
+      if (!window.confirm(t("confirm_run_pycad", { name: state.activeModel.filename }))) {
+        return;
+      }
+      confirmExecute = true;
+    }
     const btn = e.currentTarget;
     const params = {};
     document.querySelectorAll("#inspector-parametric-inputs .param-input").forEach((inp) => {
@@ -2285,7 +2296,7 @@ function bindEvents() {
     const loading = document.getElementById("viewer-loading");
     loading.hidden = false;
     try {
-      const res = await api.rebuildParametric(state.activeModel.id, params);
+      const res = await api.rebuildParametric(state.activeModel.id, params, confirmExecute);
       const updated = res.model || res;
       state.activeModel = updated;
       state.thumbBust.set(updated.id, Date.now());
