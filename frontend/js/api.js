@@ -143,4 +143,12 @@ export const api = {
   reclassifyAll: () => requestJSON("/api/rules/reclassify", { method: "POST", body: JSON.stringify({}) }),
 
   organizeExport: (payload) => requestJSON("/api/organize/export", { method: "POST", body: JSON.stringify(payload) }),
+
+  dracoEstimate: (payload) => requestJSON("/api/draco/estimate", { method: "POST", body: JSON.stringify(payload) }),
+  dracoCompress: (payload) => requestJSON("/api/draco/compress", { method: "POST", body: JSON.stringify(payload) }),
+  dracoStatus: () => requestJSON("/api/draco/status"),
+  dracoCancel: () => requestJSON("/api/draco/cancel", { method: "POST", body: JSON.stringify({}) }),
+  getContextMenuStatus: () => requestJSON("/api/integrations/context-menu"),
+  setContextMenu: (action, lang) =>
+    requestJSON("/api/integrations/context-menu", { method: "POST", body: JSON.stringify({ action, lang }) }),
 };

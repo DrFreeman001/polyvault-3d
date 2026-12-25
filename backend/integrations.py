@@ -38,6 +38,7 @@ _MIME_TYPES: dict[str, str] = {
     "obj": "text/plain; charset=utf-8",
     "ply": "application/octet-stream",
     "step": "application/step",
+    "drc": "application/octet-stream",
 }
 
 
@@ -124,6 +125,16 @@ def _candidate_windows_paths() -> dict[str, dict[str, Any]]:
                 _p(pf, "OpenSCAD", "openscad.exe"),
                 _p(pf86, "OpenSCAD", "openscad.exe"),
                 _p(local_app, "Programs", "OpenSCAD", "openscad.exe"),
+            ],
+        },
+        "dracoconv": {
+            "id": "dracoconv",
+            "name": "DracoConv",
+            "category": "utility",
+            "which": ["dracoconv-gui", "dracoconv"],
+            "paths": [
+                _p(local_app, "Programs", "dracoconv", "dracoconv-gui.exe"),
+                _p(pf, "dracoconv", "dracoconv-gui.exe"),
             ],
         },
     }
@@ -338,6 +349,12 @@ def convert_model_to_bytes(model_record: dict[str, Any], target_ext: str) -> tup
                 data = _ocp_convert_to_step_bytes(src_path)
                 return data, mime_type, out_filename
             raise ValueError(f"Cannot convert {src_ext or src_path.name} to STEP")
+
+        if norm_ext == "drc":
+            from backend.draco_engine import encode_mesh_bytes_to_drc
+
+            data_bytes = encode_mesh_bytes_to_drc(src_path)
+            return data_bytes, mime_type, out_filename
 
         from backend.parsers import parse_3d_file
 

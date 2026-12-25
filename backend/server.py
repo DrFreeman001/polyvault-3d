@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from backend.ai_classifier import classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
+from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
 from backend.formats import list_formats_grouped
 from backend.integrations import (
     convert_model_to_bytes,
@@ -36,6 +37,11 @@ from backend.scanner import (
 )
 from backend.thumbnails import generate_model_thumbnail, render_multiview_sheet_png
 from backend.watcher import FolderWatchManager
+from backend.windows_context_menu import (
+    get_context_menu_status,
+    install_context_menu,
+    uninstall_context_menu,
+)
 
 MIME_MAP: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -74,15 +80,38 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.data_dir = Path(data_dir)
         self.frontend_dir = Path(frontend_dir)
         self.api_token: str = secrets.token_urlsafe(32)
+        self.draco_manager = DracoBatchManager(self.db, self.data_dir)
+        self._session_file = self.data_dir / ".server_session.json"
         self.watcher = FolderWatchManager(
             get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
             on_folder_changed_fn=lambda folder: self.scanner.scan_folder_quick(folder),
             is_busy_fn=lambda: self.scanner.get_status().get("status") in ("scanning", "cancelling"),
         )
         super().__init__(server_address, handler_cls)
+        self._write_session_file()
         self.watcher.start()
 
+    def _write_session_file(self) -> None:
+        try:
+            host = self.server_address[0] or "127.0.0.1"
+            port = int(self.server_address[1])
+            payload = {"url": f"http://{host}:{port}", "pid": os.getpid(), "token": self.api_token}
+            self._session_file.parent.mkdir(parents=True, exist_ok=True)
+            self._session_file.write_text(json.dumps(payload), encoding="utf-8")
+        except OSError:
+            pass
+
     def server_close(self) -> None:
+        try:
+            if getattr(self, "draco_manager", None) is not None:
+                self.draco_manager.cancel()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_session_file", None) is not None and self._session_file.is_file():
+                self._session_file.unlink()
+        except OSError:
+            pass
         try:
             if getattr(self, "watcher", None) is not None:
                 self.watcher.stop()
@@ -283,6 +312,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/integrations":
                 apps = list_external_apps(self.server.data_dir / "integrations.json")
                 self._send_json({"apps": apps})
+            elif path == "/api/integrations/context-menu":
+                self._send_json(get_context_menu_status())
+            elif path == "/api/draco/status":
+                self._send_json(self.server.draco_manager.get_status())
             elif path == "/api/models":
                 filters: dict[str, Any] = {}
                 for key in ("q", "theme", "project", "drive", "folder_prefix", "ext", "family", "tag", "sort"):
@@ -367,7 +400,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({"error": "Planche multi-vues indisponible"}, HTTPStatus.NOT_FOUND)
         elif sub == "convert":
-            target = qs.get("target", ["stl"])[0]
+            target = qs.get("target", qs.get("format", ["stl"]))[0]
             try:
                 data_bytes, mime_type, out_filename = convert_model_to_bytes(model, target)
             except ValueError as exc:
@@ -708,6 +741,70 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 except FileNotFoundError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            elif path == "/api/draco/estimate":
+                scope = str(body.get("scope") or "selection").strip().lower()
+                model_ids = [int(i) for i in body.get("model_ids", []) if str(i).isdigit()]
+                drive = str(body.get("drive") or "").strip()
+                models = self.server.db.get_models_for_draco_scope(scope, model_ids=model_ids, drive=drive)
+                settings = DracoEncodeSettings.from_dict(body)
+                est = estimate_draco_savings(models, settings, sample=bool(body.get("sample", False)))
+                self._send_json(est)
+            elif path == "/api/draco/compress":
+                scope = str(body.get("scope") or "selection").strip().lower()
+                model_ids = [int(i) for i in body.get("model_ids", []) if str(i).isdigit()]
+                drive = str(body.get("drive") or "").strip()
+                models = self.server.db.get_models_for_draco_scope(scope, model_ids=model_ids, drive=drive)
+                settings = DracoEncodeSettings.from_dict(body)
+                try:
+                    status = self.server.draco_manager.start_batch(
+                        models=models,
+                        settings=settings,
+                        originals=str(body.get("originals") or "keep"),
+                        mirror_dir=str(body.get("mirror_dir") or ""),
+                        confirm_replace=bool(body.get("confirm_replace", False)),
+                        sync=bool(body.get("sync", False)),
+                    )
+                    self._send_json(status)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            elif path == "/api/draco/cancel":
+                self._send_json(self.server.draco_manager.cancel())
+            elif path == "/api/integrations/context-menu":
+                action = str(body.get("action") or "status").strip().lower()
+                lang = str(body.get("lang") or "fr").strip().lower()
+                if action == "install":
+                    self._send_json(install_context_menu(lang=lang))
+                elif action == "uninstall":
+                    self._send_json(uninstall_context_menu())
+                else:
+                    self._send_json(get_context_menu_status())
+            elif path == "/api/cli/open-path":
+                raw_target = str(body.get("path") or "").strip()
+                mode = str(body.get("mode") or "open").strip().lower()
+                if not raw_target:
+                    self._send_json({"error": "Chemin requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                target_path = Path(raw_target).resolve()
+                if not target_path.exists():
+                    self._send_json({"error": "Chemin introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                if target_path.is_file():
+                    self.server.scanner.scan_sync([str(target_path.parent)])
+                    found = self.server.db.query_models({"folder_prefix": str(target_path), "limit": 5})
+                    mid = int(found["items"][0]["id"]) if found["items"] else None
+                    if mode == "draco" and mid is not None:
+                        target_hash = f"#view=models&draco=1&select={mid}"
+                    elif mid is not None:
+                        target_hash = f"#model={mid}"
+                    else:
+                        target_hash = "#view=models"
+                    self._send_json({"ok": True, "model_id": mid, "target_hash": target_hash})
+                else:
+                    self.server.scanner.scan_sync([str(target_path)])
+                    target_hash = "#view=models&draco=1" if mode == "draco" else "#view=models"
+                    self._send_json({"ok": True, "model_id": None, "target_hash": target_hash})
             elif path.startswith("/api/models/") and path.endswith("/reveal"):
                 model_id = int(path.split("/")[3])
                 model = self.server.db.get_model(model_id)

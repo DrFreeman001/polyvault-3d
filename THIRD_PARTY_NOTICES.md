@@ -14,3 +14,4 @@ At runtime, PolyVault 3D imports or loads the following open-source libraries as
 | **psutil** | Cross-platform hard-drive & partition enumeration | BSD-3-Clause |
 | **lxml** | XML parsing for 3MF & FreeCAD documents | BSD-3-Clause |
 | **manifold3d** | Mesh geometry support | Apache-2.0 |
+| **DracoConv** (`DrFreeman001/dracoconv`) | Calibrated Draco compression ratios, bit-exact & cKDTree verification, slicer topology preservation | Apache-2.0 |

@@ -135,6 +135,7 @@
           <button id="btn-toggle-ui-theme" class="icon-btn" aria-label="Theme">◐</button>
           <button id="btn-toggle-lang" class="icon-btn lang-btn" aria-label="Switch language">EN</button>
           <button id="btn-open-cmd" class="icon-btn" aria-label="Command palette" title="Ctrl+P">⌘</button>
+          <button id="btn-open-draco" class="btn-secondary" data-i18n="btn_open_draco">🗜️ Draco</button>
           <button id="btn-open-ai" class="btn-secondary" data-i18n="btn_open_ai">✨ IA Vision</button>
           <button id="btn-open-scan" class="btn-primary">
             <span data-i18n="btn_scan_drives">⌕ Scanner les disques</span>
@@ -159,6 +160,7 @@
         </div>
         <div class="batch-actions">
           <button id="btn-batch-compare" class="btn-secondary" disabled data-i18n="batch_compare_3d">⚖️ Comparer 3D</button>
+          <button id="btn-batch-draco" class="btn-secondary" data-i18n="btn_batch_draco">🗜️ Compresser Draco</button>
           <select id="batch-theme-select" class="select-ctrl" aria-label="Batch theme"></select>
           <button id="btn-batch-apply-theme" class="btn-secondary" data-i18n="batch_apply_theme">Appliquer thème</button>
           <select id="batch-collection-select" class="select-ctrl" aria-label="Batch collection"></select>
@@ -190,6 +192,7 @@
             <option value="obj">OBJ</option>
             <option value="ply">PLY</option>
             <option value="step">STEP</option>
+            <option value="drc">DRC (Draco)</option>
           </select>
           <div class="slicer-launch-group">
             <select id="viewer-slicer-select" class="select-ctrl" aria-label="External Slicer or CAD"></select>
@@ -524,6 +527,94 @@
         <button id="btn-cmd-close" class="icon-btn" aria-label="Close palette">✕</button>
       </div>
       <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <!-- Draco Batch Compression & Storage Gain Studio Modal -->
+  <div id="draco-modal" class="modal-overlay" data-zone="draco-modal" hidden role="dialog" aria-modal="true" aria-label="Draco Studio">
+    <div class="dialog-card dialog-lg">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="draco_modal_title">Studio de Compression Draco (.drc) — Moteur DracoConv</h2>
+          <p class="muted" data-i18n="draco_modal_sub">Compression vérifiée bit-exacte ou par tolérance mm, topologie OrcaSlicer/Bambu préservée et comparaison 3D Avant/Après.</p>
+        </div>
+        <button id="btn-draco-close" class="icon-btn" aria-label="Close Draco">✕</button>
+      </div>
+      <div class="dialog-body">
+        <div class="draco-grid-2">
+          <div>
+            <label class="field-label" for="draco-scope" data-i18n="draco_scope_label">Périmètre</label>
+            <select id="draco-scope" class="input-ctrl full-width">
+              <option value="selection" data-i18n="draco_scope_selection">Sélection actuelle</option>
+              <option value="all" data-i18n="draco_scope_all">Toute la bibliothèque</option>
+              <option value="drive" data-i18n="draco_scope_drive">Un disque / NAS spécifique</option>
+            </select>
+          </div>
+          <div id="draco-drive-wrap" hidden>
+            <label class="field-label" for="draco-drive-select" data-i18n="draco_drive_label">Disque / NAS cible</label>
+            <select id="draco-drive-select" class="input-ctrl full-width"></select>
+          </div>
+        </div>
+
+        <div class="draco-grid-2" style="margin-top:10px;">
+          <div>
+            <label class="field-label" for="draco-profile" data-i18n="draco_profile_label">Profil de qualité</label>
+            <select id="draco-profile" class="input-ctrl full-width">
+              <option value="lossless" data-i18n="draco_profile_lossless">Sans quantification (Bit-exact, 0 bit)</option>
+              <option value="orca" data-i18n="draco_profile_orca">Identique à OrcaSlicer / Bambu</option>
+              <option value="tolerance" data-i18n="draco_profile_tolerance">Tolérance garantie en mm</option>
+              <option value="fixed_bits" data-i18n="draco_profile_fixed">Quantification fixe (bits)</option>
+            </select>
+          </div>
+          <div id="draco-param-wrap" hidden>
+            <label class="field-label" id="draco-param-label" for="draco-param-input" data-i18n="draco_tol_label">Tolérance max (mm)</label>
+            <input id="draco-param-input" type="number" step="0.001" min="0.0001" max="10" value="0.001" class="input-ctrl full-width" />
+          </div>
+        </div>
+
+        <div style="margin-top:10px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
+          <label class="check-inline">
+            <input type="checkbox" id="chk-draco-topology" checked />
+            <span data-i18n="draco_keep_topology">Conserver la topologie slicer (évite les arêtes ouvertes)</span>
+          </label>
+          <button id="btn-draco-sample" class="btn-secondary" data-i18n="draco_sample_btn">🔬 Affiner sur échantillon réel</button>
+        </div>
+
+        <div id="draco-estimate-box" class="draco-estimate-box" style="margin-top:12px;"></div>
+
+        <div class="draco-grid-2" style="margin-top:12px;">
+          <div>
+            <label class="field-label" for="draco-originals" data-i18n="draco_originals_label">Sort des fichiers d'origine</label>
+            <select id="draco-originals" class="input-ctrl full-width">
+              <option value="keep" data-i18n="draco_orig_keep">Conserver l'original à côté (recommandé)</option>
+              <option value="mirror" data-i18n="draco_orig_mirror">Écrire dans un dossier miroir dédié</option>
+              <option value="replace_trash" data-i18n="draco_orig_replace">Remplacer sur place (Corbeille / Quarantaine ; 3MF &amp; CAO protégés)</option>
+            </select>
+          </div>
+          <div id="draco-mirror-wrap" hidden>
+            <label class="field-label" for="draco-mirror-dir" data-i18n="draco_mirror_label">Dossier miroir de destination</label>
+            <input id="draco-mirror-dir" type="text" class="input-ctrl full-width" placeholder="D:\Draco_Archive" />
+          </div>
+        </div>
+
+        <div class="dialog-footer-bar" style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+          <button id="btn-draco-start" class="btn-primary" data-i18n="draco_start_btn">🗜️ Lancer la compression Draco</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span id="ctx-menu-status" class="muted" style="font-size:12px;margin:0;"></span>
+            <button id="btn-ctx-menu-toggle" class="btn-secondary" data-i18n="ctx_menu_install">🖱️ Menu clic droit Windows</button>
+          </div>
+        </div>
+
+        <div id="draco-progress-box" class="scan-progress-box" hidden style="margin-top:12px;">
+          <div class="progress-head">
+            <strong id="draco-status-label"></strong>
+            <button id="btn-draco-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+          </div>
+          <div class="progress-bar-track"><div id="draco-progress-fill" class="progress-bar-fill"></div></div>
+          <div id="draco-telemetry" class="scan-telemetry"></div>
+          <div id="draco-results-list" class="scan-recent"></div>
+        </div>
+      </div>
     </div>
   </div>
 

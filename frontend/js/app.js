@@ -1161,6 +1161,7 @@ function buildCommandPaletteItems() {
   }
 
   add(t("btn_scan_drives"), "cmd_cat_action", () => openScanModal());
+  add(t("draco_modal_title"), "cmd_cat_action", () => openDracoModal());
   add(`🔄 ${t("cmd_reconcile_nas")}`, "cmd_cat_action", async () => {
     const res = await api.reconcileLibrary();
     showToast(
@@ -1768,6 +1769,49 @@ function bindEvents() {
     document.getElementById("smart-view-modal").hidden = true;
     showToast(t("toast_smart_view_created", { name }));
     refreshCurrentView();
+  });
+
+  // Draco Studio Modal & Windows Context Menu events
+  document.getElementById("btn-open-draco")?.addEventListener("click", () => openDracoModal());
+  document.getElementById("btn-batch-draco")?.addEventListener("click", () => openDracoModal("selection"));
+  document.getElementById("btn-draco-close")?.addEventListener("click", () => {
+    document.getElementById("draco-modal").hidden = true;
+  });
+  document.getElementById("draco-scope")?.addEventListener("change", () => {
+    syncDracoFormVisibility();
+    refreshDracoEstimate(false);
+  });
+  document.getElementById("draco-drive-select")?.addEventListener("change", () => refreshDracoEstimate(false));
+  document.getElementById("draco-profile")?.addEventListener("change", () => {
+    syncDracoFormVisibility();
+    refreshDracoEstimate(false);
+  });
+  document.getElementById("draco-param-input")?.addEventListener("change", () => refreshDracoEstimate(false));
+  document.getElementById("draco-originals")?.addEventListener("change", syncDracoFormVisibility);
+  document.getElementById("btn-draco-sample")?.addEventListener("click", () => refreshDracoEstimate(true));
+  document.getElementById("btn-draco-start")?.addEventListener("click", startDracoBatchFromModal);
+  document.getElementById("btn-draco-cancel")?.addEventListener("click", async () => {
+    await api.dracoCancel().catch(() => {});
+  });
+  document.getElementById("draco-results-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-draco-compare]");
+    if (!btn) return;
+    const [a, b] = String(btn.dataset.dracoCompare || "").split(",").map(Number);
+    if (a && b) {
+      document.getElementById("draco-modal").hidden = true;
+      openCompareModal(a, b);
+    }
+  });
+  document.getElementById("btn-ctx-menu-toggle")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-ctx-menu-toggle");
+    const isInstalled = btn.dataset.installed === "1";
+    try {
+      const res = await api.setContextMenu(isInstalled ? "uninstall" : "install", getLang());
+      renderContextMenuStatus(res);
+      showToast(t(res.installed ? "toast_ctx_menu_installed" : "toast_ctx_menu_uninstalled"));
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   // AI Modal events
@@ -2504,6 +2548,7 @@ function bindEvents() {
       document.getElementById("collection-modal").hidden = true;
       document.getElementById("smart-view-modal").hidden = true;
       document.getElementById("ai-modal").hidden = true;
+      document.getElementById("draco-modal").hidden = true;
       closeMobileSidebar();
     } else if (state.activeModel && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
       if (e.key.toLowerCase() === "f") viewer?.setCameraPreset("fit");
@@ -2511,6 +2556,233 @@ function bindEvents() {
       if (e.key.toLowerCase() === "g") document.getElementById("btn-3d-grid").click();
     }
   });
+}
+
+let dracoPollTimer = null;
+
+function syncDracoFormVisibility() {
+  const scope = document.getElementById("draco-scope")?.value || "all";
+  const driveWrap = document.getElementById("draco-drive-wrap");
+  if (driveWrap) driveWrap.hidden = scope !== "drive";
+
+  const profile = document.getElementById("draco-profile")?.value || "lossless";
+  const paramWrap = document.getElementById("draco-param-wrap");
+  const paramLabel = document.getElementById("draco-param-label");
+  const paramInput = document.getElementById("draco-param-input");
+  if (paramWrap && paramLabel && paramInput) {
+    if (profile === "tolerance") {
+      paramWrap.hidden = false;
+      paramLabel.textContent = t("draco_tol_label");
+      paramInput.step = "0.001";
+      paramInput.min = "0.0001";
+      paramInput.max = "10";
+      if (!paramInput.value || Number(paramInput.value) > 5) paramInput.value = "0.001";
+    } else if (profile === "fixed_bits") {
+      paramWrap.hidden = false;
+      paramLabel.textContent = t("draco_bits_label");
+      paramInput.step = "1";
+      paramInput.min = "8";
+      paramInput.max = "29";
+      if (!paramInput.value || Number(paramInput.value) < 8) paramInput.value = "16";
+    } else {
+      paramWrap.hidden = true;
+    }
+  }
+
+  const orig = document.getElementById("draco-originals")?.value || "keep";
+  const mirrorWrap = document.getElementById("draco-mirror-wrap");
+  if (mirrorWrap) mirrorWrap.hidden = orig !== "mirror";
+}
+
+function buildDracoPayload(extra = {}) {
+  const scope = document.getElementById("draco-scope")?.value || "all";
+  const profile = document.getElementById("draco-profile")?.value || "lossless";
+  const paramVal = Number(document.getElementById("draco-param-input")?.value || 0);
+  const payload = {
+    scope,
+    model_ids: scope === "selection" ? [...state.selectedIds] : [],
+    drive: scope === "drive" ? (document.getElementById("draco-drive-select")?.value || "") : "",
+    profile,
+    keep_topology: Boolean(document.getElementById("chk-draco-topology")?.checked),
+    ...extra,
+  };
+  if (profile === "tolerance") payload.tolerance_mm = paramVal || 0.001;
+  if (profile === "fixed_bits") payload.position_bits = Math.round(paramVal || 16);
+  return payload;
+}
+
+function renderContextMenuStatus(res) {
+  const btn = document.getElementById("btn-ctx-menu-toggle");
+  const note = document.getElementById("ctx-menu-status");
+  if (!btn || !note) return;
+  if (!res || res.supported === false) {
+    btn.hidden = true;
+    note.textContent = "";
+    return;
+  }
+  btn.hidden = false;
+  btn.dataset.installed = res.installed ? "1" : "0";
+  btn.textContent = t(res.installed ? "ctx_menu_uninstall" : "ctx_menu_install");
+  note.textContent = t(res.installed ? "ctx_menu_installed_note" : "ctx_menu_not_installed_note");
+}
+
+async function refreshDracoEstimate(sample = false) {
+  const box = document.getElementById("draco-estimate-box");
+  if (!box) return;
+  box.textContent = "…";
+  try {
+    const est = await api.dracoEstimate(buildDracoPayload({ sample }));
+    if (!est.eligible_count) {
+      box.textContent = t("draco_est_empty");
+      return;
+    }
+    const errText = Number(est.theoretical_max_error_mm || 0).toFixed(est.theoretical_max_error_mm ? 4 : 3);
+    box.innerHTML = `<span class="draco-kpi-gain">${escapeHtml(
+      t("draco_est_summary", {
+        count: est.eligible_count,
+        cur: formatBytes(est.current_bytes),
+        proj: formatBytes(est.projected_bytes),
+        saved: formatBytes(est.saved_bytes),
+        pct: est.saved_pct,
+        err: errText,
+      })
+    )}</span>`;
+  } catch (err) {
+    box.textContent = err.message;
+  }
+}
+
+function renderDracoStatus(st) {
+  const box = document.getElementById("draco-progress-box");
+  const label = document.getElementById("draco-status-label");
+  const fill = document.getElementById("draco-progress-fill");
+  const tele = document.getElementById("draco-telemetry");
+  const list = document.getElementById("draco-results-list");
+  if (!box || !st) return;
+  box.hidden = false;
+  const pct = st.total > 0 ? Math.min(100, Math.round((100 * st.processed) / st.total)) : 0;
+  fill.style.width = `${pct}%`;
+  label.textContent = st.running
+    ? t("draco_running", { done: st.processed, total: st.total })
+    : t("draco_done_title", {
+        done: st.done_count,
+        skipped: st.skipped_count,
+        failed: st.failed_count,
+        saved: formatBytes(st.saved_bytes),
+        pct: st.saved_pct,
+      });
+  tele.textContent = st.current_file || "";
+  const cancelBtn = document.getElementById("btn-draco-cancel");
+  if (cancelBtn) cancelBtn.hidden = !st.running;
+
+  const results = st.recent_results || [];
+  list.innerHTML = results
+    .slice()
+    .reverse()
+    .map((r) => {
+      const cmpBtn =
+        r.can_compare_3d && r.src_id && r.dst_id
+          ? `<button class="mini-btn" data-draco-compare="${r.src_id},${r.dst_id}">${escapeHtml(t("draco_compare_btn"))}</button>`
+          : "";
+      const detail =
+        r.state === "done"
+          ? `${formatBytes(r.size_before)} → ${formatBytes(r.size_after)} (-${r.saved_pct}%, Δ≤${r.max_error_mm} mm)`
+          : `${r.state}: ${r.reason || ""}`;
+      return `<div class="draco-result-row"><span><strong>${escapeHtml(r.dst_filename || r.filename)}</strong> · <span class="muted">${escapeHtml(detail)}</span></span>${cmpBtn}</div>`;
+    })
+    .join("");
+}
+
+function pollDracoStatus() {
+  if (dracoPollTimer) clearTimeout(dracoPollTimer);
+  api
+    .dracoStatus()
+    .then((st) => {
+      renderDracoStatus(st);
+      if (st.running) {
+        dracoPollTimer = setTimeout(pollDracoStatus, 500);
+      } else {
+        dracoPollTimer = null;
+        refreshCurrentView();
+      }
+    })
+    .catch(() => {
+      dracoPollTimer = null;
+    });
+}
+
+async function startDracoBatchFromModal() {
+  const originals = document.getElementById("draco-originals")?.value || "keep";
+  const mirrorDir = document.getElementById("draco-mirror-dir")?.value.trim() || "";
+  let confirmReplace = false;
+  if (originals === "replace_trash") {
+    if (!window.confirm(t("draco_confirm_replace"))) return;
+    confirmReplace = true;
+  }
+  try {
+    const st = await api.dracoCompress(
+      buildDracoPayload({
+        originals,
+        mirror_dir: mirrorDir,
+        confirm_replace: confirmReplace,
+      })
+    );
+    renderDracoStatus(st);
+    pollDracoStatus();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function openDracoModal(preferredScope = "") {
+  const modal = document.getElementById("draco-modal");
+  if (!modal) return;
+  modal.hidden = false;
+
+  const scopeSel = document.getElementById("draco-scope");
+  if (scopeSel) {
+    if (preferredScope) {
+      scopeSel.value = preferredScope;
+    } else {
+      scopeSel.value = state.selectedIds.size > 0 ? "selection" : "all";
+    }
+  }
+
+  const drvSel = document.getElementById("draco-drive-select");
+  if (drvSel) {
+    const drives = state.drives.length ? state.drives.map((d) => d.drive || d.root).filter(Boolean) : [];
+    drvSel.innerHTML = drives.map((d) => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`).join("");
+  }
+
+  syncDracoFormVisibility();
+  refreshDracoEstimate(false);
+  api.getContextMenuStatus().then(renderContextMenuStatus).catch(() => {});
+  api
+    .dracoStatus()
+    .then((st) => {
+      if (st.running || (st.recent_results && st.recent_results.length > 0)) {
+        renderDracoStatus(st);
+        if (st.running) pollDracoStatus();
+      }
+    })
+    .catch(() => {});
+}
+
+function handleCliHashRoutes() {
+  const raw = window.location.hash.replace(/^#/, "");
+  if (!raw) return;
+  const params = new URLSearchParams(raw);
+  const modelId = Number(params.get("model") || 0);
+  const selId = Number(params.get("select") || 0);
+  if (selId > 0) {
+    state.selectedIds.add(selId);
+    updateBatchBar();
+  }
+  if (modelId > 0) {
+    openViewer(modelId);
+  } else if (params.get("draco") === "1") {
+    openDracoModal(selId > 0 ? "selection" : "all");
+  }
 }
 
 loadPersistedState();
@@ -2548,4 +2820,4 @@ api.getScanStatus()
     }
   })
   .catch(() => {});
-refreshCurrentView();
+refreshCurrentView().then(handleCliHashRoutes);

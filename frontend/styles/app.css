@@ -2159,3 +2159,35 @@ html, body {
   gap: 6px;
   margin-top: 6px;
 }
+
+/* Draco Compression Studio Modal */
+.draco-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.draco-estimate-box {
+  background: var(--bg-card);
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.draco-kpi-gain {
+  color: #10b981;
+  font-weight: 700;
+}
+
+.draco-result-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}

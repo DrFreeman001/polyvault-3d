@@ -505,6 +505,102 @@ class LibraryDatabase:
             self._conn.commit()
         return self.get_model(int(model_id))
 
+    def replace_model_with_draco(self, model_id: int, new_record: dict[str, Any]) -> dict[str, Any] | None:
+        """Replace a model's file in-place with its verified .drc version, preserving user metadata & links."""
+        now = time.time()
+        geo_hash = compute_geo_hash(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
+        dim_min, dim_mid, dim_max = _sorted_dims(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
+        with self._lock:
+            row = self._conn.execute("SELECT id, extra_meta_json FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return None
+            try:
+                existing_meta = json.loads(row["extra_meta_json"] or "{}")
+                if not isinstance(existing_meta, dict):
+                    existing_meta = {}
+            except Exception:
+                existing_meta = {}
+            merged_meta = {**existing_meta, **dict(new_record.get("extra_meta") or {})}
+            self._conn.execute(
+                """
+                UPDATE models SET
+                    path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                    content_hash=?, geo_hash=?,
+                    vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
+                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                    can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
+                    indexed_at=?, is_missing=0, is_offline=0
+                WHERE id=?
+                """,
+                (
+                    new_record["path"], new_record["drive"], new_record.get("storage_tier", "local"),
+                    new_record["filename"], new_record["ext"], new_record["family"],
+                    int(new_record["size_bytes"]), int(new_record["mtime_ns"]),
+                    new_record.get("content_hash"), geo_hash,
+                    int(new_record["vertex_count"]), int(new_record["face_count"]), int(new_record["body_count"]),
+                    int(new_record["is_watertight"]), int(new_record["is_point_cloud"]),
+                    float(new_record["dim_x"]), float(new_record["dim_y"]), float(new_record["dim_z"]),
+                    dim_min, dim_mid, dim_max,
+                    float(new_record["volume_cm3"]), float(new_record["area_cm2"]),
+                    int(new_record["can_render_3d"]), new_record["thumb_path"], new_record["preview_glb_path"],
+                    json.dumps(merged_meta, ensure_ascii=False), now, int(model_id),
+                ),
+            )
+            self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
+            self._conn.commit()
+        return self.get_model(int(model_id))
+
+    def patch_model_extra_meta(self, model_id: int, patch: dict[str, Any]) -> None:
+        with self._lock:
+            row = self._conn.execute("SELECT extra_meta_json FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return
+            try:
+                meta = json.loads(row["extra_meta_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+            meta.update(patch)
+            self._conn.execute(
+                "UPDATE models SET extra_meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), int(model_id)),
+            )
+            self._invalidate_caches()
+            self._conn.commit()
+
+    def get_models_for_draco_scope(
+        self,
+        scope: str,
+        model_ids: list[int] | None = None,
+        drive: str = "",
+    ) -> list[dict[str, Any]]:
+        cols = (
+            "id, path, drive, storage_tier, filename, ext, family, size_bytes, "
+            "dim_x, dim_y, dim_z, theme, theme_color, project_name, project_root, is_offline"
+        )
+        with self._lock:
+            if scope == "selection":
+                ids = [int(i) for i in (model_ids or [])]
+                if not ids:
+                    return []
+                ph = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 AND id IN ({ph}) ORDER BY size_bytes DESC",
+                    tuple(ids),
+                ).fetchall()
+            elif scope == "drive" and drive.strip():
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 AND UPPER(drive) = UPPER(?) ORDER BY size_bytes DESC",
+                    (drive.strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 ORDER BY size_bytes DESC"
+                ).fetchall()
+        return [dict(r) for r in rows]
+
     def _attach_tag_unlocked(self, model_id: int, tag_name: str, is_auto: int) -> None:
         clean = tag_name.strip()
         if not clean:
