@@ -405,7 +405,8 @@ def test_real_carestream_pano_and_cbct_readonly_anonymized(tmp_path: Path) -> No
         if sample_pano and sample_cbct_dir:
             break
 
-    assert sample_pano is not None and sample_cbct_dir is not None
+    if sample_pano is None or sample_cbct_dir is None:
+        pytest.skip("Local Carestream .pano / CBCT samples not present inside e:\\L.rvg")
 
     # 1. Decode real JPEG-Lossless .pano via python-gdcm & verify anonymizer strips patient name completely
     raw_pano_ds = pydicom.dcmread(str(sample_pano), force=True)

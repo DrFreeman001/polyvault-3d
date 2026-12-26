@@ -583,9 +583,11 @@ class ScanManager:
         complete_fn = getattr(self.db, "complete_pending_thumbnail", None)
 
         try:
+            row_ext = str(row.get("ext") or Path(path_str).suffix).lower()
             if (
                 file_tier == "nas"
                 and not is_virtual_archive_path(path_str)
+                and row_ext not in (".dcm", ".dicom", ".pano", ".rvg")
                 and 0 < sz <= _NAS_SINGLE_PASS_MAX_BYTES
             ):
                 with tempfile.TemporaryDirectory(prefix="pv_nas_thumb_") as tmp_dir:
@@ -1292,6 +1294,7 @@ class ScanManager:
             is_virt = is_virtual_archive_path(path_str)
             defer_fast = (
                 fast_catalog
+                and ext not in (".dcm", ".dicom", ".pano", ".rvg")
                 and not (is_stub and not hydrate_cloud)
                 and (
                     file_tier == "nas"
