@@ -4,17 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import re
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Ensure frozen PyInstaller executables locate bundled GDCM XML dictionaries before importing pydicom/gdcm
+if getattr(sys, "frozen", False):
+    _gdcm_xml = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent)) / "_gdcm" / "XML"
+    if _gdcm_xml.is_dir():
+        os.environ.setdefault("GDCM_RESOURCES_PATH", str(_gdcm_xml))
+
 import numpy as np
 import pydicom
 import trimesh
 from PIL import Image, ImageDraw, ImageFont
+from scipy import ndimage
 from skimage.measure import marching_cubes
 
 RADIOLOGY_DICOM_EXTS: tuple[str, ...] = (".dcm", ".dicom", ".pano", ".rvg")
@@ -167,6 +176,85 @@ def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSerie
     return _build_series_from_files(files, anonymize=anonymize)
 
 
+def group_dicom_dir_fast(dcm_files: list[Path], anonymize: bool = True) -> list[DicomSeriesInfo]:
+    """Fast homogeneous CBCT folder grouper using 4-slice header sampling, with automatic full fallback on mixed folders."""
+    files_sorted = sorted(
+        (fp for fp in dcm_files if fp.is_file() and fp.suffix.lower() in (".dcm", ".dicom")),
+        key=lambda p: p.name.lower(),
+    )
+    if not files_sorted:
+        return []
+    if len(files_sorted) < 12:
+        return _build_series_from_files(files_sorted, anonymize=anonymize)
+
+    probe_idxs = [0, 1, len(files_sorted) // 2, len(files_sorted) - 1]
+    probes: list[tuple[int, Path, pydicom.Dataset, str, str, int, int, float, int]] = []
+    for idx in probe_idxs:
+        fp = files_sorted[idx]
+        try:
+            ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
+        except Exception:
+            return _build_series_from_files(files_sorted, anonymize=anonymize)
+        suid = str(getattr(ds, "SeriesInstanceUID", "") or "")
+        mod = str(getattr(ds, "Modality", "CT") or "CT").upper()
+        rows = int(_safe_float(getattr(ds, "Rows", 0), 0))
+        cols = int(_safe_float(getattr(ds, "Columns", 0), 0))
+        ipp = getattr(ds, "ImagePositionPatient", None)
+        z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
+        inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
+        probes.append((idx, fp, ds, suid, mod, rows, cols, z_pos, inst_num))
+
+    ref_suid = probes[0][3]
+    ref_sig = (probes[0][4], probes[0][5], probes[0][6])
+    if not ref_suid or any(p[3] != ref_suid or (p[4], p[5], p[6]) != ref_sig for p in probes[1:]):
+        return _build_series_from_files(files_sorted, anonymize=anonymize)
+
+    # Order ascending by physical Z (or InstanceNumber)
+    z0, z1, z_last = probes[0][7], probes[1][7], probes[-1][7]
+    inst0, inst_last = probes[0][8], probes[-1][8]
+    ordered_paths = list(files_sorted)
+    if (abs(z_last - z0) > 1e-4 and z_last < z0) or (abs(z_last - z0) <= 1e-4 and inst_last < inst0):
+        ordered_paths.reverse()
+
+    ref_ds = probes[0][2]
+    study_uid = str(getattr(ref_ds, "StudyInstanceUID", ""))
+    modality = ref_sig[0]
+    raw_name = str(getattr(ref_ds, "PatientName", "") or "")
+    raw_pid = str(getattr(ref_ds, "PatientID", "") or "")
+    raw_desc = str(getattr(ref_ds, "SeriesDescription", "") or f"{modality} Series")
+    desc = _scrub_phi_desc(raw_desc, raw_name, raw_pid) or f"{modality} Series"
+
+    if anonymize:
+        key = f"polyvault-anon|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
+        patient_label = f"ANON-{hashlib.blake2b(key, digest_size=4).hexdigest().upper()}"
+    else:
+        patient_label = raw_name or "Unknown"
+
+    ps = getattr(ref_ds, "PixelSpacing", None) or getattr(ref_ds, "ImagerPixelSpacing", None)
+    dy = _safe_float(ps[0], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
+    dx = _safe_float(ps[1], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
+    if abs(z1 - z0) > 1e-4:
+        dz = abs(z1 - z0)
+    elif abs(z_last - z0) > 1e-4 and len(ordered_paths) > 1:
+        dz = abs(z_last - z0) / (len(ordered_paths) - 1)
+    else:
+        dz = _safe_float(getattr(ref_ds, "SliceThickness", 1.0), 1.0)
+
+    return [
+        DicomSeriesInfo(
+            series_uid=ref_suid,
+            study_uid=study_uid,
+            modality=modality,
+            series_description=desc,
+            patient_label=patient_label,
+            anonymized=anonymize,
+            slice_paths=ordered_paths,
+            spacing_mm=(round(dz, 4), round(dy, 4), round(dx, 4)),
+            shape_zyx=(len(ordered_paths), ref_sig[1], ref_sig[2]),
+        )
+    ]
+
+
 def group_dicom_dir_shallow(dir_path: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
     """Group direct DICOM (.dcm/.dicom/.pano/.rvg) files inside a single directory (non-recursive)."""
     folder = Path(dir_path)
@@ -178,16 +266,100 @@ def group_dicom_dir_shallow(dir_path: Path, anonymize: bool = True) -> list[Dico
 
 def load_hu_volume(series: DicomSeriesInfo) -> np.ndarray:
     """Stack sorted DICOM slices into a calibrated 3D Hounsfield Unit (HU) float32 volume (Z, Y, X)."""
-    slices: list[np.ndarray] = []
+    loaded: list[tuple[float, int, str, np.ndarray]] = []
     for sp in series.slice_paths:
         ds = pydicom.dcmread(str(sp), force=True)
         arr = ds.pixel_array.astype(np.float32)
         slope = _safe_float(getattr(ds, "RescaleSlope", 1.0), 1.0)
         intercept = _safe_float(getattr(ds, "RescaleIntercept", 0.0), 0.0)
-        slices.append(arr * slope + intercept)
-    if not slices:
+        ipp = getattr(ds, "ImagePositionPatient", None)
+        z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
+        inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
+        loaded.append((z_pos, inst_num, sp.name, arr * slope + intercept))
+    if not loaded:
         raise ValueError("DICOM series contains no readable pixel slices")
-    return np.stack(slices, axis=0)
+    loaded.sort(key=lambda item: (item[0], item[1], item[2]))
+    return np.stack([item[3] for item in loaded], axis=0)
+
+
+def normalize_dicom_roi(roi: dict[str, Any] | None) -> dict[str, float] | None:
+    """Validate normalized [0..1] 3D ROI bounds; returns None when full-volume or unset."""
+    if not roi or not isinstance(roi, dict):
+        return None
+    try:
+        x0 = max(0.0, min(0.95, float(roi.get("x0", 0.0))))
+        x1 = max(x0 + 0.05, min(1.0, float(roi.get("x1", 1.0))))
+        y0 = max(0.0, min(0.95, float(roi.get("y0", 0.0))))
+        y1 = max(y0 + 0.05, min(1.0, float(roi.get("y1", 1.0))))
+        z0 = max(0.0, min(0.95, float(roi.get("z0", 0.0))))
+        z1 = max(z0 + 0.05, min(1.0, float(roi.get("z1", 1.0))))
+    except Exception:
+        return None
+    if x0 <= 0.001 and x1 >= 0.999 and y0 <= 0.001 and y1 >= 0.999 and z0 <= 0.001 and z1 >= 0.999:
+        return None
+    return {"x0": round(x0, 4), "x1": round(x1, 4), "y0": round(y0, 4), "y1": round(y1, 4), "z0": round(z0, 4), "z1": round(z1, 4)}
+
+
+def crop_volume_to_roi(vol: np.ndarray, roi: dict[str, Any] | None) -> tuple[np.ndarray, tuple[int, int, int]]:
+    """Crop a (Z, Y, X) volume using normalized [0..1] ROI bounds and return (sub_vol, (iz0, iy0, ix0))."""
+    norm = normalize_dicom_roi(roi)
+    if norm is None:
+        return vol, (0, 0, 0)
+    nz, ny, nx = vol.shape
+
+    def _span(n: int, lo: float, hi: float) -> tuple[int, int]:
+        if n <= 1:
+            return 0, n
+        min_vox = min(4, n)
+        a = max(0, min(n - min_vox, int(round(lo * n))))
+        b = max(a + min_vox, min(n, int(round(hi * n))))
+        return a, b
+
+    iz0, iz1 = _span(nz, norm["z0"], norm["z1"])
+    iy0, iy1 = _span(ny, norm["y0"], norm["y1"])
+    ix0, ix1 = _span(nx, norm["x0"], norm["x1"])
+    return vol[iz0:iz1, iy0:iy1, ix0:ix1], (iz0, iy0, ix0)
+
+
+def suppress_dental_metal_streaks(
+    vol: np.ndarray,
+    spacing_mm: tuple[float, float, float],
+) -> np.ndarray:
+    """Attenuate high-density dental CBCT metal starburst streaks (crowns/implants/amalgams) while preserving cortical bone."""
+    if vol.size == 0 or float(vol.max()) < 1800.0:
+        return vol
+    p95, p992, p9985 = [float(x) for x in np.percentile(vol, [95.0, 99.2, 99.85])]
+    v_max = float(vol.max())
+    if v_max >= 3000.0 and p95 < 1600.0:
+        metal_thresh = max(2400.0, min(p9985, p95 + 0.55 * (v_max - p95)))
+    else:
+        metal_thresh = max(2500.0, p9985)
+
+    if not np.any(vol >= metal_thresh):
+        return vol
+
+    cleaned = vol.astype(np.float32, copy=True)
+    min_xy = max(min(float(spacing_mm[1]), float(spacing_mm[2])), 0.1)
+    halo_px = max(3, min(14, int(round(3.5 / min_xy))))
+    cap_val = max(p992, 1600.0)
+    open_struct = np.ones((2, 2), dtype=bool)
+
+    for z in range(cleaned.shape[0]):
+        sl = cleaned[z]
+        raw_metal = sl >= metal_thresh
+        if not np.any(raw_metal):
+            continue
+        metal_core = ndimage.binary_opening(raw_metal, structure=open_struct)
+        if not np.any(metal_core):
+            metal_core = raw_metal
+        halo = ndimage.binary_dilation(metal_core, iterations=halo_px) & (~metal_core)
+        local_med = ndimage.median_filter(np.minimum(sl, cap_val), size=5)
+        streak_ceil = np.maximum(local_med + 250.0, p95 * 1.15)
+        streak_mask = halo & (sl > streak_ceil)
+        if np.any(streak_mask):
+            sl[streak_mask] = local_med[streak_mask]
+        sl[metal_core] = np.minimum(sl[metal_core], cap_val)
+    return cleaned
 
 
 def get_cached_series_from_file(
@@ -339,6 +511,7 @@ def render_single_mpr_slice_png_bytes(
     wl: float = 800.0,
     ww: float = 2500.0,
     size: int = 360,
+    roi: dict[str, Any] | None = None,
 ) -> bytes:
     """Render a single calibrated Axial/Coronal/Sagittal MPR slice preserving physical mm aspect ratio."""
     nz, ny, nx = vol.shape
@@ -382,6 +555,21 @@ def render_single_mpr_slice_png_bytes(
     except Exception:
         font = ImageFont.load_default()
     draw.rectangle((1, 1, size - 2, size - 2), outline=(56, 189, 248))
+
+    # Draw live 3D ROI crop box overlay when active
+    norm_roi = normalize_dicom_roi(roi)
+    if norm_roi is not None:
+        if p == "coronal":
+            rx0, rx1 = ox + int(round(norm_roi["x0"] * tw)), ox + int(round(norm_roi["x1"] * tw))
+            ry0, ry1 = oy + int(round((1.0 - norm_roi["z1"]) * th)), oy + int(round((1.0 - norm_roi["z0"]) * th))
+        elif p == "sagittal":
+            rx0, rx1 = ox + int(round(norm_roi["y0"] * tw)), ox + int(round(norm_roi["y1"] * tw))
+            ry0, ry1 = oy + int(round((1.0 - norm_roi["z1"]) * th)), oy + int(round((1.0 - norm_roi["z0"]) * th))
+        else:
+            rx0, rx1 = ox + int(round(norm_roi["x0"] * tw)), ox + int(round(norm_roi["x1"] * tw))
+            ry0, ry1 = oy + int(round(norm_roi["y0"] * th)), oy + int(round(norm_roi["y1"] * th))
+        draw.rectangle((rx0, ry0, rx1, ry1), outline=(16, 185, 129), width=2)
+
     draw.text((8, 6), f"{label} · WL {int(wl)} / WW {int(ww)}", fill=(56, 189, 248), font=font)
 
     buf = io.BytesIO()
@@ -394,9 +582,15 @@ def extract_dicom_isosurface_glb(
     out_glb: Path,
     threshold_hu: float = 350.0,
     vol: np.ndarray | None = None,
+    *,
+    roi: dict[str, Any] | None = None,
+    reduce_metal: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct a 3D bone/dental anatomical surface mesh via Marching Cubes and export binary GLB."""
     volume = vol if vol is not None else load_hu_volume(series)
+    volume, _ = crop_volume_to_roi(volume, roi)
+    if reduce_metal:
+        volume = suppress_dental_metal_streaks(volume, series.spacing_mm)
     if volume.shape[0] < 2 or volume.shape[1] < 2 or volume.shape[2] < 2:
         raise ValueError("At least 2x2x2 voxels are required for 3D isosurface reconstruction")
 

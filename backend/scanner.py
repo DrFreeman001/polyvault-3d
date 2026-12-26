@@ -414,6 +414,7 @@ class ScanManager:
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
         hydrate_cloud: bool = False,
+        dicom_filter_mode: str = "all",
     ) -> dict[str, Any]:
         prev_thread = self._thread
         if prev_thread is not None and prev_thread.is_alive() and self._state.get("status") == "cancelling":
@@ -429,7 +430,7 @@ class ScanManager:
             self._init_scan_state(paths)
             self._thread = threading.Thread(
                 target=self._run_scan,
-                args=(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud),
+                args=(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud, dicom_filter_mode),
                 daemon=True,
             )
             self._thread.start()
@@ -441,11 +442,12 @@ class ScanManager:
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
         hydrate_cloud: bool = False,
+        dicom_filter_mode: str = "all",
     ) -> dict[str, Any]:
         self._cancel_event.clear()
         with self._lock:
             self._init_scan_state(paths)
-        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud)
+        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud, dicom_filter_mode)
         return self.get_status()
 
     def scan_folder_quick(self, folder_path: str) -> dict[str, Any]:
@@ -489,6 +491,7 @@ class ScanManager:
         existing_idx: dict[str, tuple[int, int, int, str]],
         force_reindex: bool,
         max_workers: int,
+        dicom_filter_mode: str = "all",
     ) -> tuple[list[tuple[Path, Path, int, int, bool, bool]], int, int, int]:
         """Fast multi-worker scandir traversal overlapping SMB/NAS directory RTT."""
         candidates: list[tuple[Path, Path, int, int, bool, bool]] = []
@@ -497,11 +500,12 @@ class ScanManager:
         errors_count = 0
         pending_dirs: list[Path] = [root_path]
         lock = threading.Lock()
+        d_filter = str(dicom_filter_mode or "all").strip().lower()
 
         def scan_one_dir(cur_dir: Path) -> tuple[list[Path], list[tuple[Path, Path, int, int, bool, bool]], int, int]:
             sub_dirs: list[Path] = []
             local_cands: list[tuple[Path, Path, int, int, bool, bool]] = []
-            dicom_found_in_dir = False
+            dcm_stats: list[tuple[Path, int, int]] = []
             f_cnt = 0
             e_cnt = 0
             if self._cancel_event.is_set():
@@ -544,8 +548,9 @@ class ScanManager:
                                 ext = resolve_3d_extension(entry.name)
                                 if not ext:
                                     continue
-                                if ext in (".dcm", ".dicom", ".pano", ".rvg"):
-                                    dicom_found_in_dir = True
+                                if ext == ".rvg" and d_filter in ("no_rvg", "volumes_only"):
+                                    continue
+                                if ext == ".pano" and d_filter == "volumes_only":
                                     continue
                                 st = entry.stat(follow_symlinks=False)
                                 sz = int(st.st_size)
@@ -553,8 +558,11 @@ class ScanManager:
                                     continue
                                 mtime_ns = int(st.st_mtime_ns)
                                 fpath = Path(entry.path)
+                                if ext in (".dcm", ".dicom"):
+                                    dcm_stats.append((fpath, sz, mtime_ns))
+                                    continue
                                 prev = existing_idx.get(entry.path)
-                                # Opt 1: Zero extra SMB file opens when unchanged!
+                                # Opt 1: Zero extra SMB/DICOM file opens when unchanged (also covers .pano / .rvg)!
                                 if (
                                     prev is not None
                                     and not force_reindex
@@ -568,43 +576,71 @@ class ScanManager:
                                 if self._cancel_event.is_set():
                                     break
                                 is_stub = _is_cloud_placeholder(st)
-                                if is_stub or is_valid_3d_file(fpath):
+                                if ext in (".pano", ".rvg"):
+                                    local_cands.append((fpath, root_path, sz, mtime_ns, False, is_stub))
+                                elif is_stub or is_valid_3d_file(fpath):
                                     local_cands.append((fpath, root_path, sz, mtime_ns, False, is_stub))
                         except OSError:
                             e_cnt += 1
             except OSError:
                 e_cnt += 1
 
-            if dicom_found_in_dir and not self._cancel_event.is_set():
-                try:
-                    from backend.dicom_engine import group_dicom_dir_shallow
+            if dcm_stats and not self._cancel_event.is_set():
+                # Turbo incremental directory fingerprint check: zero pydicom.dcmread calls when folder is unchanged!
+                total_dcm_bytes = max(1, sum(s for _, s, _ in dcm_stats))
+                max_dcm_mtime = max(m for _, _, m in dcm_stats)
+                matched_existing: list[tuple[Path, tuple[int, int, int, str]]] = []
+                if not force_reindex:
+                    for fp, _, _ in dcm_stats:
+                        prev_d = existing_idx.get(str(fp))
+                        if prev_d is not None:
+                            matched_existing.append((fp, prev_d))
 
-                    for series in group_dicom_dir_shallow(cur_dir, anonymize=True):
-                        if not series.slice_paths:
-                            continue
-                        rep_path = series.slice_paths[len(series.slice_paths) // 2]
-                        s_bytes = 0
-                        s_mtime = 0
-                        for sp in series.slice_paths:
-                            try:
-                                st_s = sp.stat()
-                                s_bytes += int(st_s.st_size)
-                                if int(st_s.st_mtime_ns) > s_mtime:
-                                    s_mtime = int(st_s.st_mtime_ns)
-                            except OSError:
-                                pass
-                        prev = existing_idx.get(str(rep_path))
-                        unchanged = (
-                            prev is not None
-                            and not force_reindex
-                            and prev[0] == s_bytes
-                            and prev[1] == s_mtime
-                            and bool(prev[3])
-                            and Path(prev[3]).is_file()
-                        )
-                        local_cands.append((rep_path, root_path, max(1, s_bytes), s_mtime, unchanged, False))
-                except Exception:
-                    e_cnt += 1
+                if (
+                    matched_existing
+                    and sum(p[0] for _, p in matched_existing) == total_dcm_bytes
+                    and max(p[1] for _, p in matched_existing) == max_dcm_mtime
+                    and all(bool(p[3]) and Path(p[3]).is_file() for _, p in matched_existing)
+                ):
+                    for rep_p, prev_d in matched_existing:
+                        local_cands.append((rep_p, root_path, prev_d[0], prev_d[1], True, False))
+                else:
+                    try:
+                        from backend.dicom_engine import group_dicom_dir_fast
+
+                        stat_map = {fp: (sz, mt) for fp, sz, mt in dcm_stats}
+                        for series in group_dicom_dir_fast([fp for fp, _, _ in dcm_stats], anonymize=True):
+                            if not series.slice_paths:
+                                continue
+                            rep_path = series.slice_paths[len(series.slice_paths) // 2]
+                            s_bytes = 0
+                            s_mtime = 0
+                            for sp in series.slice_paths:
+                                pair = stat_map.get(sp)
+                                if pair is not None:
+                                    s_bytes += pair[0]
+                                    if pair[1] > s_mtime:
+                                        s_mtime = pair[1]
+                                else:
+                                    try:
+                                        st_s = sp.stat()
+                                        s_bytes += int(st_s.st_size)
+                                        if int(st_s.st_mtime_ns) > s_mtime:
+                                            s_mtime = int(st_s.st_mtime_ns)
+                                    except OSError:
+                                        pass
+                            prev = existing_idx.get(str(rep_path))
+                            unchanged = (
+                                prev is not None
+                                and not force_reindex
+                                and prev[0] == s_bytes
+                                and prev[1] == s_mtime
+                                and bool(prev[3])
+                                and Path(prev[3]).is_file()
+                            )
+                            local_cands.append((rep_path, root_path, max(1, s_bytes), s_mtime, unchanged, False))
+                    except Exception:
+                        e_cnt += 1
 
             return sub_dirs, local_cands, f_cnt, e_cnt
 
@@ -640,7 +676,14 @@ class ScanManager:
 
         return candidates, scanned_dirs, scanned_files, errors_count
 
-    def _run_scan(self, paths: list[str], force_reindex: bool, extra_exclusions: list[str], hydrate_cloud: bool) -> None:
+    def _run_scan(
+        self,
+        paths: list[str],
+        force_reindex: bool,
+        extra_exclusions: list[str],
+        hydrate_cloud: bool,
+        dicom_filter_mode: str = "all",
+    ) -> None:
         started = self._state["started_at"] or time.time()
         excluded = set(DEFAULT_EXCLUDED_DIRS) | {e.strip().lower() for e in extra_exclusions if e.strip()}
         existing_idx = self.db.get_existing_file_index()
@@ -677,7 +720,12 @@ class ScanManager:
             # Overlap SMB/NAS RTT using 6 workers on network shares vs 2 on local disks
             workers = 6 if sinfo["tier"] == "nas" else 2
             cands, d_cnt, f_cnt, e_cnt = self._walk_root_concurrent(
-                root_path, excluded, existing_idx, force_reindex, max_workers=workers
+                root_path,
+                excluded,
+                existing_idx,
+                force_reindex,
+                max_workers=workers,
+                dicom_filter_mode=dicom_filter_mode,
             )
             total_dirs += d_cnt
             total_files += f_cnt

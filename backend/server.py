@@ -589,7 +589,33 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             idx = int(raw_idx) if raw_idx.lstrip("-").isdigit() else None
             wl = float(qs.get("wl", ["800"])[0])
             ww = float(qs.get("ww", ["2500"])[0])
-            png_bytes = render_single_mpr_slice_png_bytes(series, vol, plane=plane, index=idx, wl=wl, ww=ww, size=360)
+            roi_dict: dict[str, float] | None = None
+            raw_roi = qs.get("roi", [""])[0].strip()
+            if raw_roi:
+                rparts = [p.strip() for p in raw_roi.split(",") if p.strip()]
+                if len(rparts) == 6:
+                    try:
+                        vals = [float(v) for v in rparts]
+                        roi_dict = {
+                            "x0": vals[0],
+                            "x1": vals[1],
+                            "y0": vals[2],
+                            "y1": vals[3],
+                            "z0": vals[4],
+                            "z1": vals[5],
+                        }
+                    except ValueError:
+                        roi_dict = None
+            png_bytes = render_single_mpr_slice_png_bytes(
+                series,
+                vol,
+                plane=plane,
+                index=idx,
+                wl=wl,
+                ww=ww,
+                size=360,
+                roi=roi_dict,
+            )
             self._send_bytes(png_bytes, "image/png", cache_control="no-store")
             return
 
@@ -615,6 +641,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     force_reindex=bool(body.get("force_reindex", False)),
                     extra_exclusions=body.get("extra_exclusions", []),
                     hydrate_cloud=bool(body.get("hydrate_cloud", False)),
+                    dicom_filter_mode=str(body.get("dicom_filter_mode") or "all"),
                 )
                 self._send_json(state)
             elif path == "/api/storage/tiers":
@@ -1163,6 +1190,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 threshold_hu = float(body.get("threshold_hu", 350.0))
+                roi_param = body.get("roi") if isinstance(body.get("roi"), dict) else None
+                reduce_metal = bool(body.get("reduce_metal_artifacts", False))
                 try:
                     series, vol = get_cached_series_from_file(Path(m["path"]), anonymize=True)
                     glb_path = (
@@ -1170,7 +1199,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         if m.get("preview_glb_path") and str(m["preview_glb_path"]).lower().endswith(".glb")
                         else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
                     )
-                    res = extract_dicom_isosurface_glb(series, glb_path, threshold_hu=threshold_hu, vol=vol)
+                    res = extract_dicom_isosurface_glb(
+                        series,
+                        glb_path,
+                        threshold_hu=threshold_hu,
+                        vol=vol,
+                        roi=roi_param,
+                        reduce_metal=reduce_metal,
+                    )
                     self.server.db.patch_model_extra_meta(
                         model_id,
                         {"dicom": {**(m.get("extra_meta", {}).get("dicom") or {}), "threshold_hu": threshold_hu}},

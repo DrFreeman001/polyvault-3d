@@ -1,9 +1,14 @@
 ; PolyVault 3D — Per-user Windows Installer (Inno Setup 6, no admin rights required)
 ; Built via tools/build_installer.ps1
 
-#define AppName "PolyVault 3D"
+#ifndef AppName
+  #define AppName "PolyVault 3D"
+#endif
 #ifndef AppVersion
-  #define AppVersion "2.2.0"
+  #define AppVersion "2.3.0"
+#endif
+#ifndef OutputBaseName
+  #define OutputBaseName "PolyVault3D-" + AppVersion + "-setup"
 #endif
 #define Root ".." + "\.."
 
@@ -26,7 +31,7 @@ MinVersion=10.0
 LicenseFile={#Root}\LICENSE
 SetupIconFile={#Root}\docs\assets\polyvault.ico
 OutputDir={#Root}\dist
-OutputBaseFilename=PolyVault3D-{#AppVersion}-setup
+OutputBaseFilename={#OutputBaseName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

@@ -68,6 +68,36 @@ elif importlib.util.find_spec("OCP") is not None:
     binaries += collect_dynamic_libs("OCP")
     hiddenimports += ["OCP"]
 
+# Radiology & DICOM Edition auto-detection (bundles pydicom, _gdcm/_gdcmswig.pyd + XML dicts, scikit-image)
+has_radiology = (root / "backend" / "dicom_engine.py").is_file() and os.environ.get("POLYVAULT_NO_DICOM") != "1"
+if has_radiology:
+    hiddenimports += [
+        "backend.dicom_engine",
+        "backend.dicom_anonymizer",
+        "backend.dicom_anatomy_printer",
+        "pydicom",
+        "pydicom.pixel_data_handlers",
+        "pydicom.pixel_data_handlers.gdcm_handler",
+        "pydicom.encoders",
+        "pydicom.encoders.gdcm",
+        "gdcm",
+        "_gdcm",
+        "_gdcm.gdcmswig",
+        "skimage.measure",
+        "skimage.measure._marching_cubes_lewiner",
+        "skimage.filters",
+        "scipy.ndimage",
+    ]
+    gdcm_spec = importlib.util.find_spec("_gdcm")
+    if gdcm_spec and gdcm_spec.submodule_search_locations:
+        gdcm_dir = Path(list(gdcm_spec.submodule_search_locations)[0])
+        for bin_file in list(gdcm_dir.glob("_gdcmswig*.pyd")) + list(gdcm_dir.glob("*.dll")):
+            binaries.append((str(bin_file), "_gdcm"))
+        xml_dir = gdcm_dir / "XML"
+        if xml_dir.is_dir():
+            for xml_file in xml_dir.glob("*.xml"):
+                datas.append((str(xml_file), "_gdcm/XML"))
+
 
 def _analyze():
     return Analysis(

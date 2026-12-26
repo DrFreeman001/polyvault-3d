@@ -317,6 +317,39 @@
                 </div>
               </div>
             </div>
+            <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                <strong style="font-size:12px;" data-i18n="dicom_roi_title">📦 Recadrage 3D (ROI)</strong>
+                <button id="btn-dicom-roi-reset" class="btn-secondary" style="padding:2px 8px;font-size:11px;" data-i18n="dicom_roi_reset">Réinitialiser</button>
+              </div>
+              <div class="draco-grid-2" style="gap:6px;">
+                <div>
+                  <label class="field-label" style="font-size:11px;">X min / max (%)</label>
+                  <div style="display:flex;gap:4px;">
+                    <input id="dicom-roi-x0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
+                    <input id="dicom-roi-x1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
+                  </div>
+                </div>
+                <div>
+                  <label class="field-label" style="font-size:11px;">Y min / max (%)</label>
+                  <div style="display:flex;gap:4px;">
+                    <input id="dicom-roi-y0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
+                    <input id="dicom-roi-y1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
+                  </div>
+                </div>
+                <div style="grid-column:span 2;">
+                  <label class="field-label" style="font-size:11px;">Z min / max (%)</label>
+                  <div style="display:flex;gap:4px;">
+                    <input id="dicom-roi-z0" type="number" min="0" max="90" value="0" step="5" class="input-ctrl" style="width:50%;" />
+                    <input id="dicom-roi-z1" type="number" min="10" max="100" value="100" step="5" class="input-ctrl" style="width:50%;" />
+                  </div>
+                </div>
+              </div>
+              <label class="check-inline" style="margin-top:6px;">
+                <input type="checkbox" id="chk-dicom-mar" checked />
+                <span data-i18n="dicom_mar_opt">✨ Réduire les artéfacts métalliques dentaires (MAR)</span>
+              </label>
+            </div>
             <div class="inline-form" style="margin-top:8px;">
               <input id="dicom-iso-hu" type="number" class="input-ctrl" value="350" step="25" aria-label="HU Threshold" />
               <button id="btn-dicom-rebuild-3d" class="btn-primary" data-i18n="dicom_rebuild_3d">🦴 Reconstruire 3D</button>
@@ -355,6 +388,20 @@
                 <input type="checkbox" id="chk-dicom-anchors" checked />
                 <span data-i18n="dicom_opt_anchors">Ancrages mécaniques internes PLA↔TPU</span>
               </label>
+              <div class="draco-grid-2" style="margin-top:6px;gap:6px;">
+                <div>
+                  <label class="field-label" for="dicom-disc-gap" data-i18n="dicom_disc_gap_label">Portée disques (mm)</label>
+                  <input id="dicom-disc-gap" type="number" min="2" max="20" step="0.5" value="8.0" class="input-ctrl full-width" />
+                </div>
+                <div>
+                  <label class="field-label" for="dicom-tendon-rad" data-i18n="dicom_tendon_rad_label">Rayon tendons (mm)</label>
+                  <input id="dicom-tendon-rad" type="number" min="0.8" max="5.0" step="0.2" value="1.8" class="input-ctrl full-width" />
+                </div>
+                <div style="grid-column:span 2;">
+                  <label class="field-label" for="dicom-anchor-clr" data-i18n="dicom_anchor_clr_label">Jeu mécanique ancrages X2D (mm)</label>
+                  <input id="dicom-anchor-clr" type="number" min="0" max="0.45" step="0.05" value="0.15" class="input-ctrl full-width" />
+                </div>
+              </div>
             </div>
             <button id="btn-dicom-build-printable" class="btn-primary full-width" style="margin-top:8px;" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
             <div id="dicom-print-result-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
@@ -499,6 +546,11 @@
             <input type="checkbox" id="chk-hydrate-cloud" />
             <span data-i18n="scan_hydrate_cloud">Télécharger les fichiers Cloud hors-ligne</span>
           </label>
+          <select id="scan-dicom-filter-mode" class="input-ctrl" style="max-width:260px;" aria-label="DICOM Scan Filter">
+            <option value="all" data-i18n="scan_dicom_all">DICOM : Tous (3D + Pano + RVG)</option>
+            <option value="no_rvg" data-i18n="scan_dicom_no_rvg">DICOM : Volumes 3D + Panoramiques (sans .rvg)</option>
+            <option value="volumes_only" data-i18n="scan_dicom_3d_only">DICOM : Volumes 3D CBCT/CT/IRM uniquement</option>
+          </select>
         </div>
 
         <h3 class="sub-heading" data-i18n="scan_drives_heading">Disques détectés sur le PC</h3>

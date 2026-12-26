@@ -18,7 +18,12 @@ from skimage.measure import marching_cubes
 
 from backend.classifier import classify_model
 from backend.database import LibraryDatabase
-from backend.dicom_engine import get_cached_series_from_file
+from backend.dicom_engine import (
+    crop_volume_to_roi,
+    get_cached_series_from_file,
+    normalize_dicom_roi,
+    suppress_dental_metal_streaks,
+)
 from backend.parsers import parse_3d_file
 from backend.scanner import detect_storage_info
 from backend.thumbnails import generate_model_thumbnail
@@ -429,15 +434,45 @@ def _generate_procedural_tendons(
     return tendons, anchor_sites
 
 
+def _make_mushroom_pin(
+    p_outer: np.ndarray,
+    bulb_center: np.ndarray,
+    r_neck: float,
+    r_bulb: float,
+) -> manifold3d.Manifold | None:
+    neck_vec = bulb_center - p_outer
+    neck_len = float(np.linalg.norm(neck_vec))
+    if neck_len < 0.4 or r_bulb < 0.6 or r_neck < 0.4:
+        return None
+
+    neck = trimesh.creation.cylinder(radius=r_neck, height=neck_len, sections=14)
+    z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    n_dir = neck_vec / neck_len
+    dot = float(np.clip(np.dot(z_axis, n_dir), -1.0, 1.0))
+    if abs(dot) < 0.9999:
+        rot = trimesh.transformations.rotation_matrix(float(np.arccos(dot)), np.cross(z_axis, n_dir))
+        neck.apply_transform(rot)
+    elif dot < 0:
+        neck.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0]))
+    neck.apply_translation((p_outer + bulb_center) * 0.5)
+
+    bulb = trimesh.creation.icosphere(subdivisions=2, radius=r_bulb)
+    bulb.apply_translation(bulb_center)
+    return _union_manifolds([_trimesh_to_manifold(neck), _trimesh_to_manifold(bulb)])
+
+
 def _generate_mechanical_anchors(
     anchor_sites: list[tuple[np.ndarray, _BoneComponent]],
     spacing_mm: tuple[float, float, float],
     *,
     anchor_depth_mm: float = 2.2,
-) -> list[manifold3d.Manifold]:
-    """Generate thickness-safe internal mushroom/dovetail locking anchors inside rigid bones for PLA<->TPU lock."""
+    anchor_clearance_mm: float = 0.15,
+) -> tuple[list[manifold3d.Manifold], list[manifold3d.Manifold]]:
+    """Generate thickness-safe internal mushroom locking pins (TPU) and clearance cavities (PLA) inside rigid bones."""
     dz, dy, dx = spacing_mm
-    anchors: list[manifold3d.Manifold] = []
+    clearance = max(0.0, min(0.5, float(anchor_clearance_mm)))
+    pins: list[manifold3d.Manifold] = []
+    cavities: list[manifold3d.Manifold] = []
 
     for surf_pt, bone in anchor_sites:
         inward = bone.centroid_xyz - surf_pt
@@ -453,43 +488,32 @@ def _generate_mechanical_anchors(
         vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
         local_edt = float(bone.edt_inside[vz, vy, vx])
         if local_edt < 0.8:
-            # Try slightly shallower depth for thin processes
             bulb_center = surf_pt + d_in * (float(anchor_depth_mm) * 0.6)
             vz = int(np.clip(round(bulb_center[2] / dz), 0, bone.edt_inside.shape[0] - 1))
             vy = int(np.clip(round(bulb_center[1] / dy), 0, bone.edt_inside.shape[1] - 1))
             vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
             local_edt = float(bone.edt_inside[vz, vy, vx])
 
-        r_bulb = min(1.85, max(0.0, local_edt - 0.5))
+        r_bulb = min(1.85, max(0.0, local_edt - 0.5 - clearance))
         if r_bulb < 0.9:
             continue
         r_neck = min(1.15, r_bulb * 0.68)
-
         p_outer = surf_pt - d_in * 0.6
-        neck_vec = bulb_center - p_outer
-        neck_len = float(np.linalg.norm(neck_vec))
-        if neck_len < 0.4:
+
+        pin_mf = _make_mushroom_pin(p_outer, bulb_center, r_neck, r_bulb)
+        if pin_mf is None or pin_mf.is_empty():
             continue
+        pins.append(pin_mf)
 
-        neck = trimesh.creation.cylinder(radius=r_neck, height=neck_len, sections=14)
-        z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        n_dir = neck_vec / neck_len
-        dot = float(np.clip(np.dot(z_axis, n_dir), -1.0, 1.0))
-        if abs(dot) < 0.9999:
-            rot = trimesh.transformations.rotation_matrix(float(np.arccos(dot)), np.cross(z_axis, n_dir))
-            neck.apply_transform(rot)
-        elif dot < 0:
-            neck.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0]))
-        neck.apply_translation((p_outer + bulb_center) * 0.5)
+        if clearance > 1e-4:
+            cav_r_bulb = min(local_edt - 0.3, r_bulb + clearance)
+            cav_r_neck = r_neck + clearance
+            cav_mf = _make_mushroom_pin(p_outer, bulb_center, cav_r_neck, cav_r_bulb)
+            cavities.append(cav_mf if (cav_mf is not None and not cav_mf.is_empty()) else pin_mf)
+        else:
+            cavities.append(pin_mf)
 
-        bulb = trimesh.creation.icosphere(subdivisions=2, radius=r_bulb)
-        bulb.apply_translation(bulb_center)
-
-        pin_mf = _union_manifolds([_trimesh_to_manifold(neck), _trimesh_to_manifold(bulb)])
-        if pin_mf is not None and not pin_mf.is_empty():
-            anchors.append(pin_mf)
-
-    return anchors
+    return pins, cavities
 
 
 def _export_dual_material_3mf(bone_tm: trimesh.Trimesh, soft_tm: trimesh.Trimesh, out_path: Path) -> None:
@@ -555,6 +579,13 @@ def build_anatomical_print_model(
     src_slice = Path(str(model_record["path"]))
     series, vol = get_cached_series_from_file(src_slice, anonymize=True)
 
+    norm_roi = normalize_dicom_roi(params.get("roi"))
+    if norm_roi is not None:
+        vol, _ = crop_volume_to_roi(vol, norm_roi)
+    reduce_metal = bool(params.get("reduce_metal_artifacts", False))
+    if reduce_metal:
+        vol = suppress_dental_metal_streaks(vol, series.spacing_mm)
+
     mode = str(params.get("mode") or "bone_only").strip().lower()
     threshold_mode = str(params.get("threshold_mode") or "hu").strip().lower()
     threshold_hu = float(params.get("threshold_hu", 280.0))
@@ -564,8 +595,10 @@ def build_anatomical_print_model(
     include_discs = bool(params.get("include_discs", True))
     include_tendons = bool(params.get("include_tendons", True))
     mechanical_anchors = bool(params.get("mechanical_anchors", True))
-    max_joint_gap_mm = float(params.get("max_joint_gap_mm", 8.0))
-    tendon_radius_mm = float(params.get("tendon_radius_mm", 1.8))
+    max_joint_gap_mm = max(1.0, min(25.0, float(params.get("max_joint_gap_mm", 8.0))))
+    tendon_radius_mm = max(0.6, min(6.0, float(params.get("tendon_radius_mm", 1.8))))
+    anchor_depth_mm = max(1.0, min(5.0, float(params.get("anchor_depth_mm", 2.2))))
+    anchor_clearance_mm = max(0.0, min(0.5, float(params.get("anchor_clearance_mm", 0.15))))
 
     bones, eff_thresh = _segment_bone_components(
         vol,
@@ -624,20 +657,33 @@ def build_anatomical_print_model(
             soft_parts.extend(tendons_mf)
             anchor_sites.extend(tendon_sites)
 
-        anchors_mf_list: list[manifold3d.Manifold] = []
+        anchors_pins_mf_list: list[manifold3d.Manifold] = []
+        anchors_cav_mf_list: list[manifold3d.Manifold] = []
         if mechanical_anchors and anchor_sites:
-            anchors_mf_list = _generate_mechanical_anchors(anchor_sites, series.spacing_mm)
-            anchor_count = len(anchors_mf_list)
+            anchors_pins_mf_list, anchors_cav_mf_list = _generate_mechanical_anchors(
+                anchor_sites,
+                series.spacing_mm,
+                anchor_depth_mm=anchor_depth_mm,
+                anchor_clearance_mm=anchor_clearance_mm,
+            )
+            anchor_count = len(anchors_pins_mf_list)
 
         all_soft_mf = _union_manifolds(soft_parts)
-        all_anchors_mf = _union_manifolds(anchors_mf_list)
+        all_pins_mf = _union_manifolds(anchors_pins_mf_list)
+        all_cav_mf = _union_manifolds(anchors_cav_mf_list)
 
         if all_soft_mf is not None and not all_soft_mf.is_empty():
-            if all_anchors_mf is not None and not all_anchors_mf.is_empty():
-                # Intersect anchors with bone so nothing protrudes out the far cortex
-                anchors_inside = all_anchors_mf ^ all_bones_mf
-                bone_final_mf = all_bones_mf - anchors_inside
-                soft_final_mf = (all_soft_mf - all_bones_mf) + anchors_inside
+            if (
+                all_pins_mf is not None
+                and not all_pins_mf.is_empty()
+                and all_cav_mf is not None
+                and not all_cav_mf.is_empty()
+            ):
+                # Carve clearance pocket inside PLA bone, then seat TPU pin strictly inside pocket (0.000 mm3 overlap)
+                cavities_inside = all_cav_mf ^ all_bones_mf
+                pins_inside = all_pins_mf ^ cavities_inside
+                bone_final_mf = all_bones_mf - cavities_inside
+                soft_final_mf = (all_soft_mf - all_bones_mf) + pins_inside
             else:
                 bone_final_mf = all_bones_mf
                 soft_final_mf = all_soft_mf - all_bones_mf

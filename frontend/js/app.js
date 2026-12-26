@@ -1411,10 +1411,11 @@ async function handleCancelScan() {
 }
 
 async function triggerScan(payload) {
+  const dicomMode = document.getElementById("scan-dicom-filter-mode")?.value || "all";
   document.getElementById("scan-progress-box").hidden = false;
   document.getElementById("scan-status-label").textContent = t("scan_running");
   setCancelButtonsState(false);
-  await api.startScan(payload);
+  await api.startScan({ dicom_filter_mode: dicomMode, ...payload });
   pollScanStatus();
 }
 
@@ -3364,6 +3365,28 @@ function setupDicomInspector(m) {
     { key: "sagittal", img: document.getElementById("dicom-img-sagittal"), slider: document.getElementById("dicom-slider-sagittal"), lbl: document.getElementById("dicom-lbl-sagittal") },
   ];
 
+  const roiInputs = {
+    x0: document.getElementById("dicom-roi-x0"),
+    x1: document.getElementById("dicom-roi-x1"),
+    y0: document.getElementById("dicom-roi-y0"),
+    y1: document.getElementById("dicom-roi-y1"),
+    z0: document.getElementById("dicom-roi-z0"),
+    z1: document.getElementById("dicom-roi-z1"),
+  };
+
+  function getActiveRoi() {
+    const x0 = Math.max(0, Math.min(95, Number(roiInputs.x0?.value ?? 0))) / 100;
+    const x1 = Math.max(x0 * 100 + 5, Math.min(100, Number(roiInputs.x1?.value ?? 100))) / 100;
+    const y0 = Math.max(0, Math.min(95, Number(roiInputs.y0?.value ?? 0))) / 100;
+    const y1 = Math.max(y0 * 100 + 5, Math.min(100, Number(roiInputs.y1?.value ?? 100))) / 100;
+    const z0 = Math.max(0, Math.min(95, Number(roiInputs.z0?.value ?? 0))) / 100;
+    const z1 = Math.max(z0 * 100 + 5, Math.min(100, Number(roiInputs.z1?.value ?? 100))) / 100;
+    if (x0 <= 0.001 && x1 >= 0.999 && y0 <= 0.001 && y1 >= 0.999 && z0 <= 0.001 && z1 >= 0.999) {
+      return null;
+    }
+    return { x0, x1, y0, y1, z0, z1 };
+  }
+
   function refreshSlice(planeObj) {
     if (!planeObj.img || !planeObj.slider) return;
     const idx = Number(planeObj.slider.value || 0);
@@ -3371,11 +3394,27 @@ function setupDicomInspector(m) {
     const wl = Number(wlInput?.value || 800);
     const ww = Number(wwInput?.value || 2500);
     if (planeObj.lbl) planeObj.lbl.textContent = `${planeObj.key.toUpperCase()} ${idx + 1}/${max}`;
-    planeObj.img.src = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww);
+    planeObj.img.src = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi());
   }
 
   function refreshAllSlices() {
     planes.forEach((p) => refreshSlice(p));
+  }
+
+  Object.values(roiInputs).forEach((el) => {
+    if (el) el.onchange = refreshAllSlices;
+  });
+  const roiResetBtn = document.getElementById("btn-dicom-roi-reset");
+  if (roiResetBtn) {
+    roiResetBtn.onclick = () => {
+      if (roiInputs.x0) roiInputs.x0.value = "0";
+      if (roiInputs.x1) roiInputs.x1.value = "100";
+      if (roiInputs.y0) roiInputs.y0.value = "0";
+      if (roiInputs.y1) roiInputs.y1.value = "100";
+      if (roiInputs.z0) roiInputs.z0.value = "0";
+      if (roiInputs.z1) roiInputs.z1.value = "100";
+      refreshAllSlices();
+    };
   }
 
   api
@@ -3431,9 +3470,14 @@ function setupDicomInspector(m) {
             threshold_hu: Number(isoInput?.value || 280),
             max_bones: Number(maxBonesIn?.value || (mode === "biomechanical_3mf" ? 24 : 1)),
             fill_cavities: true,
+            roi: getActiveRoi(),
+            reduce_metal_artifacts: Boolean(document.getElementById("chk-dicom-mar")?.checked),
             include_discs: Boolean(document.getElementById("chk-dicom-discs")?.checked),
             include_tendons: Boolean(document.getElementById("chk-dicom-tendons")?.checked),
             mechanical_anchors: Boolean(document.getElementById("chk-dicom-anchors")?.checked),
+            max_joint_gap_mm: Number(document.getElementById("dicom-disc-gap")?.value || 8.0),
+            tendon_radius_mm: Number(document.getElementById("dicom-tendon-rad")?.value || 1.8),
+            anchor_clearance_mm: Number(document.getElementById("dicom-anchor-clr")?.value ?? 0.15),
           };
           buildBtn.disabled = true;
           if (resBox) {
@@ -3456,10 +3500,26 @@ function setupDicomInspector(m) {
                   }),
                 )}</div>` +
                 (res.new_model_id
-                  ? `<div style="margin-top:6px;"><button id="btn-dicom-open-gen" class="btn-secondary full-width">${escapeHtml(t("dicom_open_generated"))}</button></div>`
+                  ? `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">` +
+                    `<button id="btn-dicom-open-gen" class="btn-secondary full-width">${escapeHtml(t("dicom_open_generated"))}</button>` +
+                    (res.dual_material
+                      ? `<button id="btn-dicom-open-xray" class="btn-secondary full-width">${escapeHtml(t("dicom_open_xray"))}</button>`
+                      : "") +
+                    `</div>`
                   : "");
               document.getElementById("btn-dicom-open-gen")?.addEventListener("click", () => {
                 openViewer(res.new_model_id);
+              });
+              document.getElementById("btn-dicom-open-xray")?.addEventListener("click", async () => {
+                await openViewer(res.new_model_id);
+                if (viewer) {
+                  viewer.setXray(true);
+                  const xBtn = document.getElementById("btn-xray");
+                  if (xBtn) {
+                    xBtn.classList.add("active");
+                    xBtn.setAttribute("aria-pressed", "true");
+                  }
+                }
               });
             }
             refreshCurrentView();
@@ -3524,7 +3584,10 @@ function setupDicomInspector(m) {
         rebuildBtn.onclick = async () => {
           const hu = Number(isoInput?.value || 350);
           try {
-            const res = await api.rebuildDicomIsosurface(m.id, hu);
+            const res = await api.rebuildDicomIsosurface(m.id, hu, {
+              roi: getActiveRoi(),
+              reduce_metal_artifacts: Boolean(document.getElementById("chk-dicom-mar")?.checked),
+            });
             showToast(t("toast_dicom_iso_ok", { faces: res.face_count, hu }));
             if (viewer) {
               await viewer.loadModel(m);

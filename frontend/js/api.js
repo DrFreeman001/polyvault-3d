@@ -198,12 +198,17 @@ export const api = {
   lifecycleShutdown: () =>
     requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
   getDicomInfo: (id) => requestJSON(`/api/dicom/${id}/info`),
-  getDicomSliceUrl: (id, plane, index, wl, ww) =>
-    `/api/dicom/${id}/slice?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`,
-  rebuildDicomIsosurface: (id, thresholdHu) =>
+  getDicomSliceUrl: (id, plane, index, wl, ww, roi = null) => {
+    let url = `/api/dicom/${id}/slice?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`;
+    if (roi) {
+      url += `&roi=${encodeURIComponent(`${roi.x0},${roi.x1},${roi.y0},${roi.y1},${roi.z0},${roi.z1}`)}`;
+    }
+    return url;
+  },
+  rebuildDicomIsosurface: (id, thresholdHu, extra = {}) =>
     requestJSON(`/api/dicom/${id}/isosurface`, {
       method: "POST",
-      body: JSON.stringify({ threshold_hu: Number(thresholdHu) }),
+      body: JSON.stringify({ threshold_hu: Number(thresholdHu), ...extra }),
     }),
   buildDicomPrintable: (id, payload) =>
     requestJSON(`/api/dicom/${id}/print-build`, {
