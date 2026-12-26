@@ -782,3 +782,104 @@ class DracoBatchManager:
                 self._state.finished_at = time.time()
                 self._state.current_file = ""
                 self._state.phase = "cancelled" if self._cancel_event.is_set() else "completed"
+
+
+def plan_nas_cold_draco_campaign(
+    models: list[dict[str, Any]],
+    *,
+    min_size_mb: float = 5.0,
+    min_age_days: int = 30,
+    tier_filter: str = "nas",
+    profile: str = "lossless",
+) -> dict[str, Any]:
+    """Plan a cold-archive Draco compression campaign targeting large, older replaceable meshes."""
+    min_size_bytes = int(max(0.0, float(min_size_mb)) * 1048576)
+    min_age = max(0, int(min_age_days))
+    tier_norm = str(tier_filter or "nas").strip().lower()
+    settings = DracoEncodeSettings.from_dict({"profile": profile})
+    now_ns = time.time_ns()
+
+    candidates: list[dict[str, Any]] = []
+    by_drive: dict[str, dict[str, int]] = {}
+
+    for m in models:
+        if int(m.get("is_missing") or 0) != 0:
+            continue
+        raw_path = str(m.get("path") or "")
+        if is_virtual_archive_path(raw_path):
+            continue
+        ext = str(m.get("ext") or "").lower()
+        if ext not in REPLACEABLE_EXTS:
+            continue
+
+        size_bytes = int(m.get("size_bytes") or 0)
+        if size_bytes < min_size_bytes:
+            continue
+
+        tier = str(m.get("storage_tier") or "local").strip().lower()
+        if tier_norm != "all" and tier != tier_norm:
+            continue
+
+        mtime_ns = int(m.get("mtime_ns") or 0)
+        age_days = 0.0
+        if mtime_ns > 0:
+            age_days = max(0.0, (now_ns - mtime_ns) / (86400.0 * 1_000_000_000.0))
+            if age_days < min_age:
+                continue
+
+        dmax = max(
+            float(m.get("dim_x") or 0.0),
+            float(m.get("dim_y") or 0.0),
+            float(m.get("dim_z") or 0.0),
+        )
+        ratio = min(1.0, ratio_for_ext(ext, settings, typical_extent_mm=dmax if dmax > 0 else 100.0))
+        est_after = round(size_bytes * ratio)
+        est_saved = max(0, size_bytes - est_after)
+
+        drive = str(m.get("drive") or Path(raw_path).drive or "UNKNOWN").strip().upper() or "UNKNOWN"
+        bucket = by_drive.setdefault(
+            drive,
+            {
+                "count": 0,
+                "current_bytes": 0,
+                "estimated_after_bytes": 0,
+                "estimated_saved_bytes": 0,
+            },
+        )
+        bucket["count"] += 1
+        bucket["current_bytes"] += size_bytes
+        bucket["estimated_after_bytes"] += est_after
+        bucket["estimated_saved_bytes"] += est_saved
+
+        candidates.append(
+            {
+                "id": int(m["id"]),
+                "filename": str(m.get("filename") or Path(raw_path).name),
+                "path": raw_path,
+                "drive": drive,
+                "storage_tier": tier,
+                "ext": ext,
+                "size_bytes": size_bytes,
+                "estimated_after_bytes": est_after,
+                "estimated_saved_bytes": est_saved,
+                "age_days": round(age_days, 1),
+            }
+        )
+
+    candidates.sort(key=lambda c: (-c["estimated_saved_bytes"], -c["size_bytes"], c["id"]))
+
+    current_bytes = sum(c["size_bytes"] for c in candidates)
+    estimated_after_bytes = sum(c["estimated_after_bytes"] for c in candidates)
+    estimated_saved_bytes = max(0, current_bytes - estimated_after_bytes)
+    estimated_saved_gb = round(estimated_saved_bytes / float(1024**3), 3)
+
+    return {
+        "eligible_count": len(candidates),
+        "current_bytes": current_bytes,
+        "estimated_after_bytes": estimated_after_bytes,
+        "estimated_saved_bytes": estimated_saved_bytes,
+        "estimated_saved_gb": estimated_saved_gb,
+        "by_drive": by_drive,
+        "model_ids": [c["id"] for c in candidates],
+        "candidates": candidates,
+    }
