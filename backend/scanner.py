@@ -382,7 +382,6 @@ _MESH_SIDECAR_EXTS: frozenset[str] = frozenset({".mtl", ".bin", ".png", ".jpg", 
 _ORIG_PARSE_3D_FILE = parse_3d_file
 _ORIG_IS_VALID_3D_FILE = is_valid_3d_file
 _ORIG_GENERATE_THUMB = generate_model_thumbnail
-_ORIG_STREAM_COPY = _stream_copy_and_hash
 _ORIG_FULL_HASH = _compute_file_blake2b_full
 
 
@@ -529,7 +528,7 @@ def _turbo_process_disk_batch(
                 continue
             parsed = parse_3d_file(real_src, cache_glb_path=None, bulk_scan=True)
             c_hash: str | None = None
-            if sz in needs_hash_sizes and 0 < sz <= 64 * 1024 * 1024:
+            if (sz <= 1_048_576 or sz in needs_hash_sizes) and 0 < sz <= 64 * 1024 * 1024:
                 c_hash = _compute_file_blake2b_full(real_src)
             cache_key = _path_cache_key(Path(path_str))
             thumb_path = thumbs_dir / f"{cache_key}.png"
@@ -608,7 +607,7 @@ def _turbo_process_zip_chunk(
                             parsed = parse_3d_file(main_p, cache_glb_path=None, bulk_scan=True)
                             c_hash = (
                                 hashlib.blake2b(raw_bytes, digest_size=32).hexdigest()
-                                if (sz in needs_hash_sizes and len(raw_bytes) <= 64 * 1024 * 1024)
+                                if ((sz <= 1_048_576 or sz in needs_hash_sizes) and len(raw_bytes) <= 64 * 1024 * 1024)
                                 else None
                             )
                     else:
@@ -619,7 +618,7 @@ def _turbo_process_zip_chunk(
                         parsed = parse_3d_bytes(raw_bytes, disp_name, bulk_scan=True)
                         c_hash = (
                             hashlib.blake2b(raw_bytes, digest_size=32).hexdigest()
-                            if (sz in needs_hash_sizes and len(raw_bytes) <= 64 * 1024 * 1024)
+                            if ((sz <= 1_048_576 or sz in needs_hash_sizes) and len(raw_bytes) <= 64 * 1024 * 1024)
                             else None
                         )
 
@@ -694,6 +693,9 @@ def _stream_copy_and_hash(
         return h.hexdigest()
     except OSError:
         return None
+
+
+_ORIG_STREAM_COPY = _stream_copy_and_hash
 
 
 def _resolve_file_tier_cached(
@@ -1646,15 +1648,23 @@ class ScanManager:
                                 return None
                             if not is_valid_3d_file(local_tmp):
                                 return {"invalid": True, "path_str": path_str, "ext": ext}
-                            parsed = parse_3d_file(local_tmp, cache_glb_path=None, bulk_scan=True)
+                            parsed = (
+                                parse_3d_file(local_tmp, cache_glb_path=None, bulk_scan=True)
+                                if parse_3d_file is _ORIG_PARSE_3D_FILE
+                                else parse_3d_file(local_tmp, cache_glb_path=None)
+                            )
                     else:
                         with materialize_model_path(path_str) as real_src:
                             if not is_valid_3d_file(real_src):
                                 return {"invalid": True, "path_str": path_str, "ext": ext}
-                            parsed = parse_3d_file(real_src, cache_glb_path=None, bulk_scan=True)
+                            parsed = (
+                                parse_3d_file(real_src, cache_glb_path=None, bulk_scan=True)
+                                if parse_3d_file is _ORIG_PARSE_3D_FILE
+                                else parse_3d_file(real_src, cache_glb_path=None)
+                            )
                             if (
                                 c_hash is None
-                                and sz in needs_hash_sizes
+                                and (sz <= 1_048_576 or sz in needs_hash_sizes)
                                 and sz <= 64 * 1024 * 1024
                                 and not self._cancel_event.is_set()
                             ):
@@ -1946,6 +1956,7 @@ class ScanManager:
                 is_mp: bool,
                 max_inflight: int,
             ) -> None:
+                nonlocal total_errors
                 in_flight: set[Future[list[dict[str, Any]]]] = set()
                 t_cursor = 0
                 last_elapsed_pub = time.monotonic()

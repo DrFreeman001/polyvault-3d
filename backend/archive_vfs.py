@@ -297,6 +297,89 @@ def _extract_7z_or_rar_members(archive_path: Path, members: list[str], tmp_dir: 
     raise FileNotFoundError(f"Unable to extract {safe_members[0]!r} from {archive_path.name} (7z/tar failed)")
 
 
+def batch_extract_archive_members(
+    archive_path: Path,
+    members: list[str],
+    tmp_dir: Path,
+    timeout: int = 180,
+) -> dict[str, Path]:
+    """Extract many validated members from .7z/.rar in a single sequential pass, preserving relative paths."""
+    safe_members: list[str] = []
+    seen: set[str] = set()
+    for raw_m in members:
+        norm = str(raw_m or "").replace("\\", "/").lstrip("/")
+        if norm and norm not in seen and _is_safe_archive_member(norm):
+            seen.add(norm)
+            safe_members.append(norm)
+    if not safe_members:
+        return {}
+
+    dest_root = Path(tmp_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    extracted_ok = False
+
+    seven_z = find_7z_executable()
+    if seven_z:
+        listfile = dest_root / "_pv_members_list.txt"
+        try:
+            listfile.write_text("\n".join(safe_members), encoding="utf-8")
+            cmd = [
+                seven_z,
+                "x",
+                "-y",
+                "-aoa",
+                "-scsUTF-8",
+                f"-o{dest_root}",
+                f"@{listfile}",
+                "--",
+                str(archive_path),
+            ]
+            proc = _run_hidden(cmd, timeout=timeout)
+            if proc.returncode in (0, 1):
+                extracted_ok = True
+        except (OSError, subprocess.SubprocessError):
+            extracted_ok = False
+        finally:
+            try:
+                listfile.unlink()
+            except OSError:
+                pass
+
+    if not extracted_ok:
+        tar_exe = find_tar_executable()
+        if tar_exe:
+            # Chunk arguments so CreateProcessW command line never exceeds Windows 32 KB limit
+            chunk: list[str] = []
+            chunk_chars = 0
+            for m in safe_members:
+                if chunk and (chunk_chars + len(m) > 12000 or len(chunk) >= 64):
+                    try:
+                        _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=timeout)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    chunk = []
+                    chunk_chars = 0
+                chunk.append(m)
+                chunk_chars += len(m) + 3
+            if chunk:
+                try:
+                    _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=timeout)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+    found: dict[str, Path] = {}
+    for norm in safe_members:
+        cand = dest_root / Path(*PurePosixPath(norm).parts)
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                resolved = cand.resolve()
+                if resolved.is_relative_to(dest_root):
+                    found[norm] = resolved
+            except OSError:
+                continue
+    return found
+
+
 @contextlib.contextmanager
 def materialize_model_path(path_str: str) -> Iterator[Path]:
     """Yield a real local Path for either a disk file or a virtual archive::member path."""

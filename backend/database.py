@@ -347,6 +347,23 @@ class LibraryDatabase:
             self._invalidate_caches()
             self._conn.commit()
 
+    def mark_missing_batch(self, model_ids: list[int]) -> int:
+        clean = list(dict.fromkeys(int(mid) for mid in model_ids if int(mid) > 0))
+        if not clean:
+            return 0
+        with self._lock:
+            for i in range(0, len(clean), 900):
+                chunk = clean[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"UPDATE models SET is_missing = 1, duplicate_group = NULL WHERE id IN ({ph})",
+                    tuple(chunk),
+                )
+                self._conn.execute(f"DELETE FROM models_fts WHERE rowid IN ({ph})", tuple(chunk))
+            self._invalidate_caches()
+            self._conn.commit()
+        return len(clean)
+
     def get_all_size_counts(self) -> Counter[int]:
         with self._lock:
             rows = self._conn.execute("SELECT size_bytes, COUNT(*) AS c FROM models WHERE size_bytes > 0 GROUP BY size_bytes").fetchall()
