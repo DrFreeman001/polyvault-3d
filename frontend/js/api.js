@@ -205,6 +205,17 @@ export const api = {
     }
     return url;
   },
+  getDicomRaycastUrl: (id, { mode = "composite", azimuth = 35, elevation = 20, wl = 300, ww = 1500, suppressMetal = false, roi = null, maxDim = 192 } = {}) => {
+    let url =
+      `/api/dicom/${id}/raycast?mode=${encodeURIComponent(mode)}` +
+      `&azimuth=${encodeURIComponent(azimuth)}&elevation=${encodeURIComponent(elevation)}` +
+      `&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}` +
+      `&suppress_metal=${suppressMetal ? "1" : "0"}&max_dim=${encodeURIComponent(maxDim)}`;
+    if (roi) {
+      url += `&roi=${encodeURIComponent(`${roi.x0},${roi.x1},${roi.y0},${roi.y1},${roi.z0},${roi.z1}`)}`;
+    }
+    return url;
+  },
   rebuildDicomIsosurface: (id, thresholdHu, extra = {}) =>
     requestJSON(`/api/dicom/${id}/isosurface`, {
       method: "POST",

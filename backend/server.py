@@ -27,6 +27,7 @@ from backend.dicom_engine import (
     extract_dicom_isosurface_glb,
     get_cached_series_from_file,
     render_single_mpr_slice_png_bytes,
+    render_volume_raycast_png,
 )
 from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
 from backend.formats import list_formats_grouped
@@ -621,6 +622,74 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 ww=ww,
                 size=360,
                 roi=roi_dict,
+            )
+            self._send_bytes(png_bytes, "image/png", cache_control="no-store")
+            return
+
+        if sub == "raycast":
+            mode = qs.get("mode", ["composite"])[0]
+            try:
+                azimuth = float(qs.get("azimuth", ["35"])[0])
+            except ValueError:
+                azimuth = 35.0
+            try:
+                elevation = float(qs.get("elevation", ["20"])[0])
+            except ValueError:
+                elevation = 20.0
+            try:
+                wl = float(qs.get("wl", ["300"])[0])
+            except ValueError:
+                wl = 300.0
+            try:
+                ww = float(qs.get("ww", ["1500"])[0])
+            except ValueError:
+                ww = 1500.0
+            try:
+                max_dim = max(64, min(512, int(qs.get("max_dim", ["192"])[0])))
+            except ValueError:
+                max_dim = 192
+            suppress_metal = qs.get("suppress_metal", ["0"])[0].strip().lower() in ("1", "true", "yes", "on")
+
+            roi_dict: dict[str, float] | None = None
+            raw_roi = qs.get("roi", [""])[0].strip()
+            if raw_roi:
+                rparts = [p.strip() for p in raw_roi.split(",") if p.strip()]
+                if len(rparts) == 6:
+                    try:
+                        vals = [float(v) for v in rparts]
+                        roi_dict = {
+                            "x0": vals[0],
+                            "x1": vals[1],
+                            "y0": vals[2],
+                            "y1": vals[3],
+                            "z0": vals[4],
+                            "z1": vals[5],
+                        }
+                    except ValueError:
+                        roi_dict = None
+            elif any(k in qs for k in ("x0", "x1", "y0", "y1", "z0", "z1")):
+                try:
+                    roi_dict = {
+                        "x0": float(qs.get("x0", ["0"])[0]),
+                        "x1": float(qs.get("x1", ["1"])[0]),
+                        "y0": float(qs.get("y0", ["0"])[0]),
+                        "y1": float(qs.get("y1", ["1"])[0]),
+                        "z0": float(qs.get("z0", ["0"])[0]),
+                        "z1": float(qs.get("z1", ["1"])[0]),
+                    }
+                except ValueError:
+                    roi_dict = None
+
+            png_bytes = render_volume_raycast_png(
+                Path(model["path"]),
+                mode=mode,
+                azimuth_deg=azimuth,
+                elevation_deg=elevation,
+                wl=wl,
+                ww=ww,
+                roi=roi_dict,
+                suppress_metal=suppress_metal,
+                max_dim=max_dim,
             )
             self._send_bytes(png_bytes, "image/png", cache_control="no-store")
             return

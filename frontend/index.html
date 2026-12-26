@@ -317,6 +317,30 @@
                 </div>
               </div>
             </div>
+            <div id="dicom-raycast-box" class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px;">
+                <strong style="font-size:12px;" data-i18n="dicom_raycast_title">🧊 Aperçu Volume 3D (Raycast / MIP)</strong>
+                <select id="dicom-raycast-mode" class="input-ctrl" style="width:auto;font-size:11px;padding:2px 6px;">
+                  <option value="composite" data-i18n="dicom_raycast_composite">Translucide (Os + Tissus)</option>
+                  <option value="mip" data-i18n="dicom_raycast_mip">MIP (Intensité Max)</option>
+                </select>
+              </div>
+              <img id="dicom-img-raycast" class="dicom-slice-img" alt="3D Volume Raycast" style="width:100%;max-height:200px;object-fit:contain;border-radius:6px;display:block;margin-bottom:6px;" />
+              <div class="draco-grid-2" style="gap:6px;">
+                <div>
+                  <label class="field-label" for="dicom-raycast-azimuth" style="font-size:11px;">
+                    <span data-i18n="dicom_raycast_az">Azimut</span> <span id="dicom-lbl-raycast-az">35°</span>
+                  </label>
+                  <input id="dicom-raycast-azimuth" type="range" min="0" max="360" value="35" step="5" style="width:100%;" />
+                </div>
+                <div>
+                  <label class="field-label" for="dicom-raycast-elevation" style="font-size:11px;">
+                    <span data-i18n="dicom_raycast_el">Élévation</span> <span id="dicom-lbl-raycast-el">20°</span>
+                  </label>
+                  <input id="dicom-raycast-elevation" type="range" min="-60" max="60" value="20" step="5" style="width:100%;" />
+                </div>
+              </div>
+            </div>
             <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
                 <strong style="font-size:12px;" data-i18n="dicom_roi_title">📦 Recadrage 3D (ROI)</strong>
@@ -401,6 +425,45 @@
                   <label class="field-label" for="dicom-anchor-clr" data-i18n="dicom_anchor_clr_label">Jeu mécanique ancrages X2D (mm)</label>
                   <input id="dicom-anchor-clr" type="number" min="0" max="0.45" step="0.05" value="0.15" class="input-ctrl full-width" />
                 </div>
+              </div>
+            </div>
+            <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
+              <label class="check-inline">
+                <input type="checkbox" id="chk-dicom-osteotomy" />
+                <span data-i18n="dicom_osteotomy_opt">✂️ Coupe d'ostéotomie planaire 3D</span>
+              </label>
+              <div id="dicom-osteotomy-opts" hidden style="margin-top:6px;">
+                <div class="draco-grid-2" style="gap:6px;">
+                  <div>
+                    <label class="field-label" for="dicom-osteotomy-axis" data-i18n="dicom_osteotomy_axis_label">Axe de coupe</label>
+                    <select id="dicom-osteotomy-axis" class="input-ctrl full-width">
+                      <option value="z">Z (Axial)</option>
+                      <option value="y">Y (Coronal)</option>
+                      <option value="x">X (Sagittal)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="dicom-osteotomy-side" data-i18n="dicom_osteotomy_side_label">Côté conservé</label>
+                    <select id="dicom-osteotomy-side" class="input-ctrl full-width">
+                      <option value="lower" data-i18n="dicom_osteotomy_lower">Inférieur (&lt; %)</option>
+                      <option value="upper" data-i18n="dicom_osteotomy_upper">Supérieur (&gt; %)</option>
+                    </select>
+                  </div>
+                  <div style="grid-column:span 2;">
+                    <label class="field-label" for="dicom-osteotomy-pos">
+                      <span data-i18n="dicom_osteotomy_pos_label">Position du plan</span> (<span id="dicom-osteotomy-pos-val">50</span>%)
+                    </label>
+                    <input id="dicom-osteotomy-pos" type="range" min="10" max="90" value="50" step="5" style="width:100%;" />
+                  </div>
+                </div>
+              </div>
+              <label class="check-inline" style="margin-top:6px;">
+                <input type="checkbox" id="chk-dicom-anon-base" />
+                <span data-i18n="dicom_anon_base_opt">🏷️ Socle biseauté ANON 1:1 mm + encoche 10 mm</span>
+              </label>
+              <div id="dicom-anon-base-opts" hidden style="margin-top:6px;">
+                <label class="field-label" for="dicom-anon-label" data-i18n="dicom_anon_label_field">Étiquette gravée (Zéro-PHI, A-Z0-9-)</label>
+                <input id="dicom-anon-label" type="text" maxlength="14" class="input-ctrl full-width" placeholder="ANON-XXXX" />
               </div>
             </div>
             <button id="btn-dicom-build-printable" class="btn-primary full-width" style="margin-top:8px;" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
