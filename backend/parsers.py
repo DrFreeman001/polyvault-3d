@@ -1173,7 +1173,7 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
             parsed = _parse_scad(path, parsed)
         elif ext == ".pycad":
             parsed = _parse_pycad(path, parsed)
-        elif ext in (".dcm", ".dicom", ".pano", ".rvg"):
+        elif ext in (".dcm", ".dicom", ".pano", ".rvg", ".nii", ".nii.gz", ".nrrd"):
             parsed = _parse_dicom(path, parsed)
     except Exception as exc:
         parsed.extra_meta["parse_error"] = str(exc)[:200]

@@ -7,6 +7,7 @@ import io
 import math
 import os
 import re
+import struct
 import sys
 import threading
 from collections import OrderedDict
@@ -27,7 +28,10 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 from skimage.measure import marching_cubes
 
+from backend.nifti_nrrd_loader import is_nifti_nrrd_path, load_nifti_or_nrrd
+
 RADIOLOGY_DICOM_EXTS: tuple[str, ...] = (".dcm", ".dicom", ".pano", ".rvg")
+RADIOLOGY_VOLUME_EXTS: tuple[str, ...] = (".nii", ".nii.gz", ".nrrd")
 
 WINDOW_PRESETS: dict[str, dict[str, Any]] = {
     "dental_bone": {"label_en": "Dental Enamel / Cortical Bone", "label_fr": "Émail Dentaire / Os Cortical", "wl": 800.0, "ww": 2500.0},
@@ -266,7 +270,10 @@ def group_dicom_dir_shallow(dir_path: Path, anonymize: bool = True) -> list[Dico
 
 
 def load_hu_volume(series: DicomSeriesInfo) -> np.ndarray:
-    """Stack sorted DICOM slices into a calibrated 3D Hounsfield Unit (HU) float32 volume (Z, Y, X)."""
+    """Stack sorted DICOM slices (or load NIfTI/NRRD 3D volume) into a calibrated float32 volume (Z, Y, X)."""
+    if len(series.slice_paths) == 1 and is_nifti_nrrd_path(series.slice_paths[0]):
+        vol, _, _ = load_nifti_or_nrrd(series.slice_paths[0])
+        return vol
     loaded: list[tuple[float, int, str, np.ndarray]] = []
     for sp in series.slice_paths:
         ds = pydicom.dcmread(str(sp), force=True)
@@ -368,10 +375,41 @@ def get_cached_series_from_file(
     *,
     anonymize: bool = True,
 ) -> tuple[DicomSeriesInfo, np.ndarray]:
-    """Resolve the full DICOM series containing slice_file and return (DicomSeriesInfo, HU volume) via 2-entry LRU cache."""
+    """Resolve the full DICOM series (or NIfTI/NRRD 3D volume) and return (DicomSeriesInfo, volume) via 2-entry LRU cache."""
     fp = Path(slice_file).resolve()
     if not fp.is_file():
-        raise FileNotFoundError(f"Fichier DICOM introuvable : {fp}")
+        raise FileNotFoundError(f"Fichier radiologique introuvable : {fp}")
+
+    if is_nifti_nrrd_path(fp):
+        st = fp.stat()
+        cache_key = (str(fp.parent), fp.name, int(st.st_size))
+        with _VOLUME_CACHE_LOCK:
+            cached = _VOLUME_LRU_CACHE.get(cache_key)
+            if cached is not None:
+                _VOLUME_LRU_CACHE.move_to_end(cache_key)
+                return cached
+        vol, spacing_mm, meta = load_nifti_or_nrrd(fp)
+        nz, ny, nx = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
+        anon_id = str(meta["anon_id"])
+        modality = str(meta.get("modality", "NIFTI"))
+        matched = DicomSeriesInfo(
+            series_uid=anon_id,
+            study_uid=anon_id,
+            modality=modality,
+            series_description=f"{modality} 3D Volume ({nx}x{ny}x{nz})",
+            patient_label=anon_id,
+            anonymized=True,
+            slice_paths=[fp],
+            spacing_mm=spacing_mm,
+            shape_zyx=(nz, ny, nx),
+        )
+        with _VOLUME_CACHE_LOCK:
+            _VOLUME_LRU_CACHE[cache_key] = (matched, vol)
+            _VOLUME_LRU_CACHE.move_to_end(cache_key)
+            while len(_VOLUME_LRU_CACHE) > _VOLUME_CACHE_MAX:
+                _VOLUME_LRU_CACHE.popitem(last=False)
+        return matched, vol
+
     ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
     if fp.suffix.lower() in (".pano", ".rvg"):
         target_uid = str(getattr(ds, "SOPInstanceUID", "") or getattr(ds, "SeriesInstanceUID", "") or fp.name)
@@ -770,3 +808,78 @@ def extract_dicom_isosurface_glb(
         "dim_y": round(float(extents[1]), 2),
         "dim_z": round(float(extents[2]), 2),
     }
+
+
+def export_webgl_volume_brick(
+    file_path: Path,
+    *,
+    max_dim: int = 128,
+    wl: float | None = None,
+    ww: float | None = None,
+    roi: dict[str, float] | None = None,
+    suppress_metal: bool = False,
+) -> tuple[bytes, dict[str, Any]]:
+    """Export a compact WebGL2 3D texture brick (28-byte LE PV3V header + uint8 (nz, ny, nx) voxels <= 2.1 MB)."""
+    series, vol = get_cached_series_from_file(Path(file_path), anonymize=True)
+    vol, _ = crop_volume_to_roi(vol, roi)
+    if suppress_metal:
+        vol = suppress_dental_metal_streaks(vol, series.spacing_mm)
+
+    if wl is None or ww is None:
+        presets, rec_key = compute_dynamic_window_presets(series, vol)
+        if wl is None:
+            wl = float(presets[rec_key]["wl"])
+        if ww is None:
+            ww = float(presets[rec_key]["ww"])
+
+    cap_dim = max(4, min(128, int(max_dim)))
+    nz, ny, nx = (int(vol.shape[0]), int(vol.shape[1]), int(vol.shape[2]))
+    dz, dy, dx = (max(float(s), 1e-4) for s in series.spacing_mm)
+
+    longest = max(nz, ny, nx, 1)
+    if longest > cap_dim:
+        scale = cap_dim / float(longest)
+        tz = max(1, min(cap_dim, int(round(nz * scale))))
+        ty = max(1, min(cap_dim, int(round(ny * scale))))
+        tx = max(1, min(cap_dim, int(round(nx * scale))))
+        vol_res = ndimage.zoom(
+            np.asarray(vol, dtype=np.float32),
+            (tz / float(nz), ty / float(ny), tx / float(nx)),
+            order=1,
+        )
+        sz_mm = dz * (nz / float(vol_res.shape[0]))
+        sy_mm = dy * (ny / float(vol_res.shape[1]))
+        sx_mm = dx * (nx / float(vol_res.shape[2]))
+    else:
+        vol_res = np.asarray(vol, dtype=np.float32)
+        sz_mm, sy_mm, sx_mm = dz, dy, dx
+
+    nz_out, ny_out, nx_out = (int(vol_res.shape[0]), int(vol_res.shape[1]), int(vol_res.shape[2]))
+    low = float(wl) - float(ww) * 0.5
+    high = float(wl) + float(ww) * 0.5
+    norm = np.clip((vol_res - low) / max(high - low, 1e-4), 0.0, 1.0)
+    u8 = np.ascontiguousarray((norm * 255.0).astype(np.uint8))
+
+    header = b"PV3V" + struct.pack(
+        "<IIIfff",
+        nx_out,
+        ny_out,
+        nz_out,
+        float(sx_mm),
+        float(sy_mm),
+        float(sz_mm),
+    )
+    payload = header + u8.tobytes(order="C")
+
+    meta: dict[str, Any] = {
+        "magic": "PV3V",
+        "dims_xyz": [nx_out, ny_out, nz_out],
+        "shape_zyx": [nz_out, ny_out, nx_out],
+        "spacing_mm_xyz": [round(float(sx_mm), 4), round(float(sy_mm), 4), round(float(sz_mm), 4)],
+        "wl": round(float(wl), 1),
+        "ww": round(float(ww), 1),
+        "byte_length": len(payload),
+        "modality": series.modality,
+        "patient_label": series.patient_label,
+    }
+    return payload, meta

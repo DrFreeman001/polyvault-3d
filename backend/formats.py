@@ -113,11 +113,14 @@ _SPECS: list[FormatSpec] = [
     _spec(".xyz", "XYZ", "point_cloud", True, "#2dd4bf", "Nuage de points 3D XYZ", "3D XYZ point cloud"),
     _spec(".pts", "PTS", "point_cloud", True, "#14b8a6", "Nuage de points 3D PTS", "3D PTS point cloud"),
     _spec(".pcd", "PCD", "point_cloud", True, "#0d9488", "Point Cloud Data (PCL)", "Point Cloud Data (PCL)"),
-    # Medical Radiology & Dental CBCT DICOM
+    # Medical Radiology & Dental CBCT DICOM / NIfTI / NRRD
     _spec(".dcm", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
     _spec(".dicom", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
     _spec(".pano", "PANO", "radiology_dicom", True, "#0ea5e9", "Radiographie Panoramique Dentaire DICOM", "Dental Panoramic DICOM Radiograph"),
     _spec(".rvg", "RVG", "radiology_dicom", True, "#38bdf8", "Radiographie Intra-Orale DICOM RVG", "Intra-Oral RVG DICOM Radiograph"),
+    _spec(".nii", "NIFTI", "radiology_dicom", True, "#14b8a6", "Volume 3D NIfTI-1 (Neuro-imagerie, IRM, CT, Segmentations)", "NIfTI-1 3D Volume (Neuroimaging, MRI, CT, Segmentations)"),
+    _spec(".nii.gz", "NIFTI.GZ", "radiology_dicom", True, "#0d9488", "Volume 3D NIfTI-1 compressé GZip (IRM, CT, Segmentations)", "GZip-Compressed NIfTI-1 3D Volume (MRI, CT, Segmentations)"),
+    _spec(".nrrd", "NRRD", "radiology_dicom", True, "#0284c7", "Volume 3D NRRD (3D Slicer, CT/CBCT, Segmentations)", "NRRD 3D Volume (3D Slicer, CT/CBCT, Segmentations)"),
 ]
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.ext: spec for spec in _SPECS}
@@ -126,12 +129,14 @@ _PYCAD_COMPOUND_SUFFIXES: tuple[str, ...] = (".cad.py", ".ocp.py", ".cq.py", ".b
 
 
 def resolve_3d_extension(filename: str) -> str:
-    """Resolve canonical 3D extension (including compound *.cad.py / *.ocp.py -> '.pycad')."""
+    """Resolve canonical 3D extension (including compound *.cad.py / *.ocp.py -> '.pycad' and *.nii.gz)."""
     low = str(filename or "").strip().lower()
     if not low:
         return ""
     if low.endswith(_PYCAD_COMPOUND_SUFFIXES):
         return ".pycad"
+    if low.endswith(".nii.gz"):
+        return ".nii.gz"
     ext = Path(low).suffix.lower()
     return ext if ext in SUPPORTED_EXTENSIONS else ""
 
