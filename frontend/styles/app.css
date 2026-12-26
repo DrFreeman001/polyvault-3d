@@ -1373,7 +1373,122 @@ html, body {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.progress-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.progress-head-actions .btn-secondary {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
+.scan-phase-stepper {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.phase-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.2s ease, background 0.2s ease, color 0.2s ease;
+}
+
+.phase-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.phase-step.active {
+  color: var(--text-primary);
+  border-color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.phase-step.active .phase-dot {
+  background: var(--accent);
+  color: #0b0e16;
+}
+
+.phase-step.done {
+  color: var(--text-primary);
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.phase-step.done .phase-dot {
+  background: #10b981;
+  color: #0b0e16;
+}
+
+.phase-step.paused {
+  color: var(--text-primary);
+  border-color: rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.phase-step.paused .phase-dot {
+  background: #f59e0b;
+  color: #0b0e16;
+}
+
+.phase-connector {
+  flex: 1 1 14px;
+  min-width: 12px;
+  height: 2px;
+  background: var(--border-subtle);
+  border-radius: 999px;
+}
+
+.scan-metrics-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 8px;
+}
+
+.scan-eta-counter {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.scan-thumb-queue-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
 }
 
 .progress-bar-track {

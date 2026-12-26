@@ -32,6 +32,12 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.4
+- **NAS Turbo 3-Phase Scan Pipeline**: Ultra-fast zero-file-open 24-worker SMB directory discovery (`1. Discovery`), progressive 250-model batch SQLite indexing with single-pass sequential NAS reads + on-the-fly `BLAKE2b-256` hashing (`2. 3D Indexing`), and 8-worker parallel Stage-2/3 deduplication with zero-decompression `.zip` CRC32 pre-hashing (`3. BLAKE2b Deduplication`).
+- **Fast NAS Catalog & Viewport-Prioritized Lazy Thumbnails**: Optional **Fast NAS Catalog** mode indexes large NAS libraries in seconds and renders 3D thumbnails in the background, automatically prioritizing models currently visible in the gallery viewport.
+- **Interactive Scan Controls & Live Streaming Gallery**: Visual **3-Phase Pipeline Stepper**, live `processed / total` counter with formatted ETA (`~Xm Ys`), pending lazy-thumbnail badge, **Pause / Resume** scan controls (`/api/scan/pause`, `/api/scan/resume`), and automatic background gallery refreshes so newly indexed models appear live while scanning.
+- **150,000+ Model SQLite WAL Scale**: Batched SQLite transactions, archive central-directory cache (`archive_cache`) for zero-reopen rescans, and optimized indexes for massive local & NAS collections.
+
 ### What's New in v2.3
 - **Bambu Lab LAN Mode Bridge (X1C & H2D / X2D)**: Pure-Python TLS MQTT (`8883`) live telemetry (single & dual-nozzle temperatures, bed/chamber temps, progress `%`) and Implicit FTPS (`990`) `.3mf`/`.gcode` upload alongside Klipper / Moonraker (`Voron 2.4 R2`, `RatRig V-Core 4.1`).
 - **Live Parametric CAD Code Editor (`.pycad` / `.scad`)**: Edit OpenCASCADE Python & OpenSCAD scripts directly inside the 3D Studio with instant unsaved B-Rep 3D preview (`Ctrl+Enter`), inline error diagnostics, and atomic disk save (`Ctrl+S`).
