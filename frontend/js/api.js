@@ -138,6 +138,34 @@ export const api = {
     requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}&include_near=1`),
   quarantineDuplicates: (modelIds) =>
     requestJSON("/api/duplicates/quarantine", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
+  getQuarantinedModels: () => requestJSON("/api/duplicates/quarantine"),
+  autoQuarantineDuplicates: (strategy = "nas_first") =>
+    requestJSON("/api/duplicates/auto-quarantine", { method: "POST", body: JSON.stringify({ strategy }) }),
+  restoreQuarantinedModels: (modelIds) =>
+    requestJSON("/api/duplicates/restore", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
+
+  getModelCostEstimate: (id, { material = "PLA", infill_pct = 15 } = {}) =>
+    requestJSON(
+      `/api/models/${id}/cost-estimate?material=${encodeURIComponent(material)}&infill_pct=${encodeURIComponent(infill_pct)}`
+    ),
+  exportVisualPack: (id, payload = {}) =>
+    requestJSON(`/api/models/${id}/visual-pack`, { method: "POST", body: JSON.stringify(payload) }),
+  getProductionKits: (material = "PLA", infillPct = 15) =>
+    requestJSON(`/api/kits?material=${encodeURIComponent(material)}&infill_pct=${encodeURIComponent(infillPct)}`),
+
+  getCatalogBackups: () => requestJSON("/api/backups"),
+  createCatalogBackup: (payload = {}) =>
+    requestJSON("/api/backups/create", { method: "POST", body: JSON.stringify(payload) }),
+
+  getOllamaStatus: (baseUrl = "") =>
+    requestJSON(baseUrl ? `/api/ai/ollama/status?base_url=${encodeURIComponent(baseUrl)}` : "/api/ai/ollama/status"),
+  getSuggestedRules: () => requestJSON("/api/ai/suggest-rules"),
+  getDracoColdCampaign: ({ min_size_mb = 5, min_age_days = 30, tier = "nas", profile = "lossless" } = {}) =>
+    requestJSON(
+      `/api/draco/cold-campaign?min_size_mb=${encodeURIComponent(min_size_mb)}&min_age_days=${encodeURIComponent(min_age_days)}&tier=${encodeURIComponent(tier)}&profile=${encodeURIComponent(profile)}`
+    ),
+  checkSystemUpdate: (edition = "general") =>
+    requestJSON(`/api/system/update-check?edition=${encodeURIComponent(edition)}`),
 
   getCollections: () => requestJSON("/api/collections"),
   createCollection: (payload) => requestJSON("/api/collections", { method: "POST", body: JSON.stringify(payload) }),
@@ -223,13 +251,22 @@ export const api = {
     }
     return url;
   },
+  getDicomVolume3dUrl: (id, { wl = null, ww = null, suppressMetal = false, roi = null, maxDim = 96 } = {}) => {
+    let url = `/api/dicom/${id}/volume-3d?max_dim=${encodeURIComponent(maxDim)}&suppress_metal=${suppressMetal ? "1" : "0"}`;
+    if (wl !== null && wl !== undefined) url += `&wl=${encodeURIComponent(wl)}`;
+    if (ww !== null && ww !== undefined) url += `&ww=${encodeURIComponent(ww)}`;
+    if (roi) {
+      url += `&roi=${encodeURIComponent(`${roi.x0},${roi.x1},${roi.y0},${roi.y1},${roi.z0},${roi.z1}`)}`;
+    }
+    return url;
+  },
   rebuildDicomIsosurface: (id, thresholdHu, extra = {}) =>
     requestJSON(`/api/dicom/${id}/isosurface`, {
       method: "POST",
       body: JSON.stringify({ threshold_hu: Number(thresholdHu), ...extra }),
     }),
   buildDicomPrintable: (id, payload) =>
-    requestJSON(`/api/dicom/${id}/print-build`, {
+    requestJSON(`/api/dicom/${id}/print-anatomy`, {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -237,6 +274,11 @@ export const api = {
     requestJSON(`/api/dicom/${id}/export-anonymized`, {
       method: "POST",
       body: JSON.stringify(targetDir ? { target_dir: targetDir } : {}),
+    }),
+  dentavaultHandoff: (id, inboxDir = "") =>
+    requestJSON(`/api/dicom/${id}/dentavault-handoff`, {
+      method: "POST",
+      body: JSON.stringify(inboxDir ? { inbox_dir: inboxDir } : {}),
     }),
   lifecycleClientCloseKeepalive: (tabId) => {
     const token = getApiToken();

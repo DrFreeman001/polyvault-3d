@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, radiology-dicom]
   pull_request:
-    branches: [main]
+    branches: [main, radiology-dicom]
 
 jobs:
   lint-and-test:

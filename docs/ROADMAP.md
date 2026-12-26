@@ -2,6 +2,14 @@
 
 # PolyVault 3D — Roadmap
 
+## v2.5 — Released (Completed)
+- [x] **Project Stacks & 4-Angle WebP Hover Sprites**: Gallery folder/project stack toggle (`#btn-group-stacks`) with `×N` badge and single-pass `hover-sprite.webp` 4-angle scrubbing.
+- [x] **Product Visual Pack & 360° Turntable**: 1-click animated WebP turntable + quad views + `product_spec.json` ZIP export (`/api/models/{id}/visual-pack`).
+- [x] **45° Diagonal Plate Fit, Dual-Nozzle & BOM Estimator**: Diagonal build-plate rotation check, Bambu X1C / H2D-X2D dual-nozzle badges, and live `PLA/PETG/ASA/TPU/ABS` filament cost estimator (`/api/models/{id}/cost-estimate`, `/api/kits`).
+- [x] **Smart Duplicate Keeper v2.5 & `.db.gz` Catalog Backups**: Per-drive wasted space chips, 1-click safe Auto-Quarantine, Quarantine Restore panel, and WAL-safe compressed SQLite snapshots (`/api/backups`).
+- [x] **Ollama Zero-Quota Discovery, Rule Learning, Cold NAS Draco & Updater**: Live Ollama status badge, locked-theme rule suggestions, NAS cold-archive Draco campaign chip, and GitHub Releases update checker.
+- [x] **Unraid / Docker / Tailscale Deployment**: `Dockerfile`, `.dockerignore`, `docker-compose.unraid.yml`, and `POLYVAULT_ALLOW_LAN=1` host/origin validation with strict CSRF enforcement.
+
 ## v2.4 — Released (Completed)
 - [x] **NAS Turbo 3-Phase Scan Pipeline**: 24-worker zero-file-open SMB discovery, progressive batch SQLite indexing with single-pass sequential NAS reads + on-the-fly `BLAKE2b-256`, and 8-worker parallel deduplication with `.zip` CRC32 pre-hashing.
 - [x] **Fast NAS Catalog & Viewport Lazy Thumbnails**: Instant catalog indexing with background 3D thumbnail generation and debounced viewport prioritization (`/api/thumbnails/prioritize`).

@@ -91,6 +91,16 @@
           <div class="nav-label" data-i18n="nav_formats">Formats 3D</div>
           <div id="sidebar-formats" class="format-chips-sidebar"></div>
         </div>
+
+        <div class="nav-section v25-sys-panel">
+          <div class="nav-label" data-i18n="v25_sys_maintenance">Système &amp; Maintenance</div>
+          <div class="v25-sys-actions">
+            <button id="btn-sys-backup" class="mini-btn full-width" data-i18n="v25_backup_btn">💾 Sauvegarde SQLite (.db.gz)</button>
+            <div id="sys-backup-status" class="v25-sys-meta" hidden></div>
+            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v2.5.0)</button>
+            <div id="sys-update-badge" class="v25-update-badge" hidden></div>
+          </div>
+        </div>
       </nav>
     </aside>
 
@@ -340,6 +350,14 @@
                   <input id="dicom-raycast-elevation" type="range" min="-60" max="60" value="20" step="5" style="width:100%;" />
                 </div>
               </div>
+              <div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border-subtle);">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;">
+                  <strong style="font-size:11.5px;" data-i18n="dicom_vol3d_title">🌐 Volume 3D Interactif (PV3V)</strong>
+                  <button id="btn-dicom-load-vol3d" class="btn-secondary" style="padding:2px 8px;font-size:11px;" data-i18n="dicom_vol3d_load_btn">Charger brique 3D</button>
+                </div>
+                <canvas id="dicom-vol3d-canvas" width="240" height="180" style="width:100%;height:180px;border-radius:6px;background:#080d18;display:none;cursor:grab;"></canvas>
+                <div id="dicom-vol3d-status" class="muted" style="font-size:11px;margin-top:4px;"></div>
+              </div>
             </div>
             <div class="dicom-roi-box" style="margin-top:8px;padding:8px;border:1px solid var(--border-subtle);border-radius:8px;">
               <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
@@ -445,8 +463,17 @@
                   <div>
                     <label class="field-label" for="dicom-osteotomy-side" data-i18n="dicom_osteotomy_side_label">Côté conservé</label>
                     <select id="dicom-osteotomy-side" class="input-ctrl full-width">
-                      <option value="lower" data-i18n="dicom_osteotomy_lower">Inférieur (&lt; %)</option>
-                      <option value="upper" data-i18n="dicom_osteotomy_upper">Supérieur (&gt; %)</option>
+                      <option value="below" data-i18n="dicom_osteotomy_lower">Inférieur (&lt; %)</option>
+                      <option value="above" data-i18n="dicom_osteotomy_upper">Supérieur (&gt; %)</option>
+                      <option value="both" data-i18n="dicom_osteotomy_both">Les deux moitiés</option>
+                    </select>
+                  </div>
+                  <div style="grid-column:span 2;">
+                    <label class="field-label" for="dicom-osteotomy-connectors" data-i18n="dicom_osteotomy_conn_label">Connecteurs d'assemblage</label>
+                    <select id="dicom-osteotomy-connectors" class="input-ctrl full-width">
+                      <option value="none" data-i18n="dicom_osteotomy_conn_none">Aucun</option>
+                      <option value="pins" data-i18n="dicom_osteotomy_conn_pins">Pions d'alignement (Pins)</option>
+                      <option value="magnets" data-i18n="dicom_osteotomy_conn_magnets">Logements aimants 5x2 mm</option>
                     </select>
                   </div>
                   <div style="grid-column:span 2;">
@@ -469,6 +496,28 @@
             <button id="btn-dicom-build-printable" class="btn-primary full-width" style="margin-top:8px;" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
             <div id="dicom-print-result-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
             <button id="btn-dicom-export-anon" class="btn-secondary full-width" style="margin-top:8px;" data-i18n="dicom_export_anon_btn">🛡️ Exporter copie DICOM anonymisée</button>
+            <button id="btn-dicom-dentavault-handoff" class="btn-secondary full-width" style="margin-top:6px;" data-i18n="dicom_dentavault_btn">🦷 Envoyer vers DentaVault 3D (Zéro-PHI)</button>
+            <div id="dicom-dentavault-status" class="ai-summary-box" hidden style="margin-top:6px;"></div>
+          </div>
+
+          <div id="inspector-bom-section" class="inspector-section">
+            <h3 data-i18n="v25_bom_title">Estimation Filament &amp; Coût BOM</h3>
+            <div class="v25-bom-controls">
+              <select id="insp-bom-material" class="input-ctrl" aria-label="Filament material">
+                <option value="PLA">PLA</option>
+                <option value="PETG">PETG</option>
+                <option value="ASA">ASA</option>
+                <option value="TPU">TPU</option>
+                <option value="ABS">ABS</option>
+              </select>
+              <input id="insp-bom-infill" type="number" min="0" max="100" step="5" value="15" class="input-ctrl" aria-label="Infill percent" title="Infill %" />
+              <span class="muted" style="font-size:11px;margin:0;">%</span>
+            </div>
+            <div id="inspector-bom-result" class="metrics-grid" style="margin-top:8px;"></div>
+            <div style="margin-top:8px;">
+              <button id="btn-insp-visual-pack" class="btn-secondary full-width" data-i18n="v25_visual_pack_btn">🎬 Exporter Pack Visuel &amp; Turntable 360°</button>
+              <div id="inspector-visual-pack-status" class="ai-summary-box" hidden style="margin-top:6px;"></div>
+            </div>
           </div>
 
           <div id="inspector-print-doctor-section" class="inspector-section">
@@ -812,6 +861,8 @@
         <button id="btn-draco-close" class="icon-btn" aria-label="Close Draco">✕</button>
       </div>
       <div class="dialog-body">
+        <div id="draco-cold-campaign-chip" class="v25-campaign-chip" style="margin-bottom:10px;" hidden></div>
+
         <div class="draco-grid-2">
           <div>
             <label class="field-label" for="draco-scope" data-i18n="draco_scope_label">Périmètre</label>
@@ -901,6 +952,11 @@
         <button id="btn-ai-close" class="icon-btn" aria-label="Close AI">✕</button>
       </div>
       <div class="dialog-body">
+        <div id="ai-ollama-status-bar" class="v25-ollama-bar">
+          <span id="ai-ollama-badge" class="v25-ollama-badge" data-i18n="v25_ollama_checking">Ollama Local : vérification…</span>
+          <button id="btn-ai-use-ollama" class="mini-btn" hidden data-i18n="v25_ollama_use_btn">⚡ Utiliser Ollama (0 quota)</button>
+        </div>
+
         <label class="field-label" for="ai-provider-select" data-i18n="ai_provider_label">Fournisseur IA</label>
         <select id="ai-provider-select" class="input-ctrl full-width"></select>
 
@@ -943,6 +999,13 @@
           <div class="progress-bar-track"><div id="ai-batch-progress-fill" class="progress-bar-fill"></div></div>
           <div id="ai-batch-telemetry" class="scan-telemetry"></div>
         </div>
+
+        <hr style="border:0;border-top:1px solid var(--border-subtle);margin:14px 0;" />
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <h3 class="sub-heading" style="margin:0;" data-i18n="v25_learn_rules_title">Apprentissage de règles depuis vos thèmes verrouillés</h3>
+          <button id="btn-ai-suggest-rules" class="btn-secondary" data-i18n="v25_learn_rules_btn">🧠 Apprendre des thèmes verrouillés</button>
+        </div>
+        <div id="ai-suggested-rules-list" class="rules-list" style="margin-top:8px;"></div>
       </div>
     </div>
   </div>

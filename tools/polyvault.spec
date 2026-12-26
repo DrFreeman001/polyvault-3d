@@ -33,6 +33,8 @@ hiddenimports = [
     "backend.classifier",
     "backend.ai_classifier",
     "backend.archive_vfs",
+    "backend.auto_updater",
+    "backend.backup_sync",
     "backend.draco_engine",
     "backend.integrations",
     "backend.mesh_doctor",
@@ -40,8 +42,10 @@ hiddenimports = [
     "backend.parametric",
     "backend.printer_bridge",
     "backend.printers",
+    "backend.production_kits",
     "backend.thumbnails",
     "backend.tray",
+    "backend.turntable_pack",
     "backend.watcher",
     "backend.windows_context_menu",
     "backend.windows_thumbnails",
@@ -72,9 +76,11 @@ elif importlib.util.find_spec("OCP") is not None:
 has_radiology = (root / "backend" / "dicom_engine.py").is_file() and os.environ.get("POLYVAULT_NO_DICOM") != "1"
 if has_radiology:
     hiddenimports += [
+        "backend.dentavault_bridge",
         "backend.dicom_engine",
         "backend.dicom_anonymizer",
         "backend.dicom_anatomy_printer",
+        "backend.nifti_nrrd_loader",
         "pydicom",
         "pydicom.pixel_data_handlers",
         "pydicom.pixel_data_handlers.gdcm_handler",

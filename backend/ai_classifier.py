@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -504,3 +506,132 @@ class AIBatchManager:
         self._thread = threading.Thread(target=_worker, name="PolyVaultAIBatch", daemon=True)
         self._thread.start()
         return self.get_status()
+
+
+_OLLAMA_VISION_HINTS: tuple[str, ...] = (
+    "qwen2.5vl",
+    "qwen2-vl",
+    "llama3.2-vision",
+    "gemma3",
+    "minicpm-v",
+    "llava",
+    "moondream",
+    "bakllava",
+)
+
+_RULE_STOPWORDS: frozenset[str] = frozenset(
+    {"stl", "models", "files", "print", "part", "final", "v1", "v2"}
+)
+
+
+def probe_ollama_local(
+    base_url: str = "http://127.0.0.1:11434",
+    timeout_sec: float = 1.2,
+) -> dict[str, Any]:
+    """Probe a local Ollama daemon for installed models and vision-capable models."""
+    clean_url = str(base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+    empty = {
+        "online": False,
+        "base_url": clean_url,
+        "models": [],
+        "vision_models": [],
+        "recommended_model": "",
+    }
+    try:
+        req = urllib.request.Request(
+            f"{clean_url}/api/tags",
+            headers={"Accept": "application/json"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=float(timeout_sec)) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return empty
+
+    raw_models = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(raw_models, list):
+        return {**empty, "online": True}
+
+    models: list[str] = []
+    for entry in raw_models:
+        if isinstance(entry, dict):
+            name = str(entry.get("name") or entry.get("model") or "").strip()
+        else:
+            name = str(entry or "").strip()
+        if name and name not in models:
+            models.append(name)
+
+    vision_models = [
+        name for name in models if any(hint in name.lower() for hint in _OLLAMA_VISION_HINTS)
+    ]
+
+    recommended = ""
+    for hint in _OLLAMA_VISION_HINTS:
+        for name in vision_models:
+            if hint in name.lower():
+                recommended = name
+                break
+        if recommended:
+            break
+
+    return {
+        "online": True,
+        "base_url": clean_url,
+        "models": models,
+        "vision_models": vision_models,
+        "recommended_model": recommended,
+    }
+
+
+def _tokenize_rule_text(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9\u00c0-\u024f]+", text.lower()):
+        if len(raw) >= 4 and raw not in _RULE_STOPWORDS:
+            tokens.add(raw)
+    return tokens
+
+
+def suggest_rules_from_locked_models(
+    models: list[dict[str, Any]],
+    existing_patterns: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Suggest high-precision keyword rules learned from user-locked (theme_locked=1) models."""
+    existing = {str(p).strip().lower() for p in (existing_patterns or set()) if str(p).strip()}
+    token_totals: Counter[str] = Counter()
+    token_themes: dict[str, Counter[str]] = defaultdict(Counter)
+
+    for m in models:
+        if int(m.get("theme_locked") or 0) != 1:
+            continue
+        theme = str(m.get("theme") or "").strip()
+        if not theme:
+            continue
+
+        raw_path = str(m.get("path") or "")
+        filename = str(m.get("filename") or (Path(raw_path).name if raw_path else ""))
+        stem = Path(filename).stem if filename else ""
+        parent_name = Path(raw_path).parent.name if raw_path else ""
+
+        model_tokens = _tokenize_rule_text(parent_name) | _tokenize_rule_text(stem)
+        for tok in model_tokens:
+            token_totals[tok] += 1
+            token_themes[tok][theme] += 1
+
+    suggestions: list[dict[str, Any]] = []
+    for tok, total in token_totals.items():
+        if tok in existing or total < 2:
+            continue
+        best_theme, best_count = token_themes[tok].most_common(1)[0]
+        precision = best_count / total
+        if best_count >= 2 and precision >= 0.85:
+            suggestions.append(
+                {
+                    "pattern": tok,
+                    "theme": best_theme,
+                    "support_count": int(best_count),
+                    "precision": round(precision, 4),
+                }
+            )
+
+    suggestions.sort(key=lambda item: (-item["support_count"], -item["precision"], item["pattern"]))
+    return suggestions

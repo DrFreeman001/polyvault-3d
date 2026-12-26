@@ -32,6 +32,14 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.5
+- **Project Stacks & 4-Angle WebP Hover Scrub**: Collapse multi-part project folders into stacked cards (`#btn-group-stacks`, `×N` badge) and scrub 4-angle studio renders smoothly via single-pass `hover-sprite.webp` strips.
+- **Product Visual Pack & 360° Animated WebP Turntable**: Export a ready-to-share `.zip` pack (`hero_iso.webp`, `hero_iso.png`, `quad_views.webp`, animated `turntable_360.webp`, and `product_spec.json`) in 1 click from the 3D Studio inspector.
+- **45° Diagonal Build-Plate Fit, Dual-Nozzle PLA+TPU & Filament BOM Estimator**: Diagonal build-plate compatibility badges, Bambu Lab X1C & H2D/X2D dual-nozzle keep-out notes, and live Filament Mass / Cost BOM estimation (`PLA`, `PETG`, `ASA`, `TPU`, `ABS`) + Production Kits summary (`/api/kits`).
+- **Smart Duplicate Keeper v2.5 & WAL-Safe `.db.gz` Catalog Backups**: Per-drive reclaimable space chips (`wasted_by_drive`), 1-click safe Auto-Quarantine with collapsible Quarantine Restore panel, and WAL-safe compressed SQLite snapshots (`/api/backups`).
+- **Zero-Quota Local Ollama, Rule Learning, Cold NAS Draco & GitHub Updater**: Live local Ollama discovery badge, automatic rule suggestions from locked themes, NAS cold-archive Draco campaign planner, and 1-click GitHub Releases update checker.
+- **Unraid / Docker / Tailscale Support**: Ready-to-run `Dockerfile` (`python:3.12-slim`) and `docker-compose.unraid.yml` with `POLYVAULT_ALLOW_LAN=1` LAN/Tailscale (`*.ts.net`) host validation while strictly preserving `X-PolyVault-Token` CSRF protection.
+
 ### What's New in v2.4
 - **NAS Turbo 3-Phase Scan Pipeline**: Ultra-fast zero-file-open 24-worker SMB directory discovery (`1. Discovery`), progressive 250-model batch SQLite indexing with single-pass sequential NAS reads + on-the-fly `BLAKE2b-256` hashing (`2. 3D Indexing`), and 8-worker parallel Stage-2/3 deduplication with zero-decompression `.zip` CRC32 pre-hashing (`3. BLAKE2b Deduplication`).
 - **Fast NAS Catalog & Viewport-Prioritized Lazy Thumbnails**: Optional **Fast NAS Catalog** mode indexes large NAS libraries in seconds and renders 3D thumbnails in the background, automatically prioritizing models currently visible in the gallery viewport.
