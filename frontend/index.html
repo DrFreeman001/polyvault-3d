@@ -546,6 +546,10 @@
             <input type="checkbox" id="chk-hydrate-cloud" />
             <span data-i18n="scan_hydrate_cloud">Télécharger les fichiers Cloud hors-ligne</span>
           </label>
+          <label class="check-inline">
+            <input type="checkbox" id="chk-fast-catalog" />
+            <span data-i18n="scan_fast_catalog">Catalogue Rapide NAS (miniatures 3D en arrière-plan)</span>
+          </label>
           <select id="scan-dicom-filter-mode" class="input-ctrl" style="max-width:260px;" aria-label="DICOM Scan Filter">
             <option value="all" data-i18n="scan_dicom_all">DICOM : Tous (3D + Pano + RVG)</option>
             <option value="no_rvg" data-i18n="scan_dicom_no_rvg">DICOM : Volumes 3D + Panoramiques (sans .rvg)</option>
@@ -579,7 +583,30 @@
         <div id="scan-progress-box" class="scan-progress-box" hidden>
           <div class="progress-head">
             <strong id="scan-status-label"></strong>
-            <button id="btn-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+            <div class="progress-head-actions">
+              <button id="btn-scan-pause" class="btn-secondary" data-i18n="scan_pause">⏸ Pause</button>
+              <button id="btn-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+            </div>
+          </div>
+          <div id="scan-phase-stepper" class="scan-phase-stepper" role="list" aria-label="Scan pipeline phases">
+            <div class="phase-step" data-phase="1" role="listitem">
+              <span class="phase-dot">1</span>
+              <span data-i18n="scan_phase_1">1. Exploration</span>
+            </div>
+            <div class="phase-connector" aria-hidden="true"></div>
+            <div class="phase-step" data-phase="2" role="listitem">
+              <span class="phase-dot">2</span>
+              <span data-i18n="scan_phase_2">2. Indexation 3D</span>
+            </div>
+            <div class="phase-connector" aria-hidden="true"></div>
+            <div class="phase-step" data-phase="3" role="listitem">
+              <span class="phase-dot">3</span>
+              <span data-i18n="scan_phase_3">3. Déduplication BLAKE2b</span>
+            </div>
+          </div>
+          <div id="scan-metrics-row" class="scan-metrics-row">
+            <span id="scan-eta-counter" class="scan-eta-counter" hidden></span>
+            <span id="scan-thumb-queue-badge" class="scan-thumb-queue-badge" hidden></span>
           </div>
           <div id="scan-active-drive-row" class="scan-active-drive-row"></div>
           <div class="progress-bar-track"><div id="scan-progress-fill" class="progress-bar-fill"></div></div>

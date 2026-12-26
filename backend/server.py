@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hmac
+import inspect
 import json
 import os
 import secrets
@@ -125,7 +126,7 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.watcher = FolderWatchManager(
             get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
             on_folder_changed_fn=lambda folder: self.scanner.scan_folder_quick(folder),
-            is_busy_fn=lambda: self.scanner.get_status().get("status") in ("scanning", "cancelling"),
+            is_busy_fn=lambda: self.scanner.get_status().get("status") in ("scanning", "paused", "cancelling"),
             target_subtrees=True,
         )
         super().__init__(server_address, handler_cls)
@@ -642,14 +643,39 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if not paths:
                     self._send_json({"error": "Aucun disque ou dossier sélectionné"}, HTTPStatus.BAD_REQUEST)
                     return
-                state = self.server.scanner.start_scan(
-                    paths=paths,
-                    force_reindex=bool(body.get("force_reindex", False)),
-                    extra_exclusions=body.get("extra_exclusions", []),
-                    hydrate_cloud=bool(body.get("hydrate_cloud", False)),
-                    dicom_filter_mode=str(body.get("dicom_filter_mode") or "all"),
-                )
+                scan_kwargs: dict[str, Any] = {
+                    "paths": paths,
+                    "force_reindex": bool(body.get("force_reindex", False)),
+                    "extra_exclusions": body.get("extra_exclusions", []),
+                    "hydrate_cloud": bool(body.get("hydrate_cloud", False)),
+                    "dicom_filter_mode": str(body.get("dicom_filter_mode") or "all"),
+                }
+                if "fast_catalog" in inspect.signature(self.server.scanner.start_scan).parameters:
+                    scan_kwargs["fast_catalog"] = bool(body.get("fast_catalog", False))
+                state = self.server.scanner.start_scan(**scan_kwargs)
                 self._send_json(state)
+            elif path == "/api/scan/pause":
+                pause_fn = getattr(self.server.scanner, "pause", None)
+                state = pause_fn() if callable(pause_fn) else self.server.scanner.get_status()
+                self._send_json(state)
+            elif path == "/api/scan/resume":
+                resume_fn = getattr(self.server.scanner, "resume", None)
+                state = resume_fn() if callable(resume_fn) else self.server.scanner.get_status()
+                self._send_json(state)
+            elif path == "/api/thumbnails/prioritize":
+                raw_ids = body.get("model_ids", [])
+                ids: list[int] = []
+                if isinstance(raw_ids, list):
+                    for item in raw_ids:
+                        if isinstance(item, bool):
+                            continue
+                        if isinstance(item, int):
+                            ids.append(item)
+                        elif isinstance(item, str) and item.strip().isdigit():
+                            ids.append(int(item.strip()))
+                prio_fn = getattr(self.server.scanner, "prioritize_thumbnails", None)
+                res = prio_fn(ids) if callable(prio_fn) else {"ok": True, "pending": 0}
+                self._send_json(res)
             elif path == "/api/storage/tiers":
                 prefix = str(body.get("prefix", "")).strip()
                 tier = str(body.get("tier", "local")).strip()

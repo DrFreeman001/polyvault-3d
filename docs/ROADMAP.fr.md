@@ -2,6 +2,12 @@
 
 # PolyVault 3D — Feuille de route
 
+## v2.4 — Publiée (Terminée)
+- [x] **Pipeline de Scan NAS Turbo en 3 Phases** : exploration SMB 24 workers sans ouverture de fichiers, indexation SQLite progressive par lots avec lecture NAS séquentielle en passe unique + `BLAKE2b-256` à la volée, et déduplication parallèle 8 workers avec pré-hachage CRC32 `.zip`.
+- [x] **Catalogue Rapide NAS & Miniatures Paresseuses Priorisées** : catalogage instantané avec génération des miniatures 3D en arrière-plan et priorisation automatique des cartes visibles (`/api/thumbnails/prioritize`).
+- [x] **UX de Scan & Galerie en Flux Continu** : stepper visuel 3 phases, compteur de progression et ETA en direct, badge des miniatures en attente, contrôles Pause/Reprendre (`/api/scan/pause`, `/api/scan/resume`) et rafraîchissement en direct de la galerie pendant le scan.
+- [x] **Scalabilité SQLite WAL 150 000+ Modèles & Cache d'Archives** : insertions/hachages SQLite groupés et cache persistant du répertoire d'archives pour zéro réouverture lors des rescans incrémentaux.
+
 ## v2.3 — Publiée (Terminée)
 - [x] **Pont Réseau Bambu Lab LAN (MQTT TLS + FTPS Implicite)** : télémétrie directe et envoi `.3mf`/`.gcode` vers Bambu Lab X1C & H2D/X2D aux côtés de Klipper/Moonraker.
 - [x] **Éditeur de Code CAO Paramétrique en Direct** : édition intégrée des scripts OpenCASCADE `.pycad` et OpenSCAD `.scad` avec aperçu 3D B-Rep en direct (`Ctrl+Entrée`) et sauvegarde atomique (`Ctrl+S`).

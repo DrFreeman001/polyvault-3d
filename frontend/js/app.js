@@ -75,6 +75,10 @@ const state = {
   drives: [],
   activeModel: null,
   scanTimer: null,
+  scanPaused: false,
+  thumbQueuePending: 0,
+  lastScanStreamCount: 0,
+  lastScanStreamRefreshAt: 0,
   browsePath: "",
   cmdItems: [],
   cmdActiveIndex: 0,
@@ -87,6 +91,30 @@ let compareModels = [null, null];
 let compareGhostActive = false;
 let galleryObserver = null;
 let queryGeneration = 0;
+const pendingThumbPriorityIds = new Set();
+let thumbPriorityTimer = null;
+
+function schedulePrioritizeThumbnails(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  let added = false;
+  for (const m of items) {
+    if (!m || m.id === undefined || m.id === null) continue;
+    const needsThumb = Boolean(m.thumb_pending) || (!m.thumb_path && state.thumbQueuePending > 0);
+    if (needsThumb) {
+      pendingThumbPriorityIds.add(Number(m.id));
+      added = true;
+    }
+  }
+  if (!added) return;
+  if (thumbPriorityTimer) clearTimeout(thumbPriorityTimer);
+  thumbPriorityTimer = setTimeout(() => {
+    thumbPriorityTimer = null;
+    if (pendingThumbPriorityIds.size === 0) return;
+    const batch = Array.from(pendingThumbPriorityIds).slice(0, 60);
+    pendingThumbPriorityIds.clear();
+    api.prioritizeThumbnails(batch).catch(() => {});
+  }, 250);
+}
 
 function showToast(msg) {
   const box = document.getElementById("toast-container");
@@ -542,6 +570,7 @@ async function loadMoreModels(gen) {
         disconnectGalleryObserver();
       }
     }
+    schedulePrioritizeThumbnails(newItems);
   } catch {
     // ignore transient scroll error
   } finally {
@@ -580,6 +609,7 @@ async function refreshCurrentView() {
       if (state.builtinThemes.length === 0) populateThemeSelects(dash.builtin_themes);
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderDashboard(dash, state.drives, state.selectedIds, state.thumbBust);
+      schedulePrioritizeThumbnails(dash.recent_models || []);
     } else if (state.view === "projects") {
       const [projRes, facetsRes] = await Promise.all([api.getProjects(), api.queryModels({ limit: 1 })]);
       if (gen !== queryGeneration) return;
@@ -668,6 +698,7 @@ async function refreshCurrentView() {
       `;
 
       attachGalleryInfiniteScroll(gen);
+      schedulePrioritizeThumbnails(state.loadedItems);
     }
     if (state.activeModel && !document.getElementById("viewer-modal").hidden) {
       renderViewerInspector(state.activeModel);
@@ -1346,11 +1377,19 @@ async function openScanModal() {
 
   try {
     const st = await api.getScanStatus();
-    if (st.status === "scanning" || st.status === "cancelling") {
+    const isPaused = st.status === "paused" || Boolean(st.paused);
+    if (st.status === "scanning" || st.status === "cancelling" || isPaused) {
+      state.scanPaused = isPaused;
       document.getElementById("scan-progress-box").hidden = false;
       document.getElementById("scan-status-label").textContent =
-        st.status === "cancelling" ? t("scan_cancelling") : t("scan_running");
+        st.status === "cancelling"
+          ? t("scan_cancelling")
+          : isPaused
+            ? t("scan_paused")
+            : t("scan_running");
       setCancelButtonsState(st.status === "cancelling");
+      setPauseButtonState(isPaused, st.status === "cancelling");
+      updateScanPhaseStepper(st);
       if (!state.scanTimer) pollScanStatus();
     }
   } catch {
@@ -1390,6 +1429,54 @@ async function loadFolderBrowser(path) {
       .join("") || `<div class="muted" style="padding:10px;">${escapeHtml(t("scan_no_subdir"))}</div>`;
 }
 
+function formatEta(etaSec) {
+  if (etaSec === null || etaSec === undefined) return "";
+  const num = Number(etaSec);
+  if (!Number.isFinite(num) || num < 0) return "";
+  const totalSec = Math.max(0, Math.round(num));
+  if (totalSec < 60) return `~${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return `~${mins}m ${secs}s`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `~${hrs}h ${remMins}m`;
+}
+
+function updateScanPhaseStepper(st) {
+  const stepper = document.getElementById("scan-phase-stepper");
+  if (!stepper) return;
+  const isPaused = st.status === "paused" || Boolean(st.paused);
+  let phaseIdx = 0;
+  if (st.status === "completed") {
+    phaseIdx = 4;
+  } else if (Number(st.phase_index) > 0) {
+    phaseIdx = Number(st.phase_index);
+  } else if (st.phase === "walking") {
+    phaseIdx = 1;
+  } else if (st.phase === "indexing") {
+    phaseIdx = 2;
+  } else if (st.phase === "deduplicating") {
+    phaseIdx = 3;
+  } else if (st.status === "scanning" || isPaused) {
+    phaseIdx = 1;
+  }
+
+  stepper.querySelectorAll(".phase-step[data-phase]").forEach((el) => {
+    const idx = Number(el.dataset.phase);
+    el.classList.toggle("done", phaseIdx > idx);
+    el.classList.toggle("active", phaseIdx === idx && !isPaused);
+    el.classList.toggle("paused", phaseIdx === idx && isPaused);
+  });
+}
+
+function setPauseButtonState(paused, disabled = false) {
+  const btn = document.getElementById("btn-scan-pause");
+  if (!btn) return;
+  btn.disabled = Boolean(disabled);
+  btn.textContent = paused ? t("scan_resume") : t("scan_pause");
+}
+
 function setCancelButtonsState(cancelling) {
   for (const id of ["btn-scan-cancel", "btn-banner-scan-cancel"]) {
     const btn = document.getElementById(id);
@@ -1399,8 +1486,29 @@ function setCancelButtonsState(cancelling) {
   }
 }
 
+async function handleTogglePauseScan() {
+  const btn = document.getElementById("btn-scan-pause");
+  if (btn) btn.disabled = true;
+  try {
+    if (state.scanPaused) {
+      await api.resumeScan();
+      state.scanPaused = false;
+      document.getElementById("scan-status-label").textContent = t("scan_running");
+    } else {
+      await api.pauseScan();
+      state.scanPaused = true;
+      document.getElementById("scan-status-label").textContent = t("scan_paused");
+    }
+    setPauseButtonState(state.scanPaused, false);
+  } catch {
+    setPauseButtonState(state.scanPaused, false);
+  }
+  if (!state.scanTimer) pollScanStatus();
+}
+
 async function handleCancelScan() {
   setCancelButtonsState(true);
+  setPauseButtonState(state.scanPaused, true);
   document.getElementById("scan-status-label").textContent = t("scan_cancelling");
   try {
     await api.cancelScan();
@@ -1412,9 +1520,14 @@ async function handleCancelScan() {
 
 async function triggerScan(payload) {
   const dicomMode = document.getElementById("scan-dicom-filter-mode")?.value || "all";
+  state.scanPaused = false;
+  state.lastScanStreamCount = 0;
+  state.lastScanStreamRefreshAt = Date.now();
   document.getElementById("scan-progress-box").hidden = false;
   document.getElementById("scan-status-label").textContent = t("scan_running");
   setCancelButtonsState(false);
+  setPauseButtonState(false, false);
+  updateScanPhaseStepper({ status: "scanning", phase: "walking", phase_index: 1 });
   await api.startScan({ dicom_filter_mode: dicomMode, ...payload });
   pollScanStatus();
 }
@@ -1426,7 +1539,11 @@ function pollScanStatus() {
   state.scanTimer = setInterval(async () => {
     try {
       const st = await api.getScanStatus();
-      const isActive = st.status === "scanning" || st.status === "cancelling";
+      const isPaused = st.status === "paused" || Boolean(st.paused);
+      const isActive = st.status === "scanning" || st.status === "cancelling" || isPaused;
+      state.scanPaused = isPaused;
+      state.thumbQueuePending = Number(st.thumb_queue_pending || 0);
+
       const activeText = st.current_drive
         ? t("scan_active_drive", {
             idx: st.current_drive_index || 1,
@@ -1441,16 +1558,57 @@ function pollScanStatus() {
       const activeRow = document.getElementById("scan-active-drive-row");
       if (activeRow) activeRow.textContent = [activeText, clockText].filter(Boolean).join(" · ");
 
+      updateScanPhaseStepper(st);
+
+      const processed = Number(st.processed_3d || 0);
+      const totalToProcess = Number(st.total_to_process || 0);
+      const etaStr = formatEta(st.eta_sec);
+      const etaEl = document.getElementById("scan-eta-counter");
+      if (etaEl) {
+        if (totalToProcess > 0) {
+          etaEl.hidden = false;
+          etaEl.textContent = etaStr
+            ? t("scan_processed_eta", { processed, total: totalToProcess, eta: etaStr })
+            : t("scan_processed_only", { processed, total: totalToProcess });
+        } else {
+          etaEl.hidden = true;
+          etaEl.textContent = "";
+        }
+      }
+
+      const thumbBadgeEl = document.getElementById("scan-thumb-queue-badge");
+      if (thumbBadgeEl) {
+        if (state.thumbQueuePending > 0) {
+          thumbBadgeEl.hidden = false;
+          thumbBadgeEl.textContent = t("scan_thumbs_pending", { n: state.thumbQueuePending });
+        } else {
+          thumbBadgeEl.hidden = true;
+          thumbBadgeEl.textContent = "";
+        }
+      }
+
       if (isActive) {
         document.getElementById("scan-status-label").textContent =
-          st.status === "cancelling" ? t("scan_cancelling") : t("scan_running");
+          st.status === "cancelling"
+            ? t("scan_cancelling")
+            : isPaused
+              ? t("scan_paused")
+              : t("scan_running");
         setCancelButtonsState(st.status === "cancelling");
+        setPauseButtonState(isPaused, st.status === "cancelling");
       }
 
       if (liveBanner) {
         if (isActive) {
           liveBanner.hidden = false;
-          const bannerMsg = `🔄 ${st.status === "cancelling" ? t("scan_cancelling") : activeText} · ${clockText} · ${st.matched_3d} 3D`;
+          const prefix = st.status === "cancelling" ? "⏹" : isPaused ? "⏸" : "🔄";
+          const statusPart =
+            st.status === "cancelling"
+              ? t("scan_cancelling")
+              : isPaused
+                ? t("scan_paused")
+                : activeText;
+          const bannerMsg = `${prefix} ${statusPart} · ${clockText} · ${st.matched_3d} 3D${etaStr ? ` · ETA ${etaStr}` : ""}`;
           if (liveBannerText) liveBannerText.textContent = bannerMsg;
           else liveBanner.textContent = bannerMsg;
         } else {
@@ -1483,16 +1641,36 @@ function pollScanStatus() {
         new_n: st.indexed_new,
         skipped: st.skipped_unchanged,
       });
-      const pct = st.status === "completed" ? 100 : Math.min(92, Math.max(18, (st.indexed_new + st.skipped_unchanged) * 5));
+      const pct =
+        st.status === "completed"
+          ? 100
+          : totalToProcess > 0
+            ? Math.min(98, Math.max(5, Math.round((processed / totalToProcess) * 100)))
+            : Math.min(92, Math.max(18, (st.indexed_new + st.skipped_unchanged) * 5));
       document.getElementById("scan-progress-fill").style.width = `${pct}%`;
       document.getElementById("scan-recent-list").innerHTML = (st.recent_discoveries || [])
         .map((r) => `<span class="tag-chip">${escapeHtml(r.filename)} → ${escapeHtml(translateTheme(r.theme))}</span>`)
         .join("");
 
+      const streamedCount = Number(st.indexed_new || 0) + Number(st.updated || 0);
+      const nowMs = Date.now();
+      if (
+        isActive &&
+        !isPaused &&
+        streamedCount > state.lastScanStreamCount &&
+        nowMs - state.lastScanStreamRefreshAt >= 5000
+      ) {
+        state.lastScanStreamCount = streamedCount;
+        state.lastScanStreamRefreshAt = nowMs;
+        refreshCurrentView().catch(() => {});
+      }
+
       if (st.status === "completed" || st.status === "cancelled") {
         clearInterval(state.scanTimer);
         state.scanTimer = null;
+        state.scanPaused = false;
         setCancelButtonsState(false);
+        setPauseButtonState(false, true);
         if (liveBanner) liveBanner.hidden = true;
         document.getElementById("scan-status-label").textContent =
           st.status === "completed" ? t("scan_done", { n: st.matched_3d }) : t("scan_cancelled");
@@ -2569,6 +2747,7 @@ function bindEvents() {
       scan_all_drives: true,
       force_reindex: document.getElementById("chk-force-reindex").checked,
       hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
+      fast_catalog: Boolean(document.getElementById("chk-fast-catalog")?.checked),
     });
   });
   document.getElementById("btn-scan-selected").addEventListener("click", () => {
@@ -2583,8 +2762,10 @@ function bindEvents() {
       paths,
       force_reindex: document.getElementById("chk-force-reindex").checked,
       hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
+      fast_catalog: Boolean(document.getElementById("chk-fast-catalog")?.checked),
     });
   });
+  document.getElementById("btn-scan-pause")?.addEventListener("click", handleTogglePauseScan);
   document.getElementById("btn-scan-cancel").addEventListener("click", handleCancelScan);
   document.getElementById("btn-banner-scan-cancel")?.addEventListener("click", handleCancelScan);
   document.getElementById("btn-banner-scan-details")?.addEventListener("click", openScanModal);
@@ -3650,7 +3831,9 @@ api.getSmartViews()
   .catch(() => {});
 api.getScanStatus()
   .then((st) => {
-    if (st.status === "scanning" || st.status === "cancelling") {
+    const isPaused = st.status === "paused" || Boolean(st.paused);
+    if (st.status === "scanning" || st.status === "cancelling" || isPaused) {
+      state.scanPaused = isPaused;
       document.getElementById("scan-progress-box").hidden = false;
       pollScanStatus();
     }
