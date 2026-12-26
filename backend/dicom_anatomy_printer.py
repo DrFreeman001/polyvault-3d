@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 import zipfile
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import Any
 import manifold3d
 import numpy as np
 import trimesh
+from PIL import Image, ImageDraw
 from scipy import ndimage
 from skimage.filters import threshold_multiotsu, threshold_otsu
 from skimage.measure import marching_cubes
@@ -617,33 +619,81 @@ def sanitize_anon_label(label: str | None, fallback: str = "ANON") -> str:
 
 
 def normalize_osteotomy_cut(osteotomy_cut: dict[str, Any] | None) -> dict[str, Any] | None:
-    """Validate optional planar osteotomy cut config."""
+    """Validate optional planar osteotomy cut config (with optional alignment pins or magnet pockets)."""
     if not osteotomy_cut or not isinstance(osteotomy_cut, dict) or not bool(osteotomy_cut.get("enabled", False)):
         return None
     axis = str(osteotomy_cut.get("axis") or "z").strip().lower()
     if axis not in ("x", "y", "z"):
         axis = "z"
-    keep_side = str(osteotomy_cut.get("keep_side") or "lower").strip().lower()
-    if keep_side not in ("lower", "upper"):
-        keep_side = "lower"
+
+    raw_keep = osteotomy_cut.get("keep")
+    if raw_keep is None:
+        raw_keep = osteotomy_cut.get("keep_side")
+    keep_str = str(raw_keep or "below").strip().lower()
+    keep_map = {
+        "lower": "below",
+        "below": "below",
+        "upper": "above",
+        "above": "above",
+        "both": "both",
+    }
+    keep = keep_map.get(keep_str, "below")
+    keep_side = "upper" if keep == "above" else ("both" if keep == "both" else "lower")
+
     try:
         pos_pct = max(5.0, min(95.0, float(osteotomy_cut.get("position_pct", 50.0))))
     except Exception:
         pos_pct = 50.0
-    return {"enabled": True, "axis": axis, "position_pct": round(pos_pct, 2), "keep_side": keep_side}
+
+    connectors = str(osteotomy_cut.get("connectors") or "none").strip().lower()
+    if connectors not in ("none", "pins", "magnets"):
+        connectors = "none"
+
+    try:
+        connector_diameter_mm = max(1.5, min(16.0, float(osteotomy_cut.get("connector_diameter_mm", 4.0))))
+    except Exception:
+        connector_diameter_mm = 4.0
+    try:
+        connector_depth_mm = max(1.0, min(15.0, float(osteotomy_cut.get("connector_depth_mm", 3.0))))
+    except Exception:
+        connector_depth_mm = 3.0
+    try:
+        clearance_mm = max(0.0, min(1.0, float(osteotomy_cut.get("clearance_mm", 0.2))))
+    except Exception:
+        clearance_mm = 0.2
+    try:
+        connector_count = max(1, min(8, int(osteotomy_cut.get("connector_count", 2))))
+    except Exception:
+        connector_count = 2
+
+    return {
+        "enabled": True,
+        "axis": axis,
+        "position_pct": round(pos_pct, 2),
+        "keep": keep,
+        "keep_side": keep_side,
+        "connectors": connectors,
+        "connector_diameter_mm": round(connector_diameter_mm, 3),
+        "connector_depth_mm": round(connector_depth_mm, 3),
+        "clearance_mm": round(clearance_mm, 3),
+        "connector_count": connector_count,
+    }
 
 
 def _build_osteotomy_keep_box(
     bounds_min: tuple[float, float, float],
     bounds_max: tuple[float, float, float],
     cut_cfg: dict[str, Any],
+    *,
+    side_override: str | None = None,
 ) -> manifold3d.Manifold:
     margin = 10.0
     lo = [bounds_min[0] - margin, bounds_min[1] - margin, bounds_min[2] - margin]
     hi = [bounds_max[0] + margin, bounds_max[1] + margin, bounds_max[2] + margin]
     axis_idx = {"x": 0, "y": 1, "z": 2}[cut_cfg["axis"]]
     cut_coord = bounds_min[axis_idx] + (bounds_max[axis_idx] - bounds_min[axis_idx]) * (cut_cfg["position_pct"] / 100.0)
-    if cut_cfg["keep_side"] == "lower":
+    side = side_override or cut_cfg.get("keep") or cut_cfg.get("keep_side", "below")
+    if side in ("lower", "below"):
         hi[axis_idx] = cut_coord
     else:
         lo[axis_idx] = cut_coord
@@ -663,6 +713,225 @@ def apply_osteotomy_cut_manifold(
         return mf
     keep_box = _build_osteotomy_keep_box(bounds_min, bounds_max, cut_cfg)
     return mf ^ keep_box
+
+
+def _make_oriented_cylinder(
+    center_xyz: tuple[float, float, float],
+    axis: str,
+    radius: float,
+    height: float,
+) -> manifold3d.Manifold:
+    cyl = manifold3d.Manifold.cylinder(float(height), float(radius), float(radius), 32, True)
+    if axis == "x":
+        cyl = cyl.rotate([0.0, 90.0, 0.0])
+    elif axis == "y":
+        cyl = cyl.rotate([-90.0, 0.0, 0.0])
+    return cyl.translate([float(center_xyz[0]), float(center_xyz[1]), float(center_xyz[2])])
+
+
+def _find_safe_cross_section_centroids(
+    mf: manifold3d.Manifold,
+    *,
+    axis: str,
+    cut_coord: float,
+    min_inset_mm: float,
+    min_separation_mm: float,
+    max_count: int,
+) -> list[tuple[float, float, float]]:
+    """Find interior cross-section centroids inset >= min_inset_mm from all walls via distance_transform_edt."""
+    if axis == "x":
+        mf_rot = mf.rotate([0.0, -90.0, 0.0])
+    elif axis == "y":
+        mf_rot = mf.rotate([90.0, 0.0, 0.0])
+    else:
+        mf_rot = mf
+
+    cs = mf_rot.slice(float(cut_coord))
+    if cs.is_empty():
+        return []
+    polys = cs.to_polygons()
+    if not polys:
+        return []
+
+    u_min, v_min, u_max, v_max = cs.bounds()
+    span_u = max(float(u_max - u_min), 1e-3)
+    span_v = max(float(v_max - v_min), 1e-3)
+    res = max(0.15, min(0.4, max(span_u, span_v) / 220.0))
+
+    pad_px = 3
+    u0 = float(u_min) - pad_px * res
+    v0 = float(v_min) - pad_px * res
+    w_px = max(8, int(math.ceil(span_u / res)) + pad_px * 2)
+    h_px = max(8, int(math.ceil(span_v / res)) + pad_px * 2)
+
+    mask = np.zeros((h_px, w_px), dtype=bool)
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        pts = [((float(p[0]) - u0) / res, (float(p[1]) - v0) / res) for p in poly]
+        tmp_img = Image.new("L", (w_px, h_px), 0)
+        ImageDraw.Draw(tmp_img).polygon(pts, fill=1)
+        mask ^= np.asarray(tmp_img, dtype=np.uint8) > 0
+
+    if not np.any(mask):
+        return []
+
+    edt = ndimage.distance_transform_edt(mask, sampling=(res, res))
+    work_edt = edt.copy()
+    min_sep_px = max(2.0, float(min_separation_mm) / res)
+    yy, xx = np.ogrid[:h_px, :w_px]
+
+    centers_3d: list[tuple[float, float, float]] = []
+    for _ in range(max(1, int(max_count))):
+        idx_flat = int(np.argmax(work_edt))
+        best_dist = float(work_edt.ravel()[idx_flat])
+        if best_dist < float(min_inset_mm):
+            break
+        iy, ix = divmod(idx_flat, w_px)
+        u_mm = u0 + ix * res
+        v_mm = v0 + iy * res
+        if axis == "x":
+            pt_3d = (float(cut_coord), v_mm, -u_mm)
+        elif axis == "y":
+            pt_3d = (u_mm, float(cut_coord), -v_mm)
+        else:
+            pt_3d = (u_mm, v_mm, float(cut_coord))
+        centers_3d.append(pt_3d)
+        work_edt[(xx - ix) ** 2 + (yy - iy) ** 2 <= (min_sep_px ** 2)] = 0.0
+
+    return centers_3d
+
+
+def apply_osteotomy_with_connectors(
+    mf: manifold3d.Manifold,
+    cut_cfg: dict[str, Any],
+    *,
+    bounds_override: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> dict[str, manifold3d.Manifold]:
+    """Split a watertight manifold along an osteotomy plane and add coaxial dowel pins or magnet pockets.
+
+    Returns a dict keyed by kept half ('below', 'above', or both). In 'both' mode, the upper half is offset
+    by 6.0 mm on the print bed so both halves print cleanly without overlap. Every output manifold is watertight.
+    """
+    if mf.is_empty():
+        return {}
+
+    cfg_in = dict(cut_cfg or {})
+    if "enabled" not in cfg_in:
+        cfg_in["enabled"] = True
+    cfg = normalize_osteotomy_cut(cfg_in)
+    if cfg is None:
+        return {"below": mf}
+
+    if bounds_override is not None:
+        bmin, bmax = bounds_override
+    else:
+        x0, y0, z0, x1, y1, z1 = mf.bounding_box()
+        bmin = (float(x0), float(y0), float(z0))
+        bmax = (float(x1), float(y1), float(z1))
+
+    axis = cfg["axis"]
+    axis_idx = {"x": 0, "y": 1, "z": 2}[axis]
+    cut_coord = bmin[axis_idx] + (bmax[axis_idx] - bmin[axis_idx]) * (cfg["position_pct"] / 100.0)
+
+    below_box = _build_osteotomy_keep_box(bmin, bmax, cfg, side_override="below")
+    above_box = _build_osteotomy_keep_box(bmin, bmax, cfg, side_override="above")
+    below_mf = mf ^ below_box
+    above_mf = mf ^ above_box
+
+    connectors = cfg["connectors"]
+    if connectors in ("pins", "magnets") and not below_mf.is_empty() and not above_mf.is_empty():
+        diam = float(cfg["connector_diameter_mm"])
+        radius = diam * 0.5
+        depth = float(cfg["connector_depth_mm"])
+        clearance = float(cfg["clearance_mm"])
+        count = int(cfg["connector_count"])
+
+        # Clamp depth to stay comfortably inside thin halves
+        below_thick = max(0.0, cut_coord - bmin[axis_idx])
+        above_thick = max(0.0, bmax[axis_idx] - cut_coord)
+        max_safe_depth = min(below_thick, above_thick) - 0.8
+        eff_depth = min(depth, max_safe_depth) if max_safe_depth >= 1.0 else depth
+
+        min_inset = radius + 1.2 + clearance
+        centroids = _find_safe_cross_section_centroids(
+            mf,
+            axis=axis,
+            cut_coord=cut_coord,
+            min_inset_mm=min_inset,
+            min_separation_mm=max(diam * 2.2, 6.0),
+            max_count=count,
+        )
+
+        n_vec = np.zeros(3, dtype=np.float64)
+        n_vec[axis_idx] = 1.0
+
+        if connectors == "pins" and centroids:
+            pin_parts: list[manifold3d.Manifold] = []
+            sock_parts: list[manifold3d.Manifold] = []
+            embed = min(1.2, max(0.5, below_thick * 0.3))
+            pin_h = eff_depth + embed
+            sock_h = eff_depth + clearance + 0.5
+            for c3 in centroids:
+                c_arr = np.array(c3, dtype=np.float64)
+                pin_center = c_arr + n_vec * ((eff_depth - embed) * 0.5)
+                sock_center = c_arr + n_vec * ((eff_depth + clearance - 0.5) * 0.5)
+                pin_parts.append(_make_oriented_cylinder(tuple(pin_center), axis, radius, pin_h))
+                sock_parts.append(_make_oriented_cylinder(tuple(sock_center), axis, radius + clearance, sock_h))
+
+            pins_u = _union_manifolds(pin_parts)
+            socks_u = _union_manifolds(sock_parts)
+            if pins_u is not None and not pins_u.is_empty():
+                below_mf = below_mf + pins_u
+            if socks_u is not None and not socks_u.is_empty():
+                above_mf = above_mf - socks_u
+
+        elif connectors == "magnets" and centroids:
+            below_pockets: list[manifold3d.Manifold] = []
+            above_pockets: list[manifold3d.Manifold] = []
+            pocket_r = radius + clearance
+            pocket_d = eff_depth + clearance
+            pocket_h = pocket_d + 0.5
+            for c3 in centroids:
+                c_arr = np.array(c3, dtype=np.float64)
+                c_below = c_arr - n_vec * ((pocket_d - 0.5) * 0.5)
+                c_above = c_arr + n_vec * ((pocket_d - 0.5) * 0.5)
+                below_pockets.append(_make_oriented_cylinder(tuple(c_below), axis, pocket_r, pocket_h))
+                above_pockets.append(_make_oriented_cylinder(tuple(c_above), axis, pocket_r, pocket_h))
+
+            bp_u = _union_manifolds(below_pockets)
+            ap_u = _union_manifolds(above_pockets)
+            if bp_u is not None and not bp_u.is_empty():
+                below_mf = below_mf - bp_u
+            if ap_u is not None and not ap_u.is_empty():
+                above_mf = above_mf - ap_u
+
+    keep = cfg["keep"]
+    result: dict[str, manifold3d.Manifold] = {}
+    if keep == "below":
+        if not below_mf.is_empty():
+            result["below"] = below_mf
+    elif keep == "above":
+        if not above_mf.is_empty():
+            result["above"] = above_mf
+    else:
+        # keep == "both": place both watertight halves on the print bed with a 6.0 mm clear gap
+        if not below_mf.is_empty():
+            result["below"] = below_mf
+        if not above_mf.is_empty():
+            if not below_mf.is_empty():
+                bx0, by0, bz0, bx1, by1, _ = below_mf.bounding_box()
+                ax0, ay0, az0, _, _, _ = above_mf.bounding_box()
+                if axis == "y":
+                    offset_vec = [0.0, float(by1 - ay0) + 6.0, 0.0]
+                elif axis == "x":
+                    offset_vec = [float(bx1 - ax0) + 6.0, 0.0, 0.0]
+                else:
+                    offset_vec = [float(bx1 - ax0) + 6.0, 0.0, float(bz0 - az0)]
+                above_mf = above_mf.translate(offset_vec)
+            result["above"] = above_mf
+
+    return result
 
 
 def _build_stroke_text_manifolds(
@@ -817,7 +1086,10 @@ def build_anatomical_print_model(
     tendon_radius_mm = max(0.6, min(6.0, float(params.get("tendon_radius_mm", 1.8))))
     anchor_depth_mm = max(1.0, min(5.0, float(params.get("anchor_depth_mm", 2.2))))
     anchor_clearance_mm = max(0.0, min(0.5, float(params.get("anchor_clearance_mm", 0.15))))
-    osteotomy_cut = normalize_osteotomy_cut(params.get("osteotomy_cut"))
+    raw_cut = params.get("osteotomy_cut")
+    if isinstance(raw_cut, dict) and params.get("osteotomy_connectors") and "connectors" not in raw_cut:
+        raw_cut = {**raw_cut, "connectors": params.get("osteotomy_connectors")}
+    osteotomy_cut = normalize_osteotomy_cut(raw_cut)
     add_anon_base = bool(params.get("add_anon_base", False))
     raw_anon_label = params.get("anon_label")
     anon_label_used = sanitize_anon_label(raw_anon_label if raw_anon_label else series.patient_label)
@@ -910,7 +1182,7 @@ def build_anatomical_print_model(
                 bone_final_mf = all_bones_mf
                 soft_final_mf = all_soft_mf - all_bones_mf
 
-    # Optional exact watertight planar osteotomy cut across bone (and soft tissue when dual-material)
+    # Optional exact watertight planar osteotomy cut (with optional pins / magnets & dual-half print-bed layout)
     if osteotomy_cut is not None:
         bx0, by0, bz0, bx1, by1, bz1 = bone_final_mf.bounding_box()
         if soft_final_mf is not None and not soft_final_mf.is_empty():
@@ -920,12 +1192,50 @@ def build_anatomical_print_model(
         else:
             bmin = (bx0, by0, bz0)
             bmax = (bx1, by1, bz1)
-        bone_final_mf = apply_osteotomy_cut_manifold(bone_final_mf, bmin, bmax, osteotomy_cut)
-        if bone_final_mf.is_empty():
+
+        bone_halves = apply_osteotomy_with_connectors(
+            bone_final_mf,
+            osteotomy_cut,
+            bounds_override=(bmin, bmax),
+        )
+        bone_merged = _union_manifolds(list(bone_halves.values()))
+        if bone_merged is None or bone_merged.is_empty():
             raise ValueError("La coupe d'ostéotomie a supprimé tout le volume osseux (ajustez le % ou le côté conservé)")
+        bone_final_mf = bone_merged
+
         if soft_final_mf is not None:
-            soft_final_mf = apply_osteotomy_cut_manifold(soft_final_mf, bmin, bmax, osteotomy_cut)
-            if soft_final_mf.is_empty():
+            soft_cut_cfg = {**osteotomy_cut, "connectors": "none"}
+            soft_halves = apply_osteotomy_with_connectors(
+                soft_final_mf,
+                soft_cut_cfg,
+                bounds_override=(bmin, bmax),
+            )
+            # Align soft upper half with bone upper half offset in 'both' mode
+            if (
+                osteotomy_cut["keep"] == "both"
+                and "above" in soft_halves
+                and "below" in bone_halves
+                and "above" in bone_halves
+            ):
+                # Recompute soft upper half from original un-offset cut and apply bone's exact shift
+                soft_above_raw = soft_final_mf ^ _build_osteotomy_keep_box(bmin, bmax, soft_cut_cfg, side_override="above")
+                if not soft_above_raw.is_empty():
+                    b_above_raw = all_bones_mf ^ _build_osteotomy_keep_box(bmin, bmax, soft_cut_cfg, side_override="above")
+                    if not b_above_raw.is_empty():
+                        raw_bb = b_above_raw.bounding_box()
+                        new_bb = bone_halves["above"].bounding_box()
+                        shift = [
+                            float(new_bb[0] - raw_bb[0]),
+                            float(new_bb[1] - raw_bb[1]),
+                            float(new_bb[2] - raw_bb[2]),
+                        ]
+                        soft_halves["above"] = soft_above_raw.translate(shift)
+            soft_merged = _union_manifolds(list(soft_halves.values()))
+            if soft_merged is not None and not soft_merged.is_empty():
+                soft_final_mf = soft_merged - bone_final_mf
+                if soft_final_mf.is_empty():
+                    soft_final_mf = None
+            else:
                 soft_final_mf = None
 
     # Optional flat 3.0 mm beveled ANON-XXXX 1:1 base plinth with 10 mm calibration notch
