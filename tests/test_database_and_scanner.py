@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import trimesh
@@ -13,7 +14,10 @@ from backend.scanner import ScanManager, browse_directory, export_organized_libr
 def test_drives_and_directory_browser(tmp_path: Path) -> None:
     drives = list_system_drives()
     assert len(drives) >= 1
-    assert any(d["drive"].upper().startswith("C") for d in drives)
+    if os.name == "nt":
+        assert any(d["drive"].upper().startswith("C") for d in drives)
+    else:
+        assert any(d["root"].startswith("/") for d in drives)
 
     (tmp_path / "ProjA").mkdir()
     trimesh.creation.box((10, 10, 10)).export(tmp_path / "ProjA" / "cube.stl")
