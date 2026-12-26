@@ -321,6 +321,44 @@
               <input id="dicom-iso-hu" type="number" class="input-ctrl" value="350" step="25" aria-label="HU Threshold" />
               <button id="btn-dicom-rebuild-3d" class="btn-primary" data-i18n="dicom_rebuild_3d">🦴 Reconstruire 3D</button>
             </div>
+
+            <hr style="border:0;border-top:1px solid var(--border-subtle);margin:12px 0;" />
+            <h4 style="margin:0 0 6px 0;font-size:12.5px;" data-i18n="dicom_print_title">🖨️ Générateur 3D Imprimable (Crâne &amp; Rachis PLA + TPU)</h4>
+            <label class="field-label" for="dicom-print-mode" data-i18n="dicom_print_mode_label">Mode anatomique</label>
+            <select id="dicom-print-mode" class="input-ctrl full-width">
+              <option value="bone_only" data-i18n="dicom_mode_bone">🦴 Crâne / Os seul Prêt-à-Imprimer (.stl)</option>
+              <option value="biomechanical_3mf" data-i18n="dicom_mode_biomech">🧬 Rachis / Articulation Monobloc PLA + TPU (.3mf X2D)</option>
+            </select>
+            <div class="draco-grid-2" style="margin-top:6px;">
+              <div>
+                <label class="field-label" for="dicom-thresh-mode" data-i18n="dicom_thresh_mode_label">Seuillage</label>
+                <select id="dicom-thresh-mode" class="input-ctrl full-width">
+                  <option value="hu" data-i18n="dicom_thresh_hu">HU Calibré (CT)</option>
+                  <option value="adaptive" data-i18n="dicom_thresh_adaptive">Auto-Adaptatif (CBCT)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="dicom-max-bones" data-i18n="dicom_max_bones_label">Nb max d'os</label>
+                <input id="dicom-max-bones" type="number" min="1" max="64" value="1" class="input-ctrl full-width" />
+              </div>
+            </div>
+            <div id="dicom-biomech-opts" hidden style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">
+              <label class="check-inline">
+                <input type="checkbox" id="chk-dicom-discs" checked />
+                <span data-i18n="dicom_opt_discs">Disques &amp; Cartilages articulaires (TPU)</span>
+              </label>
+              <label class="check-inline">
+                <input type="checkbox" id="chk-dicom-tendons" checked />
+                <span data-i18n="dicom_opt_tendons">Tendons &amp; Ligaments procéduraux (TPU)</span>
+              </label>
+              <label class="check-inline">
+                <input type="checkbox" id="chk-dicom-anchors" checked />
+                <span data-i18n="dicom_opt_anchors">Ancrages mécaniques internes PLA↔TPU</span>
+              </label>
+            </div>
+            <button id="btn-dicom-build-printable" class="btn-primary full-width" style="margin-top:8px;" data-i18n="dicom_build_btn">⚡ Générer le modèle imprimable</button>
+            <div id="dicom-print-result-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
+            <button id="btn-dicom-export-anon" class="btn-secondary full-width" style="margin-top:8px;" data-i18n="dicom_export_anon_btn">🛡️ Exporter copie DICOM anonymisée</button>
           </div>
 
           <div id="inspector-print-doctor-section" class="inspector-section">

@@ -28,6 +28,9 @@ dependencies = [
     "networkx>=3.2",
     "DracoPy>=1.4",
     "cadquery-ocp-novtk>=7.7",
+    "pydicom>=2.4",
+    "python-gdcm>=3.0",
+    "scikit-image>=0.24",
 ]
 
 [project.optional-dependencies]

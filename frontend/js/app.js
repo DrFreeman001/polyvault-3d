@@ -3170,7 +3170,7 @@ function setupDicomInspector(m) {
   const sec = document.getElementById("inspector-dicom-section");
   const docSec = document.getElementById("inspector-print-doctor-section");
   if (!sec) return;
-  const isDicom = m && (m.ext === ".dcm" || m.ext === ".dicom");
+  const isDicom = m && [".dcm", ".dicom", ".pano", ".rvg"].includes((m.ext || "").toLowerCase());
   sec.hidden = !isDicom;
   if (docSec) docSec.hidden = isDicom;
   if (!isDicom) return;
@@ -3210,6 +3210,11 @@ function setupDicomInspector(m) {
         presetSel.innerHTML = Object.entries(presets)
           .map(([k, v]) => `<option value="${escapeHtml(k)}">${escapeHtml(lang === "en" ? v.label_en : v.label_fr)} (${v.wl}/${v.ww})</option>`)
           .join("");
+        if (info.recommended_preset && presets[info.recommended_preset]) {
+          presetSel.value = info.recommended_preset;
+        }
+        if (wlInput && info.default_wl !== undefined) wlInput.value = String(info.default_wl);
+        if (wwInput && info.default_ww !== undefined) wwInput.value = String(info.default_ww);
         presetSel.onchange = () => {
           const p = presets[presetSel.value];
           if (p) {
@@ -3222,10 +3227,81 @@ function setupDicomInspector(m) {
       if (wlInput) wlInput.onchange = refreshAllSlices;
       if (wwInput) wwInput.onchange = refreshAllSlices;
 
+      // Sync Anatomical Printable 3D Builder UI
+      const printModeSel = document.getElementById("dicom-print-mode");
+      const maxBonesIn = document.getElementById("dicom-max-bones");
+      const biomechOpts = document.getElementById("dicom-biomech-opts");
+      const resBox = document.getElementById("dicom-print-result-box");
+      if (resBox) resBox.hidden = true;
+      function syncPrintMode() {
+        const isBio = printModeSel && printModeSel.value === "biomechanical_3mf";
+        if (biomechOpts) biomechOpts.hidden = !isBio;
+        if (maxBonesIn) maxBonesIn.value = isBio ? "24" : "1";
+      }
+      if (printModeSel) {
+        printModeSel.onchange = syncPrintMode;
+        syncPrintMode();
+      }
+      const buildBtn = document.getElementById("btn-dicom-build-printable");
+      if (buildBtn) {
+        buildBtn.onclick = async () => {
+          const mode = printModeSel?.value || "bone_only";
+          const threshMode = document.getElementById("dicom-thresh-mode")?.value || "hu";
+          const payload = {
+            mode,
+            threshold_mode: threshMode,
+            threshold_hu: Number(isoInput?.value || 280),
+            max_bones: Number(maxBonesIn?.value || (mode === "biomechanical_3mf" ? 24 : 1)),
+            fill_cavities: true,
+            include_discs: Boolean(document.getElementById("chk-dicom-discs")?.checked),
+            include_tendons: Boolean(document.getElementById("chk-dicom-tendons")?.checked),
+            mechanical_anchors: Boolean(document.getElementById("chk-dicom-anchors")?.checked),
+          };
+          buildBtn.disabled = true;
+          if (resBox) {
+            resBox.hidden = false;
+            resBox.textContent = t("dicom_build_running");
+          }
+          try {
+            const res = await api.buildDicomPrintable(m.id, payload);
+            showToast(t("toast_dicom_build_ok", { name: res.filename }));
+            if (resBox) {
+              resBox.hidden = false;
+              resBox.innerHTML =
+                `<div><strong>${escapeHtml(res.filename)}</strong></div>` +
+                `<div class="muted" style="font-size:11.5px;margin-top:4px;">${escapeHtml(
+                  t("dicom_build_summary", {
+                    bones: res.bone_count,
+                    discs: res.disc_count,
+                    tendons: res.tendon_count,
+                    anchors: res.anchor_count,
+                  }),
+                )}</div>` +
+                (res.new_model_id
+                  ? `<div style="margin-top:6px;"><button id="btn-dicom-open-gen" class="btn-secondary full-width">${escapeHtml(t("dicom_open_generated"))}</button></div>`
+                  : "");
+              document.getElementById("btn-dicom-open-gen")?.addEventListener("click", () => {
+                openViewer(res.new_model_id);
+              });
+            }
+            refreshCurrentView();
+          } catch (err) {
+            showToast(err.message);
+            if (resBox) resBox.textContent = err.message;
+          } finally {
+            buildBtn.disabled = false;
+          }
+        };
+      }
+
       const dims = { axial: nz, coronal: ny, sagittal: nx };
+      const is2d = nz <= 1;
       planes.forEach((p) => {
+        const card = p.img?.closest(".dicom-slice-card");
+        if (card) card.hidden = is2d && p.key !== "axial";
         const count = Math.max(1, Number(dims[p.key] || 1));
         if (p.slider) {
+          p.slider.hidden = is2d;
           p.slider.min = "0";
           p.slider.max = String(count - 1);
           p.slider.value = String(Math.floor(count / 2));
@@ -3236,6 +3312,7 @@ function setupDicomInspector(m) {
         }
         if (p.img) {
           p.img.onwheel = (ev) => {
+            if (is2d) return;
             ev.preventDefault();
             if (!p.slider) return;
             const step = ev.deltaY > 0 ? 1 : -1;
@@ -3245,6 +3322,21 @@ function setupDicomInspector(m) {
           };
         }
       });
+
+      const anonBtn = document.getElementById("btn-dicom-export-anon");
+      if (anonBtn) {
+        anonBtn.onclick = async () => {
+          anonBtn.disabled = true;
+          try {
+            const res = await api.exportAnonymizedDicom(m.id);
+            showToast(t("toast_dicom_anon_ok", { n: res.exported_files, dir: res.output_dir }));
+          } catch (err) {
+            showToast(err.message);
+          } finally {
+            anonBtn.disabled = false;
+          }
+        };
+      }
 
       if (isoInput && m.extra_meta?.dicom?.threshold_hu !== undefined) {
         isoInput.value = String(m.extra_meta.dicom.threshold_hu);

@@ -150,6 +150,8 @@ def main() -> None:
     parser.add_argument("--render-thumb", default="", help="Génère une miniature PNG headless pour un modèle 3D")
     parser.add_argument("--thumb-out", default="", help="Chemin PNG de sortie pour --render-thumb")
     parser.add_argument("--thumb-size", type=int, default=256, help="Taille px de la miniature (--render-thumb)")
+    parser.add_argument("--anonymize-dicom", default="", help="Exporte une copie DICOM/CBCT/Pano/RVG 100% anonymisée (sans nom patient)")
+    parser.add_argument("--anon-out", default="", help="Dossier de destination pour --anonymize-dicom")
     args = parser.parse_args()
 
     bundle_root = get_bundle_root()
@@ -170,6 +172,19 @@ def main() -> None:
             size=int(args.thumb_size or 256),
         )
         sys.exit(code)
+
+    # Non-destructive batch DICOM/Pano/CBCT/RVG PHI anonymizer CLI
+    if str(args.anonymize_dicom or "").strip():
+        from backend.dicom_anonymizer import anonymize_series_or_folder
+
+        src_anon = Path(args.anonymize_dicom)
+        dst_anon = Path(args.anon_out) if str(args.anon_out or "").strip() else (data_dir / "anonymized_dicom")
+        res = anonymize_series_or_folder(src_anon, dst_anon)
+        print(
+            f"Anonymisation terminée : {res['exported_files']} fichier(s), "
+            f"{res['patients_count']} patient(s) anonymisé(s) -> {res['output_dir']}"
+        )
+        sys.exit(0 if res["exported_files"] > 0 else 1)
 
     if not getattr(sys, "frozen", False):
         extract_three_vendor(bundle_root)

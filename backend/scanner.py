@@ -544,7 +544,7 @@ class ScanManager:
                                 ext = resolve_3d_extension(entry.name)
                                 if not ext:
                                     continue
-                                if ext in (".dcm", ".dicom"):
+                                if ext in (".dcm", ".dicom", ".pano", ".rvg"):
                                     dicom_found_in_dir = True
                                     continue
                                 st = entry.stat(follow_symlinks=False)
@@ -838,7 +838,7 @@ class ScanManager:
             if self._cancel_event.is_set():
                 return None
             generate_model_thumbnail(parsed, thumb_path, size=512)
-            if ext in (".dcm", ".dicom") and parsed.extra_meta.get("dicom_title"):
+            if ext in (".dcm", ".dicom", ".pano", ".rvg") and parsed.extra_meta.get("dicom_title"):
                 disp_name = str(parsed.extra_meta["dicom_title"])
 
             if is_virtual_archive_path(path_str):
@@ -850,6 +850,12 @@ class ScanManager:
                 drive = fpath.drive.upper() if fpath.drive else _drive_label_for_root(str(scan_root))
 
             classified = classify_model(classify_target, parsed, custom_rules=custom_rules, scan_root=scan_root)
+            proj_name = classified.project_name
+            proj_root = classified.project_root
+            if ext in (".dcm", ".dicom", ".pano", ".rvg"):
+                anon_pat = str((parsed.extra_meta.get("dicom") or {}).get("patient_label") or "ANON")
+                proj_name = f"Patient {anon_pat}"
+                proj_root = "DICOM_ANONYMIZED"
             record = {
                 "path": path_str,
                 "drive": drive,
@@ -862,8 +868,8 @@ class ScanManager:
                 "content_hash": c_hash,
                 "theme": classified.theme,
                 "theme_color": classified.theme_color,
-                "project_name": classified.project_name,
-                "project_root": classified.project_root,
+                "project_name": proj_name,
+                "project_root": proj_root,
                 "vertex_count": parsed.vertex_count,
                 "face_count": parsed.face_count,
                 "body_count": parsed.body_count,

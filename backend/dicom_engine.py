@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -15,6 +17,8 @@ import trimesh
 from PIL import Image, ImageDraw, ImageFont
 from skimage.measure import marching_cubes
 
+RADIOLOGY_DICOM_EXTS: tuple[str, ...] = (".dcm", ".dicom", ".pano", ".rvg")
+
 WINDOW_PRESETS: dict[str, dict[str, Any]] = {
     "dental_bone": {"label_en": "Dental Enamel / Cortical Bone", "label_fr": "Émail Dentaire / Os Cortical", "wl": 800.0, "ww": 2500.0},
     "cbct_trabecular": {"label_en": "CBCT Trabecular Bone", "label_fr": "Os Trabéculaire / CBCT", "wl": 300.0, "ww": 1500.0},
@@ -22,6 +26,42 @@ WINDOW_PRESETS: dict[str, dict[str, Any]] = {
     "lung": {"label_en": "Lung", "label_fr": "Poumons", "wl": -600.0, "ww": 1500.0},
     "brain": {"label_en": "Brain", "label_fr": "Cerveau", "wl": 40.0, "ww": 80.0},
 }
+
+
+def compute_dynamic_window_presets(
+    series: DicomSeriesInfo,
+    vol: np.ndarray,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Return (presets, recommended_key), auto-computing percentile WL/WW presets for MRI or non-HU CBCT."""
+    mod = str(series.modality or "").strip().upper()
+    v_min = float(vol.min())
+    is_mri_or_non_hu = (mod in ("MR", "PX", "IO", "DX", "CR", "OT")) or (v_min >= -50.0)
+    if is_mri_or_non_hu:
+        p1, p50, p99 = [float(x) for x in np.percentile(vol, [1.0, 50.0, 99.5])]
+        span = max(10.0, p99 - p1)
+        dyn: dict[str, dict[str, Any]] = {
+            "mri_auto": {
+                "label_en": "MRI / Signal Auto-Contrast",
+                "label_fr": "IRM / Signal Auto-Contraste",
+                "wl": round((p1 + p99) * 0.5, 1),
+                "ww": round(span, 1),
+            },
+            "mri_t2_fluid": {
+                "label_en": "MRI T2 / Cartilage & Fluid",
+                "label_fr": "IRM T2 / Cartilage & Liquide",
+                "wl": round(p1 + 0.68 * span, 1),
+                "ww": round(max(10.0, 0.55 * span), 1),
+            },
+            "mri_soft_detail": {
+                "label_en": "MRI Soft-Tissue Detail",
+                "label_fr": "IRM Détail Tissulaire",
+                "wl": round(p50, 1),
+                "ww": round(max(10.0, 0.75 * span), 1),
+            },
+        }
+        dyn.update(WINDOW_PRESETS)
+        return dyn, "mri_auto"
+    return dict(WINDOW_PRESETS), "dental_bone"
 
 _VOLUME_CACHE_LOCK = threading.Lock()
 _VOLUME_LRU_CACHE: OrderedDict[tuple[str, str, int], tuple[DicomSeriesInfo, np.ndarray]] = OrderedDict()
@@ -48,16 +88,30 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
+def _scrub_phi_desc(text: str, raw_name: str, raw_id: str) -> str:
+    out = str(text or "")
+    if not out:
+        return out
+    for raw in (raw_name, raw_id):
+        for tok in re.split(r"[\s^_,;/\\\-]+", str(raw or "").strip()):
+            if len(tok) >= 3:
+                out = re.sub(re.escape(tok), "", out, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", out).strip(" -_/")
+
+
 def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> list[DicomSeriesInfo]:
     grouped: dict[str, list[tuple[float, int, Path, pydicom.Dataset]]] = {}
     for fp in file_paths:
-        if not fp.is_file() or fp.suffix.lower() not in (".dcm", ".dicom"):
+        if not fp.is_file() or fp.suffix.lower() not in RADIOLOGY_DICOM_EXTS:
             continue
         try:
             ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
         except Exception:
             continue
-        suid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+        suid = str(getattr(ds, "SeriesInstanceUID", "") or fp.stem)
+        # Single-frame 2D radiographs (.pano / .rvg) stay distinct per file
+        if fp.suffix.lower() in (".pano", ".rvg"):
+            suid = str(getattr(ds, "SOPInstanceUID", "") or suid or fp.name)
         ipp = getattr(ds, "ImagePositionPatient", None)
         z_pos = _safe_float(ipp[2], 0.0) if (ipp is not None and len(ipp) >= 3) else 0.0
         inst_num = int(_safe_float(getattr(ds, "InstanceNumber", 0), 0.0))
@@ -68,13 +122,21 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
         entries.sort(key=lambda x: (x[0], x[1], x[2].name))
         ref_ds = entries[0][3]
         study_uid = str(getattr(ref_ds, "StudyInstanceUID", ""))
-        modality = str(getattr(ref_ds, "Modality", "CT"))
-        desc = str(getattr(ref_ds, "SeriesDescription", "") or f"{modality} Series")
-        patient_label = f"ANON-{suid[-8:]}" if anonymize else str(getattr(ref_ds, "PatientName", "Unknown"))
+        modality = str(getattr(ref_ds, "Modality", "CT") or "CT").upper()
+        raw_name = str(getattr(ref_ds, "PatientName", "") or "")
+        raw_pid = str(getattr(ref_ds, "PatientID", "") or "")
+        raw_desc = str(getattr(ref_ds, "SeriesDescription", "") or f"{modality} Series")
+        desc = _scrub_phi_desc(raw_desc, raw_name, raw_pid) or f"{modality} Series"
 
-        ps = getattr(ref_ds, "PixelSpacing", None)
-        dy = _safe_float(ps[0], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
-        dx = _safe_float(ps[1], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
+        if anonymize:
+            key = f"polyvault-anon|{raw_pid}|{raw_name}|{study_uid}".encode("utf-8", errors="ignore")
+            patient_label = f"ANON-{hashlib.blake2b(key, digest_size=4).hexdigest().upper()}"
+        else:
+            patient_label = raw_name or "Unknown"
+
+        ps = getattr(ref_ds, "PixelSpacing", None) or getattr(ref_ds, "ImagerPixelSpacing", None)
+        dy = _safe_float(ps[0], 0.2 if modality in ("PX", "IO") else 1.0) if (ps is not None and len(ps) >= 2) else (0.2 if modality in ("PX", "IO") else 1.0)
+        dx = _safe_float(ps[1], 0.2 if modality in ("PX", "IO") else 1.0) if (ps is not None and len(ps) >= 2) else (0.2 if modality in ("PX", "IO") else 1.0)
         if len(entries) >= 2 and abs(entries[1][0] - entries[0][0]) > 1e-4:
             dz = abs(entries[1][0] - entries[0][0])
         else:
@@ -99,18 +161,18 @@ def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> 
 
 
 def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
-    """Recursively scan a directory for DICOM (.dcm / .dicom) slices and group them into 3D Series volumes."""
+    """Recursively scan a directory for DICOM (.dcm/.dicom/.pano/.rvg) files and group into Series."""
     root = Path(root_dir)
-    files = [fp for fp in root.rglob("*") if fp.is_file() and fp.suffix.lower() in (".dcm", ".dicom")]
+    files = [fp for fp in root.rglob("*") if fp.is_file() and fp.suffix.lower() in RADIOLOGY_DICOM_EXTS]
     return _build_series_from_files(files, anonymize=anonymize)
 
 
 def group_dicom_dir_shallow(dir_path: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
-    """Group direct .dcm/.dicom files inside a single directory into 3D Series volumes (non-recursive)."""
+    """Group direct DICOM (.dcm/.dicom/.pano/.rvg) files inside a single directory (non-recursive)."""
     folder = Path(dir_path)
     if not folder.is_dir():
         return []
-    files = [fp for fp in folder.iterdir() if fp.is_file() and fp.suffix.lower() in (".dcm", ".dicom")]
+    files = [fp for fp in folder.iterdir() if fp.is_file() and fp.suffix.lower() in RADIOLOGY_DICOM_EXTS]
     return _build_series_from_files(files, anonymize=anonymize)
 
 
@@ -138,9 +200,12 @@ def get_cached_series_from_file(
     if not fp.is_file():
         raise FileNotFoundError(f"Fichier DICOM introuvable : {fp}")
     ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
-    target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
-
-    series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
+    if fp.suffix.lower() in (".pano", ".rvg"):
+        target_uid = str(getattr(ds, "SOPInstanceUID", "") or getattr(ds, "SeriesInstanceUID", "") or fp.name)
+        series_list = _build_series_from_files([fp], anonymize=anonymize)
+    else:
+        target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+        series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
     matched = next((s for s in series_list if s.series_uid == target_uid), None)
     if matched is None:
         if series_list:
@@ -180,17 +245,40 @@ def _render_mpr_orthoslices_image(
     size: int = 512,
 ) -> Image.Image:
     nz, ny, nx = vol.shape
-    axial = _apply_hu_window(vol[nz // 2, :, :], window_center, window_width)
-    coronal = _apply_hu_window(vol[:, ny // 2, :][::-1, :], window_center, window_width)
-    sagittal = _apply_hu_window(vol[:, :, nx // 2][::-1, :], window_center, window_width)
-
-    half = size // 2
     canvas = Image.new("RGB", (size, size), (10, 13, 22))
     draw = ImageDraw.Draw(canvas)
     try:
         font = ImageFont.truetype("segoeui.ttf", 14)
     except Exception:
         font = ImageFont.load_default()
+
+    # Dedicated widescreen clinical card for 2D Panoramic (.pano / PX) & Intra-Oral (.rvg / IO) radiographs
+    if nz == 1:
+        im2d = _apply_hu_window(vol[0, :, :], window_center, window_width)
+        box_w = size - 16
+        box_h = int(size * 0.74)
+        aspect = max(nx, 1) / max(ny, 1)
+        if (box_w / max(box_h, 1)) >= aspect:
+            th = box_h
+            tw = max(32, int(round(th * aspect)))
+        else:
+            tw = box_w
+            th = max(32, int(round(tw / aspect)))
+        im_fit = im2d.resize((tw, th), Image.Resampling.BILINEAR)
+        ox = (size - tw) // 2
+        oy = 8 + (box_h - th) // 2
+        canvas.paste(im_fit, (ox, oy))
+        draw.rectangle((ox, oy, ox + tw, oy + th), outline=(56, 189, 248))
+        info_y = int(size * 0.78)
+        draw.text((14, info_y), f"Modality: {series.modality} (2D) · Patient: {series.patient_label}", fill=(56, 189, 248), font=font)
+        draw.text((14, info_y + 24), f"Resolution: {nx}x{ny} px · WL/WW: {int(window_center)} / {int(window_width)}", fill=(226, 232, 240), font=font)
+        return canvas
+
+    axial = _apply_hu_window(vol[nz // 2, :, :], window_center, window_width)
+    coronal = _apply_hu_window(vol[:, ny // 2, :][::-1, :], window_center, window_width)
+    sagittal = _apply_hu_window(vol[:, :, nx // 2][::-1, :], window_center, window_width)
+
+    half = size // 2
 
     panels = [("Axial", axial, (0, 0)), ("Coronal", coronal, (half, 0)), ("Sagittal", sagittal, (0, half))]
     for label, im, (ox, oy) in panels:

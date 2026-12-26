@@ -116,6 +116,8 @@ _SPECS: list[FormatSpec] = [
     # Medical Radiology & Dental CBCT DICOM
     _spec(".dcm", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
     _spec(".dicom", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
+    _spec(".pano", "PANO", "radiology_dicom", True, "#0ea5e9", "Radiographie Panoramique Dentaire DICOM", "Dental Panoramic DICOM Radiograph"),
+    _spec(".rvg", "RVG", "radiology_dicom", True, "#38bdf8", "Radiographie Intra-Orale DICOM RVG", "Intra-Oral RVG DICOM Radiograph"),
 ]
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.ext: spec for spec in _SPECS}

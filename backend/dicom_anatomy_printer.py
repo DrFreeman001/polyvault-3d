@@ -1,0 +1,741 @@
+"""Printable Anatomical Bone Extractor & Monobloc PLA+TPU Spine/Joint .3mf Generator."""
+
+from __future__ import annotations
+
+import io
+import json
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import manifold3d
+import numpy as np
+import trimesh
+from scipy import ndimage
+from skimage.filters import threshold_multiotsu, threshold_otsu
+from skimage.measure import marching_cubes
+
+from backend.classifier import classify_model
+from backend.database import LibraryDatabase
+from backend.dicom_engine import get_cached_series_from_file
+from backend.parsers import parse_3d_file
+from backend.scanner import detect_storage_info
+from backend.thumbnails import generate_model_thumbnail
+
+BONE_COLOR_RGBA = np.array([235, 224, 200, 255], dtype=np.uint8)  # Ivory bone (#EBE0C8)
+SOFT_COLOR_RGBA = np.array([56, 189, 248, 255], dtype=np.uint8)   # Anatomical cyan TPU (#38BDF8)
+
+
+@dataclass
+class _BoneComponent:
+    index: int
+    mask: np.ndarray  # bool (Z, Y, X)
+    edt_inside: np.ndarray  # float32 mm distance to nearest bone exterior
+    bbox_zyx: tuple[slice, slice, slice]
+    centroid_xyz: np.ndarray
+    volume_cm3: float
+    mesh: trimesh.Trimesh
+    manifold: manifold3d.Manifold
+
+
+def _trimesh_to_manifold(tm: trimesh.Trimesh) -> manifold3d.Manifold:
+    """Convert a trimesh.Trimesh to a watertight manifold3d.Manifold."""
+    clean = tm.copy()
+    try:
+        clean.update_faces(clean.nondegenerate_faces())
+        clean.remove_unreferenced_vertices()
+        if not clean.is_winding_consistent:
+            trimesh.repair.fix_winding(clean)
+        trimesh.repair.fix_inversion(clean)
+    except Exception:
+        pass
+    m3d = manifold3d.Mesh(
+        vert_properties=np.asarray(clean.vertices, dtype=np.float32),
+        tri_verts=np.asarray(clean.faces, dtype=np.uint32),
+    )
+    m3d.merge()
+    mf = manifold3d.Manifold(m3d)
+    if mf.status() != manifold3d.Error.NoError or mf.is_empty():
+        # Attempt hole-filling fallback before giving up
+        try:
+            trimesh.repair.fill_holes(clean)
+            trimesh.repair.fix_normals(clean)
+            m3d2 = manifold3d.Mesh(
+                vert_properties=np.asarray(clean.vertices, dtype=np.float32),
+                tri_verts=np.asarray(clean.faces, dtype=np.uint32),
+            )
+            m3d2.merge()
+            mf = manifold3d.Manifold(m3d2)
+        except Exception:
+            pass
+    return mf
+
+
+def _manifold_to_trimesh(mf: manifold3d.Manifold, color_rgba: np.ndarray | None = None) -> trimesh.Trimesh:
+    om = mf.to_mesh()
+    verts = np.asarray(om.vert_properties[:, :3], dtype=np.float64)
+    faces = np.asarray(om.tri_verts, dtype=np.int64)
+    # process=False preserves manifold3d's exact watertight topological connectivity without float merge artifacts
+    tm = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+    if color_rgba is not None and len(tm.faces) > 0:
+        tm.visual.face_colors = np.tile(color_rgba, (len(tm.faces), 1))
+    return tm
+
+
+def _union_manifolds(items: list[manifold3d.Manifold]) -> manifold3d.Manifold | None:
+    valid = [m for m in items if m is not None and not m.is_empty()]
+    if not valid:
+        return None
+    return manifold3d.Manifold.batch_boolean(valid, manifold3d.OpType.Add)
+
+
+def _spherical_struct(radius_vox: int) -> np.ndarray:
+    r = max(1, int(radius_vox))
+    zz, yy, xx = np.mgrid[-r : r + 1, -r : r + 1, -r : r + 1]
+    return (xx * xx + yy * yy + zz * zz) <= (r * r)
+
+
+def _mask_to_watertight_mesh(
+    mask_zyx: np.ndarray,
+    spacing_mm: tuple[float, float, float],
+    *,
+    origin_zyx: tuple[int, int, int] = (0, 0, 0),
+    smooth_iters: int = 8,
+) -> tuple[trimesh.Trimesh, manifold3d.Manifold]:
+    dz, dy, dx = spacing_mm
+    pad = 2
+    padded = np.pad(mask_zyx.astype(np.float32), pad_width=pad, mode="constant", constant_values=0.0)
+    verts_zyx, faces, _, _ = marching_cubes(padded, level=0.5, spacing=spacing_mm)
+    # Shift from padded local coords back to global physical volume coordinates (X, Y, Z)
+    oz, oy, ox = origin_zyx
+    verts_xyz = np.empty_like(verts_zyx, dtype=np.float64)
+    verts_xyz[:, 0] = verts_zyx[:, 2] + (ox - pad) * dx
+    verts_xyz[:, 1] = verts_zyx[:, 1] + (oy - pad) * dy
+    verts_xyz[:, 2] = verts_zyx[:, 0] + (oz - pad) * dz
+
+    tm = trimesh.Trimesh(vertices=verts_xyz, faces=faces, process=True)
+    if smooth_iters > 0 and len(tm.vertices) > 12:
+        try:
+            trimesh.smoothing.filter_taubin(tm, lamb=0.5, nu=-0.53, iterations=smooth_iters)
+        except Exception:
+            pass
+    mf = _trimesh_to_manifold(tm)
+    if not mf.is_empty():
+        tm = _manifold_to_trimesh(mf)
+    return tm, mf
+
+
+def _compute_effective_threshold(vol: np.ndarray, threshold_mode: str, threshold_hu: float) -> float:
+    if str(threshold_mode or "hu").strip().lower() == "adaptive":
+        hi_clip = float(np.percentile(vol, 99.8))
+        lo_clip = float(np.percentile(vol, 1.0))
+        clipped = np.clip(vol, lo_clip, hi_clip)
+        smoothed = ndimage.gaussian_filter(clipped, sigma=0.6)
+        fg = smoothed[smoothed > float(np.percentile(smoothed, 15.0))]
+        if fg.size < 64:
+            return float((lo_clip + hi_clip) * 0.5)
+        try:
+            return float(threshold_multiotsu(fg, classes=3)[-1])
+        except Exception:
+            try:
+                return float(threshold_otsu(fg))
+            except Exception:
+                return float((lo_clip + hi_clip) * 0.5)
+    return float(threshold_hu)
+
+
+def _segment_bone_components(
+    vol: np.ndarray,
+    spacing_mm: tuple[float, float, float],
+    *,
+    threshold_mode: str = "hu",
+    threshold_hu: float = 280.0,
+    max_bones: int = 24,
+    min_bone_volume_cm3: float = 0.08,
+    fill_cavities: bool = True,
+    separate_touching: bool = False,
+    smooth_iters: int = 8,
+) -> tuple[list[_BoneComponent], float]:
+    eff_thresh = _compute_effective_threshold(vol, threshold_mode, threshold_hu)
+    raw_mask = vol >= eff_thresh
+    if separate_touching:
+        raw_mask = ndimage.binary_opening(raw_mask, structure=_spherical_struct(1))
+
+    labeled, num_features = ndimage.label(raw_mask, structure=np.ones((3, 3, 3), dtype=np.int8))
+    if num_features == 0:
+        return [], eff_thresh
+
+    dz, dy, dx = spacing_mm
+    vox_cm3 = (dz * dy * dx) / 1000.0
+    counts = np.bincount(labeled.ravel())
+    counts[0] = 0
+
+    # Keep components above minimum physical volume, sorted largest first
+    comp_ids = [
+        int(cid)
+        for cid in np.argsort(counts)[::-1]
+        if counts[cid] > 0 and (counts[cid] * vox_cm3) >= min_bone_volume_cm3
+    ]
+    if not comp_ids:
+        # Fallback: keep single largest component if volume is small (e.g. tiny phantom)
+        best = int(np.argmax(counts))
+        if counts[best] >= 8:
+            comp_ids = [best]
+
+    kept_ids = comp_ids[: max(1, int(max_bones))]
+    slices_all = ndimage.find_objects(labeled)
+
+    close_radius = max(1, min(2, int(round(0.85 / max(min(spacing_mm), 0.1)))))
+    close_struct = _spherical_struct(close_radius)
+
+    bones: list[_BoneComponent] = []
+    for idx, cid in enumerate(kept_ids):
+        sl = slices_all[cid - 1]
+        if sl is None:
+            continue
+        # Expand slice box slightly for morphological closing without edge clipping
+        z0 = max(0, sl[0].start - 2)
+        z1 = min(vol.shape[0], sl[0].stop + 2)
+        y0 = max(0, sl[1].start - 2)
+        y1 = min(vol.shape[1], sl[1].stop + 2)
+        x0 = max(0, sl[2].start - 2)
+        x1 = min(vol.shape[2], sl[2].stop + 2)
+
+        sub = labeled[z0:z1, y0:y1, x0:x1] == cid
+        if fill_cavities:
+            sub = ndimage.binary_closing(sub, structure=close_struct)
+            sub = ndimage.binary_fill_holes(sub)
+
+        full_mask = np.zeros_like(raw_mask, dtype=bool)
+        full_mask[z0:z1, y0:y1, x0:x1] = sub
+
+        edt_sub = ndimage.distance_transform_edt(sub, sampling=spacing_mm).astype(np.float32)
+        edt_full = np.zeros(vol.shape, dtype=np.float32)
+        edt_full[z0:z1, y0:y1, x0:x1] = edt_sub
+
+        tm, mf = _mask_to_watertight_mesh(sub, spacing_mm, origin_zyx=(z0, y0, x0), smooth_iters=smooth_iters)
+        if mf.is_empty() or len(tm.faces) == 0:
+            continue
+
+        vol_cm3 = round(float(np.sum(sub)) * vox_cm3, 3)
+        centroid = np.asarray(tm.centroid, dtype=np.float64)
+        bones.append(
+            _BoneComponent(
+                index=idx,
+                mask=full_mask,
+                edt_inside=edt_full,
+                bbox_zyx=(slice(z0, z1), slice(y0, y1), slice(x0, x1)),
+                centroid_xyz=centroid,
+                volume_cm3=vol_cm3,
+                mesh=tm,
+                manifold=mf,
+            )
+        )
+
+    return bones, eff_thresh
+
+
+def _compute_anatomical_frame(bones: list[_BoneComponent]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute orthonormal (u_axis, u_AP, u_LR) frame; u_axis follows the spine/longitudinal bone chain."""
+    centroids = np.array([b.centroid_xyz for b in bones], dtype=np.float64)
+    if len(bones) >= 2:
+        c_centered = centroids - centroids.mean(axis=0)
+        _, _, vt = np.linalg.svd(c_centered, full_matrices=False)
+        u_axis = vt[0]
+        if u_axis[2] < 0:
+            u_axis = -u_axis
+    else:
+        u_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    u_axis = u_axis / max(float(np.linalg.norm(u_axis)), 1e-8)
+
+    # Project all bone vertices perpendicular to u_axis to find AP and LR transverse axes
+    all_pts = np.vstack([b.mesh.vertices for b in bones])
+    centered = all_pts - all_pts.mean(axis=0)
+    proj = centered - np.outer(centered @ u_axis, u_axis)
+    _, _, vt2 = np.linalg.svd(proj, full_matrices=False)
+    u_ap = vt2[0]
+    u_ap = u_ap - np.dot(u_ap, u_axis) * u_axis
+    if np.linalg.norm(u_ap) < 1e-6:
+        fallback = np.array([0.0, 1.0, 0.0]) if abs(u_axis[1]) < 0.9 else np.array([1.0, 0.0, 0.0])
+        u_ap = fallback - np.dot(fallback, u_axis) * u_axis
+    u_ap = u_ap / max(float(np.linalg.norm(u_ap)), 1e-8)
+    u_lr = np.cross(u_axis, u_ap)
+    u_lr = u_lr / max(float(np.linalg.norm(u_lr)), 1e-8)
+    return u_axis, u_ap, u_lr
+
+
+def _make_capsule_manifold(p0: np.ndarray, p1: np.ndarray, radius: float, flare: float = 1.35) -> manifold3d.Manifold | None:
+    vec = p1 - p0
+    length = float(np.linalg.norm(vec))
+    if length < 0.5:
+        return None
+    mid = (p0 + p1) * 0.5
+    direction = vec / length
+
+    # Extend 0.8 mm into both bones so boolean subtraction creates zero-gap contact
+    ext_len = length + 1.6
+    cyl = trimesh.creation.cylinder(radius=radius, height=ext_len, sections=16)
+    z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    dot = float(np.clip(np.dot(z_axis, direction), -1.0, 1.0))
+    if abs(dot) < 0.9999:
+        axis = np.cross(z_axis, direction)
+        angle = float(np.arccos(dot))
+        rot = trimesh.transformations.rotation_matrix(angle, axis)
+        cyl.apply_transform(rot)
+    elif dot < 0:
+        rot = trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0])
+        cyl.apply_transform(rot)
+    cyl.apply_translation(mid)
+
+    # Flared anatomical enthesis bulbs at both bone insertions
+    end0 = trimesh.creation.icosphere(subdivisions=2, radius=radius * flare)
+    end0.apply_translation(p0)
+    end1 = trimesh.creation.icosphere(subdivisions=2, radius=radius * flare)
+    end1.apply_translation(p1)
+
+    return _union_manifolds([_trimesh_to_manifold(cyl), _trimesh_to_manifold(end0), _trimesh_to_manifold(end1)])
+
+
+def _generate_procedural_discs(
+    bones: list[_BoneComponent],
+    spacing_mm: tuple[float, float, float],
+    *,
+    max_joint_gap_mm: float = 8.0,
+    disc_bulge_mm: float = 2.0,
+) -> tuple[list[manifold3d.Manifold], list[tuple[np.ndarray, _BoneComponent]]]:
+    """Synthesize anatomical intervertebral discs / articular cartilage pads in narrow gaps between bones."""
+    dz, dy, dx = spacing_mm
+    margin_z = max(3, int(np.ceil(max_joint_gap_mm / max(dz, 0.1))) + 2)
+    margin_y = max(3, int(np.ceil(max_joint_gap_mm / max(dy, 0.1))) + 2)
+    margin_x = max(3, int(np.ceil(max_joint_gap_mm / max(dx, 0.1))) + 2)
+
+    discs: list[manifold3d.Manifold] = []
+    anchor_sites: list[tuple[np.ndarray, _BoneComponent]] = []
+    shape = bones[0].mask.shape
+
+    for i in range(len(bones)):
+        for j in range(i + 1, len(bones)):
+            bi, bj = bones[i], bones[j]
+            # Fast bounding-box gap precheck
+            b_i = bi.bbox_zyx
+            b_j = bj.bbox_zyx
+            if (
+                b_i[0].stop + margin_z < b_j[0].start
+                or b_j[0].stop + margin_z < b_i[0].start
+                or b_i[1].stop + margin_y < b_j[1].start
+                or b_j[1].stop + margin_y < b_i[1].start
+                or b_i[2].stop + margin_x < b_j[2].start
+                or b_j[2].stop + margin_x < b_i[2].start
+            ):
+                continue
+
+            z0 = max(0, min(b_i[0].start, b_j[0].start) - 2)
+            z1 = min(shape[0], max(b_i[0].stop, b_j[0].stop) + 2)
+            y0 = max(0, min(b_i[1].start, b_j[1].start) - 2)
+            y1 = min(shape[1], max(b_i[1].stop, b_j[1].stop) + 2)
+            x0 = max(0, min(b_i[2].start, b_j[2].start) - 2)
+            x1 = min(shape[2], max(b_i[2].stop, b_j[2].stop) + 2)
+
+            mi = bi.mask[z0:z1, y0:y1, x0:x1]
+            mj = bj.mask[z0:z1, y0:y1, x0:x1]
+            di = ndimage.distance_transform_edt(~mi, sampling=spacing_mm)
+            gap_ij = float(np.min(di[mj])) if np.any(mj) else 999.0
+            if gap_ij > max_joint_gap_mm:
+                continue
+
+            dj = ndimage.distance_transform_edt(~mj, sampling=spacing_mm)
+            sum_thresh = max(gap_ij, 1.2) + float(disc_bulge_mm)
+            disc_mask = (
+                (~mi)
+                & (~mj)
+                & (di <= max_joint_gap_mm)
+                & (dj <= max_joint_gap_mm)
+                & ((di + dj) <= sum_thresh)
+            )
+            if int(np.sum(disc_mask)) < 8:
+                continue
+
+            # Smooth + 1-voxel dilation for ~0.5 mm pre-boolean bone overlap (zero-gap conformal fit!)
+            disc_mask = ndimage.binary_closing(disc_mask, structure=_spherical_struct(1))
+            disc_mask = ndimage.binary_dilation(disc_mask, structure=_spherical_struct(1))
+
+            _, disc_mf = _mask_to_watertight_mesh(
+                disc_mask,
+                spacing_mm,
+                origin_zyx=(z0, y0, x0),
+                smooth_iters=6,
+            )
+            if disc_mf.is_empty():
+                continue
+            discs.append(disc_mf)
+
+            # Record contact centroids on both opposing bone endplates for internal mushroom anchors
+            ci_pts = np.argwhere(mi & (dj <= gap_ij + 1.5))
+            if len(ci_pts) > 0:
+                mean_zyx = ci_pts.mean(axis=0)
+                pt_i = np.array([(mean_zyx[2] + x0) * dx, (mean_zyx[1] + y0) * dy, (mean_zyx[0] + z0) * dz])
+                anchor_sites.append((pt_i, bi))
+            cj_pts = np.argwhere(mj & (di <= gap_ij + 1.5))
+            if len(cj_pts) > 0:
+                mean_zyx = cj_pts.mean(axis=0)
+                pt_j = np.array([(mean_zyx[2] + x0) * dx, (mean_zyx[1] + y0) * dy, (mean_zyx[0] + z0) * dz])
+                anchor_sites.append((pt_j, bj))
+
+    return discs, anchor_sites
+
+
+def _pick_cardinal_landmark(verts: np.ndarray, direction: np.ndarray, facing_axis: np.ndarray, toward_pos: bool) -> np.ndarray:
+    """Pick an outer cortical landmark along direction biased toward the facing half of the bone."""
+    axial = verts @ facing_axis
+    med = float(np.median(axial))
+    sub = verts[axial >= med] if toward_pos else verts[axial <= med]
+    if len(sub) < 6:
+        sub = verts
+    scores = sub @ direction
+    top_k = max(1, min(12, len(sub) // 10))
+    idx = np.argsort(scores)[-top_k:]
+    return np.asarray(sub[idx].mean(axis=0), dtype=np.float64)
+
+
+def _generate_procedural_tendons(
+    bones: list[_BoneComponent],
+    u_axis: np.ndarray,
+    u_ap: np.ndarray,
+    u_lr: np.ndarray,
+    *,
+    tendon_radius_mm: float = 1.8,
+    max_tendon_span_mm: float = 45.0,
+) -> tuple[list[manifold3d.Manifold], list[tuple[np.ndarray, _BoneComponent]]]:
+    """Synthesize procedural human-anatomy ligaments & tendons (interspinous, anterior, L/R intertransverse)."""
+    tendons: list[manifold3d.Manifold] = []
+    anchor_sites: list[tuple[np.ndarray, _BoneComponent]] = []
+    tracts = (u_ap, -u_ap, u_lr, -u_lr)
+
+    for i in range(len(bones) - 1):
+        bi, bj = bones[i], bones[i + 1]
+        for tract_dir in tracts:
+            pi = _pick_cardinal_landmark(bi.mesh.vertices, tract_dir, u_axis, toward_pos=True)
+            pj = _pick_cardinal_landmark(bj.mesh.vertices, tract_dir, u_axis, toward_pos=False)
+            dist = float(np.linalg.norm(pj - pi))
+            if dist < 1.5 or dist > max_tendon_span_mm:
+                continue
+            cap_mf = _make_capsule_manifold(pi, pj, radius=float(tendon_radius_mm), flare=1.35)
+            if cap_mf is not None and not cap_mf.is_empty():
+                tendons.append(cap_mf)
+                anchor_sites.append((pi, bi))
+                anchor_sites.append((pj, bj))
+
+    return tendons, anchor_sites
+
+
+def _generate_mechanical_anchors(
+    anchor_sites: list[tuple[np.ndarray, _BoneComponent]],
+    spacing_mm: tuple[float, float, float],
+    *,
+    anchor_depth_mm: float = 2.2,
+) -> list[manifold3d.Manifold]:
+    """Generate thickness-safe internal mushroom/dovetail locking anchors inside rigid bones for PLA<->TPU lock."""
+    dz, dy, dx = spacing_mm
+    anchors: list[manifold3d.Manifold] = []
+
+    for surf_pt, bone in anchor_sites:
+        inward = bone.centroid_xyz - surf_pt
+        norm = float(np.linalg.norm(inward))
+        if norm < 1e-4:
+            continue
+        d_in = inward / norm
+        bulb_center = surf_pt + d_in * float(anchor_depth_mm)
+
+        # Query local bone wall thickness (edt_inside) so anchor never pokes through thin opposite cortex
+        vz = int(np.clip(round(bulb_center[2] / dz), 0, bone.edt_inside.shape[0] - 1))
+        vy = int(np.clip(round(bulb_center[1] / dy), 0, bone.edt_inside.shape[1] - 1))
+        vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
+        local_edt = float(bone.edt_inside[vz, vy, vx])
+        if local_edt < 0.8:
+            # Try slightly shallower depth for thin processes
+            bulb_center = surf_pt + d_in * (float(anchor_depth_mm) * 0.6)
+            vz = int(np.clip(round(bulb_center[2] / dz), 0, bone.edt_inside.shape[0] - 1))
+            vy = int(np.clip(round(bulb_center[1] / dy), 0, bone.edt_inside.shape[1] - 1))
+            vx = int(np.clip(round(bulb_center[0] / dx), 0, bone.edt_inside.shape[2] - 1))
+            local_edt = float(bone.edt_inside[vz, vy, vx])
+
+        r_bulb = min(1.85, max(0.0, local_edt - 0.5))
+        if r_bulb < 0.9:
+            continue
+        r_neck = min(1.15, r_bulb * 0.68)
+
+        p_outer = surf_pt - d_in * 0.6
+        neck_vec = bulb_center - p_outer
+        neck_len = float(np.linalg.norm(neck_vec))
+        if neck_len < 0.4:
+            continue
+
+        neck = trimesh.creation.cylinder(radius=r_neck, height=neck_len, sections=14)
+        z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        n_dir = neck_vec / neck_len
+        dot = float(np.clip(np.dot(z_axis, n_dir), -1.0, 1.0))
+        if abs(dot) < 0.9999:
+            rot = trimesh.transformations.rotation_matrix(float(np.arccos(dot)), np.cross(z_axis, n_dir))
+            neck.apply_transform(rot)
+        elif dot < 0:
+            neck.apply_transform(trimesh.transformations.rotation_matrix(np.pi, [1.0, 0.0, 0.0]))
+        neck.apply_translation((p_outer + bulb_center) * 0.5)
+
+        bulb = trimesh.creation.icosphere(subdivisions=2, radius=r_bulb)
+        bulb.apply_translation(bulb_center)
+
+        pin_mf = _union_manifolds([_trimesh_to_manifold(neck), _trimesh_to_manifold(bulb)])
+        if pin_mf is not None and not pin_mf.is_empty():
+            anchors.append(pin_mf)
+
+    return anchors
+
+
+def _export_dual_material_3mf(bone_tm: trimesh.Trimesh, soft_tm: trimesh.Trimesh, out_path: Path) -> None:
+    """Write a Bambu Studio / OrcaSlicer dual-extruder PLA+TPU .3mf with named colored bodies."""
+    scene = trimesh.Scene({
+        "Bone_Rigid_PLA": bone_tm,
+        "Cartilage_Tendons_TPU": soft_tm,
+    })
+    base_bytes = scene.export(file_type="3mf")
+
+    # Inject Bambu Studio / OrcaSlicer dual-extruder metadata (PLA Ivory + TPU Cyan for Bambu Lab X2D)
+    project_settings = {
+        "printer_model": "Bambu Lab H2D / X2D",
+        "filament_type": ["PLA", "TPU"],
+        "filament_colour": ["#EBE0C8", "#38BDF8"],
+        "nozzle_diameter": ["0.4", "0.4"],
+        "layer_height": "0.16",
+    }
+    model_settings_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<config>\n"
+        '  <object id="1">\n'
+        '    <metadata key="name" value="Bone_Rigid_PLA"/>\n'
+        '    <metadata key="extruder" value="1"/>\n'
+        "  </object>\n"
+        '  <object id="2">\n'
+        '    <metadata key="name" value="Cartilage_Tendons_TPU"/>\n'
+        '    <metadata key="extruder" value="2"/>\n'
+        "  </object>\n"
+        "</config>\n"
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(base_bytes), "r") as zin, zipfile.ZipFile(
+        out_path, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for item in zin.infolist():
+            zout.writestr(item, zin.read(item.filename))
+        zout.writestr("Metadata/project_settings.config", json.dumps(project_settings, indent=2))
+        zout.writestr("Metadata/model_settings.config", model_settings_xml)
+
+
+def _unique_output_path(base_dir: Path, stem: str, suffix: str) -> Path:
+    safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in stem).strip("_") or "dicom_anatomy"
+    cand = base_dir / f"{safe_stem}{suffix}"
+    idx = 1
+    while cand.exists():
+        cand = base_dir / f"{safe_stem}_{idx}{suffix}"
+        idx += 1
+    return cand
+
+
+def build_anatomical_print_model(
+    db: LibraryDatabase,
+    model_record: dict[str, Any],
+    params: dict[str, Any],
+    *,
+    thumbs_dir: Path | None = None,
+    cache_dir: Path | None = None,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Build a 3D-printable Bone (.stl) or Monobloc PLA+TPU Biomechanical Assembly (.3mf) from a DICOM series."""
+    src_slice = Path(str(model_record["path"]))
+    series, vol = get_cached_series_from_file(src_slice, anonymize=True)
+
+    mode = str(params.get("mode") or "bone_only").strip().lower()
+    threshold_mode = str(params.get("threshold_mode") or "hu").strip().lower()
+    threshold_hu = float(params.get("threshold_hu", 280.0))
+    max_bones = max(1, min(64, int(params.get("max_bones", 1 if mode == "bone_only" else 24))))
+    min_bone_volume_cm3 = float(params.get("min_bone_volume_cm3", 0.08))
+    fill_cavities = bool(params.get("fill_cavities", True))
+    include_discs = bool(params.get("include_discs", True))
+    include_tendons = bool(params.get("include_tendons", True))
+    mechanical_anchors = bool(params.get("mechanical_anchors", True))
+    max_joint_gap_mm = float(params.get("max_joint_gap_mm", 8.0))
+    tendon_radius_mm = float(params.get("tendon_radius_mm", 1.8))
+
+    bones, eff_thresh = _segment_bone_components(
+        vol,
+        series.spacing_mm,
+        threshold_mode=threshold_mode,
+        threshold_hu=threshold_hu,
+        max_bones=max_bones,
+        min_bone_volume_cm3=min_bone_volume_cm3,
+        fill_cavities=fill_cavities,
+    )
+    if not bones:
+        raise ValueError(
+            f"Aucun volume osseux détecté au seuil {eff_thresh:.1f} (essayez un seuil plus bas ou le mode Auto-Adaptatif CBCT)"
+        )
+
+    u_axis, u_ap, u_lr = _compute_anatomical_frame(bones)
+    bones.sort(key=lambda b: float(np.dot(b.centroid_xyz, u_axis)))
+
+    all_bones_mf = _union_manifolds([b.manifold for b in bones])
+    if all_bones_mf is None or all_bones_mf.is_empty():
+        raise ValueError("Échec de reconstruction booléenne des os")
+
+    disc_count = 0
+    tendon_count = 0
+    anchor_count = 0
+    out_dir = Path(output_dir) if output_dir is not None else src_slice.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem_base = f"{series.modality}_{series.patient_label}"
+
+    soft_final_tm: trimesh.Trimesh | None = None
+    bone_final_tm: trimesh.Trimesh
+
+    if mode == "biomechanical_3mf" and len(bones) >= 2:
+        soft_parts: list[manifold3d.Manifold] = []
+        anchor_sites: list[tuple[np.ndarray, _BoneComponent]] = []
+
+        if include_discs:
+            discs_mf, disc_sites = _generate_procedural_discs(
+                bones,
+                series.spacing_mm,
+                max_joint_gap_mm=max_joint_gap_mm,
+            )
+            disc_count = len(discs_mf)
+            soft_parts.extend(discs_mf)
+            anchor_sites.extend(disc_sites)
+
+        if include_tendons:
+            tendons_mf, tendon_sites = _generate_procedural_tendons(
+                bones,
+                u_axis,
+                u_ap,
+                u_lr,
+                tendon_radius_mm=tendon_radius_mm,
+            )
+            tendon_count = len(tendons_mf)
+            soft_parts.extend(tendons_mf)
+            anchor_sites.extend(tendon_sites)
+
+        anchors_mf_list: list[manifold3d.Manifold] = []
+        if mechanical_anchors and anchor_sites:
+            anchors_mf_list = _generate_mechanical_anchors(anchor_sites, series.spacing_mm)
+            anchor_count = len(anchors_mf_list)
+
+        all_soft_mf = _union_manifolds(soft_parts)
+        all_anchors_mf = _union_manifolds(anchors_mf_list)
+
+        if all_soft_mf is not None and not all_soft_mf.is_empty():
+            if all_anchors_mf is not None and not all_anchors_mf.is_empty():
+                # Intersect anchors with bone so nothing protrudes out the far cortex
+                anchors_inside = all_anchors_mf ^ all_bones_mf
+                bone_final_mf = all_bones_mf - anchors_inside
+                soft_final_mf = (all_soft_mf - all_bones_mf) + anchors_inside
+            else:
+                bone_final_mf = all_bones_mf
+                soft_final_mf = all_soft_mf - all_bones_mf
+
+            bone_final_tm = _manifold_to_trimesh(bone_final_mf, BONE_COLOR_RGBA)
+            soft_final_tm = _manifold_to_trimesh(soft_final_mf, SOFT_COLOR_RGBA)
+            out_path = _unique_output_path(out_dir, f"{stem_base}_biomech_PLA_TPU", ".3mf")
+            _export_dual_material_3mf(bone_final_tm, soft_final_tm, out_path)
+        else:
+            bone_final_tm = _manifold_to_trimesh(all_bones_mf, BONE_COLOR_RGBA)
+            out_path = _unique_output_path(out_dir, f"{stem_base}_bone_printable", ".stl")
+            out_path.write_bytes(bytes(bone_final_tm.export(file_type="stl")))
+    else:
+        bone_final_tm = _manifold_to_trimesh(all_bones_mf, BONE_COLOR_RGBA)
+        out_path = _unique_output_path(out_dir, f"{stem_base}_bone_printable", ".stl")
+        out_path.write_bytes(bytes(bone_final_tm.export(file_type="stl")))
+
+    # Index generated printable model into SQLite so it opens immediately in the 3D Studio
+    st = out_path.stat()
+    glb_cache = (cache_dir / f"anat_{out_path.stem}.glb") if cache_dir is not None else None
+    parsed_new = parse_3d_file(out_path, cache_glb_path=glb_cache)
+    rules = db.list_rules()
+    cls = classify_model(out_path, parsed_new, custom_rules=rules)
+    storage = detect_storage_info(str(out_path), db.list_storage_overrides())
+
+    thumb_path_str = ""
+    if thumbs_dir is not None:
+        thumbs_dir.mkdir(parents=True, exist_ok=True)
+        tfile = thumbs_dir / f"anat_{out_path.stem}.png"
+        try:
+            generate_model_thumbnail(parsed_new, tfile, size=512)
+            thumb_path_str = str(tfile)
+        except Exception:
+            pass
+
+    raw_tags = model_record.get("tags") or cls.auto_tags
+    clean_tags = [str(t["name"]) if isinstance(t, dict) else str(t) for t in raw_tags if t]
+    for extra_tag in ("DICOM", "Anatomie 3D", "PLA+TPU" if soft_final_tm is not None else "Os Imprimable"):
+        if extra_tag not in clean_tags:
+            clean_tags.append(extra_tag)
+
+    record = {
+        "path": str(out_path.resolve()),
+        "drive": out_path.drive.upper() if out_path.drive else str(model_record.get("drive") or "LOCAL"),
+        "storage_tier": storage["tier"],
+        "filename": out_path.name,
+        "ext": out_path.suffix.lower(),
+        "family": parsed_new.family,
+        "size_bytes": int(st.st_size),
+        "mtime_ns": int(st.st_mtime_ns),
+        "content_hash": None,
+        "theme": str(model_record.get("theme") or cls.theme),
+        "theme_color": str(model_record.get("theme_color") or cls.theme_color),
+        "project_name": str(model_record.get("project_name") or cls.project_name),
+        "project_root": str(model_record.get("project_root") or out_path.parent),
+        "vertex_count": parsed_new.vertex_count,
+        "face_count": parsed_new.face_count,
+        "body_count": parsed_new.body_count,
+        "is_watertight": parsed_new.is_watertight,
+        "is_point_cloud": parsed_new.is_point_cloud,
+        "dim_x": parsed_new.dim_x,
+        "dim_y": parsed_new.dim_y,
+        "dim_z": parsed_new.dim_z,
+        "volume_cm3": parsed_new.volume_cm3,
+        "area_cm2": parsed_new.area_cm2,
+        "can_render_3d": parsed_new.can_render_3d,
+        "thumb_path": thumb_path_str,
+        "preview_glb_path": str(glb_cache) if (glb_cache and glb_cache.is_file()) else "",
+        "extra_meta": {
+            **(parsed_new.extra_meta or {}),
+            "source_dicom_id": int(model_record["id"]),
+            "anatomy_build": {
+                "mode": mode,
+                "threshold_mode": threshold_mode,
+                "effective_threshold": round(eff_thresh, 1),
+                "bone_count": len(bones),
+                "disc_count": disc_count,
+                "tendon_count": tendon_count,
+                "anchor_count": anchor_count,
+                "dual_material": soft_final_tm is not None,
+            },
+        },
+    }
+    new_id = db.upsert_model(record, auto_tags=clean_tags)
+    new_model = db.get_model(new_id)
+
+    return {
+        "ok": True,
+        "mode": mode,
+        "effective_threshold": round(eff_thresh, 1),
+        "bone_count": len(bones),
+        "disc_count": disc_count,
+        "tendon_count": tendon_count,
+        "anchor_count": anchor_count,
+        "dual_material": soft_final_tm is not None,
+        "is_watertight": bool(bone_final_tm.is_watertight and (soft_final_tm is None or soft_final_tm.is_watertight)),
+        "output_path": str(out_path.resolve()),
+        "filename": out_path.name,
+        "new_model_id": int(new_id),
+        "new_model": new_model,
+    }

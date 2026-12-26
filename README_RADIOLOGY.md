@@ -1,12 +1,17 @@
 🇬🇧 **English** | [🇫🇷 Français](README_RADIOLOGY.fr.md)
 
-# PolyVault 3D — `radiology-dicom` Branch (Dental CBCT & General Medical Radiology)
+# PolyVault 3D — `radiology-dicom` Branch (CBCT, CT, MRI, Panoramic `.pano` / `.rvg` & Printable PLA+TPU Anatomy)
 
-This dedicated branch extends **PolyVault 3D v2.2** into a 100% local, privacy-first **Dental CBCT & General Medical Radiology** DICOM viewer and 3D volume studio (see [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md)).
+This dedicated branch extends **PolyVault 3D v2.2** into a 100% local, privacy-first **Dental CBCT, Hospital CT, MRI & Panoramic Radiology** workbench with 3D-printable anatomical mesh synthesis (see [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md)).
 
 ## Full Integrated Capabilities
-- **Automatic DICOM Series Grouping & PHI Anonymization (`backend/dicom_engine.py`, `backend/scanner.py`)**: Scans multi-slice `.dcm`/`.dicom` folders and groups each `SeriesInstanceUID` into a single 3D volume entry (never flooding the gallery with hundreds of 2D slices), sorts by physical `ImagePositionPatient[2]`, reads real millimeter voxel spacing, and anonymizes patient PHI by default (`ANON-XXXXXXXX`).
-- **Interactive 3-Plane MPR Viewer (`Axial Z / Coronal Y / Sagittal X`)**: Built directly into the PolyVault Studio inspector with thread-safe LRU HU volume caching, slice sliders + mouse-wheel scrolling, physical aspect-ratio scaling, and clinical Hounsfield (`WL/WW`) presets (*Dental Enamel / Cortical Bone*, *CBCT Trabecular Bone*, *Soft Tissue*, *Lung*, *Brain*).
-- **Live 3D Marching Cubes Isosurface Reconstruction (`POST /api/dicom/{id}/isosurface`)**: Extract real 3D bone/enamel anatomical `.glb` meshes at any Hounsfield threshold and inspect them interactively in the WebGL2 Three.js Studio with millimeter 3D caliper measurement and X/Y/Z clipping planes.
+- **Multi-Modality DICOM Ingestion & Native JPEG-Lossless Decoding (`python-gdcm`)**: Reads hospital `CT`, Carestream/Trophy `CBCT` (`.dcm`, `TransferSyntaxUID 1.2.840.10008.1.2.4.70`), `MRI` (`MR`), Dental Panoramic X-rays (`.pano`, `PX`), and Intra-Oral radiographs (`.rvg`, `IO`). Multi-slice 3D exams are grouped automatically into one entry per `SeriesInstanceUID`.
+- **Zero-PHI Privacy & Non-Destructive PS3.15 Anonymizer (`backend/dicom_anonymizer.py`)**:
+  - Automatically replaces patient names/IDs with deterministic one-way hashes (`ANON-XXXXXXXX`), scrubs name tokens from descriptions, and hides patient folder names from SQLite projects.
+  - Built-in non-destructive exporter (`POST /api/dicom/{id}/export-anonymized`, UI button **🛡️ Export Anonymized DICOM Copy**, or CLI `python polyvault.py --anonymize-dicom <src> --anon-out <dst>`) strips all PS3.15 PHI tags, private vendor tags, and `.txt`/`.xml` patient files while leaving original archives untouched.
+- **Interactive 3-Plane MPR & Auto-Contrast MRI/Panoramic Viewer**: Thread-safe LRU volume cache, Axial/Coronal/Sagittal sliders + mouse-wheel scrolling, clinical CT Hounsfield presets (`WL/WW`), and automatic percentile windowing for `MR` (MRI) and 2D `.pano`/`.rvg` radiographs.
+- **Printable Skull/Bone Extractor & Monobloc `PLA + TPU` Spine/Joint `.3mf` Generator (`backend/dicom_anatomy_printer.py`)**:
+  - **Palier 1 — Clean Printable Skull / Bone (`.stl`)**: Calibrated HU or CBCT auto-adaptive Multi-Otsu thresholding, automatic scanner-table & floating-island removal, internal trabecular sponge cavity filling (preserving spinal canal & foramina), volume-preserving Taubin smoothing, and watertight `manifold3d` output.
+  - **Palier 2/3 — Monobloc `PLA + TPU` Spine & Articulations (`.3mf` for Bambu Lab X2D / OrcaSlicer)**: Synthesizes procedural intervertebral discs/cartilage pads, classical anatomical ligaments & tendons with flared entheses, and thickness-clamped internal mushroom mechanical anchors (`PLA ↔ TPU` interlock) using exact zero-overlap `manifold3d` booleans, pre-tagged for dual-extruder `PLA` + `TPU`.
 
-> **Disclaimer**: Open-source research, archiving, and visualization workbench — not a CE MDR / FDA 510(k) cleared medical device for primary clinical diagnosis.
+> **Disclaimer**: Open-source research, archiving, and anatomical 3D-printing workbench — not a CE MDR / FDA 510(k) cleared medical device for primary clinical diagnosis.

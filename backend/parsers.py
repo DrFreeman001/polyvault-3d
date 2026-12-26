@@ -1024,18 +1024,25 @@ def _parse_pycad(path: Path, parsed: ParsedModel) -> ParsedModel:
 def _parse_dicom(path: Path, parsed: ParsedModel) -> ParsedModel:
     from skimage.measure import marching_cubes
 
-    from backend.dicom_engine import get_cached_series_from_file, render_mpr_orthoslices_png_bytes
+    from backend.dicom_engine import (
+        compute_dynamic_window_presets,
+        get_cached_series_from_file,
+        render_mpr_orthoslices_png_bytes,
+    )
 
     series, vol = get_cached_series_from_file(path, anonymize=True)
     hu_min = float(vol.min())
     hu_max = float(vol.max())
-    threshold = 350.0 if (hu_min < 350.0 < hu_max) else float((hu_min + hu_max) * 0.5)
+    presets, rec_key = compute_dynamic_window_presets(series, vol)
+    rec_wl = float(presets[rec_key]["wl"])
+    rec_ww = float(presets[rec_key]["ww"])
+    threshold = 350.0 if (hu_min < 350.0 < hu_max and rec_key != "mri_auto") else float((hu_min + hu_max) * 0.5)
 
     parsed.embedded_thumb_png = render_mpr_orthoslices_png_bytes(
         series,
         vol,
-        window_center=800.0,
-        window_width=2500.0,
+        window_center=rec_wl,
+        window_width=rec_ww,
         size=512,
     )
 
@@ -1053,8 +1060,36 @@ def _parse_dicom(path: Path, parsed: ParsedModel) -> ParsedModel:
         "hu_min": round(hu_min, 1),
         "hu_max": round(hu_max, 1),
         "threshold_hu": round(threshold, 1),
+        "recommended_preset": rec_key,
     }
-    parsed.extra_meta["dicom_title"] = f"{series.modality} — {series.series_description} ({nz} slices)"
+    parsed.extra_meta["dicom_title"] = f"{series.modality} — {series.patient_label} ({nz} {'slice' if nz == 1 else 'slices'})"
+
+    if nz == 1:
+        # 2D Panoramic (.pano / PX) or Intra-Oral (.rvg / IO): build a crisp 2.5D radiographic relief plate
+        sl = vol[0, :, :]
+        step_y = max(1, ny // 90)
+        step_x = max(1, nx // 160)
+        sub = sl[::step_y, ::step_x]
+        gh, gw = sub.shape
+        if gh >= 2 and gw >= 2:
+            low = rec_wl - rec_ww * 0.5
+            high = rec_wl + rec_ww * 0.5
+            norm = np.clip((sub - low) / max(high - low, 1e-4), 0.0, 1.0)
+            phys_w = max(nx * dx, 20.0)
+            phys_h = max(ny * dy, 20.0)
+            xs = np.linspace(-phys_w * 0.5, phys_w * 0.5, gw, dtype=np.float32)
+            ys = np.linspace(phys_h * 0.5, -phys_h * 0.5, gh, dtype=np.float32)
+            xx, yy = np.meshgrid(xs, ys)
+            zz = (norm * 2.5).astype(np.float32)
+            verts = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=-1)
+            idx_grid = np.arange(gh * gw, dtype=np.int32).reshape(gh, gw)
+            f1 = np.stack([idx_grid[:-1, :-1].ravel(), idx_grid[1:, :-1].ravel(), idx_grid[1:, 1:].ravel()], axis=-1)
+            f2 = np.stack([idx_grid[:-1, :-1].ravel(), idx_grid[1:, 1:].ravel(), idx_grid[:-1, 1:].ravel()], axis=-1)
+            faces = np.vstack([f1, f2])
+            gray = (norm.ravel() * 255.0).astype(np.uint8)
+            vcols = np.stack([gray, gray, gray, np.full_like(gray, 255)], axis=-1)
+            plate = trimesh.Trimesh(vertices=verts, faces=faces, vertex_colors=vcols, process=False)
+            return _finalize_scene_metrics(parsed, trimesh.Scene(plate))
 
     if nz >= 2 and ny >= 2 and nx >= 2 and hu_min < threshold < hu_max:
         padded = np.pad(vol, pad_width=1, mode="constant", constant_values=-1000.0)
@@ -1124,7 +1159,7 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
             parsed = _parse_scad(path, parsed)
         elif ext == ".pycad":
             parsed = _parse_pycad(path, parsed)
-        elif ext in (".dcm", ".dicom"):
+        elif ext in (".dcm", ".dicom", ".pano", ".rvg"):
             parsed = _parse_dicom(path, parsed)
     except Exception as exc:
         parsed.extra_meta["parse_error"] = str(exc)[:200]

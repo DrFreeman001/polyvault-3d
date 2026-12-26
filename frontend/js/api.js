@@ -199,6 +199,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ threshold_hu: Number(thresholdHu) }),
     }),
+  buildDicomPrintable: (id, payload) =>
+    requestJSON(`/api/dicom/${id}/print-build`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  exportAnonymizedDicom: (id, targetDir = "") =>
+    requestJSON(`/api/dicom/${id}/export-anonymized`, {
+      method: "POST",
+      body: JSON.stringify(targetDir ? { target_dir: targetDir } : {}),
+    }),
   lifecycleClientCloseKeepalive: (tabId) => {
     const token = getApiToken();
     try {

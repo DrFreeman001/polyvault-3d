@@ -19,8 +19,10 @@ from urllib.parse import parse_qs, unquote, urlparse
 from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
+from backend.dicom_anatomy_printer import build_anatomical_print_model
+from backend.dicom_anonymizer import anonymize_series_or_folder
 from backend.dicom_engine import (
-    WINDOW_PRESETS,
+    compute_dynamic_window_presets,
     extract_dicom_isosurface_glb,
     get_cached_series_from_file,
     render_single_mpr_slice_png_bytes,
@@ -534,6 +536,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             return
 
         if sub == "info":
+            presets, rec_key = compute_dynamic_window_presets(series, vol)
             self._send_json({
                 "model_id": model_id,
                 "series_uid": series.series_uid,
@@ -545,7 +548,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 "spacing_mm": list(series.spacing_mm),
                 "hu_min": round(float(vol.min()), 1),
                 "hu_max": round(float(vol.max()), 1),
-                "presets": WINDOW_PRESETS,
+                "presets": presets,
+                "recommended_preset": rec_key,
+                "default_wl": presets[rec_key]["wl"],
+                "default_ww": presets[rec_key]["ww"],
             })
             return
 
@@ -1078,6 +1084,56 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         **res,
                     })
                 except (FileNotFoundError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path.startswith("/api/dicom/") and path.endswith("/print-build"):
+                parts = [p for p in path.split("/") if p]
+                model_id = int(parts[2])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    res = build_anatomical_print_model(
+                        self.server.db,
+                        m,
+                        body,
+                        thumbs_dir=self.server.scanner.thumbs_dir,
+                        cache_dir=self.server.scanner.cache_dir,
+                        output_dir=self.server.data_dir / "exports_anonymized",
+                    )
+                    self._send_json(res)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path.startswith("/api/dicom/") and path.endswith("/export-anonymized"):
+                parts = [p for p in path.split("/") if p]
+                model_id = int(parts[2])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                raw_target = str(body.get("target_dir") or "").strip()
+                out_root = Path(raw_target) if raw_target else (self.server.data_dir / "anonymized_dicom")
+                try:
+                    res = anonymize_series_or_folder(Path(m["path"]), out_root)
+                    self._send_json(res)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path == "/api/dicom/anonymize-folder":
+                src_dir = str(body.get("source_dir") or "").strip()
+                dst_dir = str(body.get("target_dir") or "").strip()
+                if not src_dir or not dst_dir:
+                    self._send_json({"error": "source_dir et target_dir requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = anonymize_series_or_folder(Path(src_dir), Path(dst_dir))
+                    self._send_json(res)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/cli/open-path":
                 raw_target = str(body.get("path") or "").strip()
