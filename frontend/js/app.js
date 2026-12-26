@@ -886,9 +886,21 @@ function renderViewerInspector(m) {
   // Parametric CAD Section
   const paramSec = document.getElementById("inspector-parametric-section");
   const paramBox = document.getElementById("inspector-parametric-inputs");
+  const paramEdWrap = document.getElementById("parametric-editor-wrap");
+  const paramErrBox = document.getElementById("parametric-error-box");
+  const paramDirty = document.getElementById("param-editor-dirty");
   const paramsList = normalizeParametricEntries(m);
+  if (paramEdWrap && paramEdWrap.dataset.modelId !== String(m.id)) {
+    paramEdWrap.hidden = true;
+    paramEdWrap.dataset.modelId = String(m.id);
+    if (paramErrBox) {
+      paramErrBox.hidden = true;
+      paramErrBox.textContent = "";
+    }
+    if (paramDirty) paramDirty.hidden = true;
+  }
   if (paramSec && paramBox) {
-    if (paramsList.length > 0 || m.ext === ".pycad") {
+    if (paramsList.length > 0 || m.ext === ".pycad" || m.ext === ".scad") {
       paramSec.hidden = false;
       paramBox.innerHTML = paramsList
         .map((p) => {
@@ -2363,6 +2375,132 @@ function bindEvents() {
       btn.textContent = t("insp_rebuild_param");
     }
   });
+  // Live Parametric Code Editor (v2.3)
+  let paramEditorOriginal = "";
+  let paramEditorEditable = true;
+
+  async function runParametricCodeAction(saveToDisk) {
+    if (!state.activeModel) return;
+    const editor = document.getElementById("parametric-code-editor");
+    const errBox = document.getElementById("parametric-error-box");
+    const dirtyEl = document.getElementById("param-editor-dirty");
+    if (!editor) return;
+    if (saveToDisk && !paramEditorEditable) {
+      showToast(t("param_editor_readonly"));
+      return;
+    }
+    let confirmExecute = false;
+    if (state.activeModel.ext === ".pycad") {
+      if (state.activeModel.is_archive_entry) {
+        showToast(t("pycad_zip_blocked"));
+        return;
+      }
+      if (!window.confirm(t("confirm_run_pycad", { name: state.activeModel.filename }))) {
+        return;
+      }
+      confirmExecute = true;
+    }
+    const params = {};
+    document.querySelectorAll("#inspector-parametric-inputs .param-input").forEach((inp) => {
+      const name = inp.dataset.paramName;
+      const pType = inp.dataset.paramType;
+      if (pType === "boolean") params[name] = inp.checked;
+      else if (pType === "number") params[name] = Number(inp.value);
+      else params[name] = inp.value;
+    });
+    const loading = document.getElementById("viewer-loading");
+    if (loading) loading.hidden = false;
+    if (errBox) {
+      errBox.hidden = true;
+      errBox.textContent = "";
+    }
+    try {
+      const res = await api.rebuildParametric(state.activeModel.id, params, confirmExecute, {
+        source_code: editor.value,
+        save_to_disk: Boolean(saveToDisk),
+      });
+      const updated = res.model || res;
+      state.activeModel = updated;
+      if (saveToDisk) {
+        paramEditorOriginal = editor.value;
+        if (dirtyEl) dirtyEl.hidden = true;
+        state.thumbBust.set(updated.id, Date.now());
+      }
+      renderViewerInspector(updated);
+      await fetch(`/api/models/${updated.id}/preview.glb`, { cache: "reload" }).catch(() => {});
+      if (viewer) {
+        const loadRes = await viewer.loadModel(updated);
+        document.getElementById("viewer-fallback").hidden = Boolean(loadRes.loaded);
+        renderInspectorParts();
+        applySelectedViewerBed();
+      }
+      showToast(saveToDisk ? t("toast_param_saved") : t("toast_param_preview_ok"));
+      if (saveToDisk) refreshCurrentView();
+    } catch (err) {
+      if (errBox) {
+        errBox.hidden = false;
+        errBox.textContent = err.message;
+      }
+      showToast(err.message);
+    } finally {
+      if (loading) loading.hidden = true;
+    }
+  }
+
+  document.getElementById("btn-toggle-param-editor")?.addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    const wrap = document.getElementById("parametric-editor-wrap");
+    const editor = document.getElementById("parametric-code-editor");
+    const langBadge = document.getElementById("param-editor-lang");
+    const saveBtn = document.getElementById("btn-param-save-code");
+    const dirtyEl = document.getElementById("param-editor-dirty");
+    if (!wrap || !editor) return;
+    if (!wrap.hidden) {
+      wrap.hidden = true;
+      return;
+    }
+    try {
+      const data = await api.getParametricSource(state.activeModel.id);
+      paramEditorOriginal = data.source_code || "";
+      paramEditorEditable = Boolean(data.editable);
+      editor.value = paramEditorOriginal;
+      editor.readOnly = !paramEditorEditable;
+      if (langBadge) langBadge.textContent = data.ext === ".pycad" ? "OpenCASCADE Python (.pycad)" : "OpenSCAD (.scad)";
+      if (saveBtn) saveBtn.disabled = !paramEditorEditable;
+      if (dirtyEl) dirtyEl.hidden = true;
+      wrap.dataset.modelId = String(state.activeModel.id);
+      wrap.hidden = false;
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById("parametric-code-editor")?.addEventListener("input", (ev) => {
+    const dirtyEl = document.getElementById("param-editor-dirty");
+    if (dirtyEl) dirtyEl.hidden = ev.target.value === paramEditorOriginal;
+  });
+
+  document.getElementById("parametric-code-editor")?.addEventListener("keydown", (ev) => {
+    const el = ev.target;
+    if (ev.key === "Tab") {
+      ev.preventDefault();
+      const s = el.selectionStart;
+      const e = el.selectionEnd;
+      el.value = el.value.slice(0, s) + "    " + el.value.slice(e);
+      el.selectionStart = el.selectionEnd = s + 4;
+      el.dispatchEvent(new Event("input"));
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      runParametricCodeAction(false);
+    } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
+      ev.preventDefault();
+      runParametricCodeAction(true);
+    }
+  });
+
+  document.getElementById("btn-param-preview-code")?.addEventListener("click", () => runParametricCodeAction(false));
+  document.getElementById("btn-param-save-code")?.addEventListener("click", () => runParametricCodeAction(true));
+
   document.getElementById("btn-viewer-fav").addEventListener("click", async () => {
     if (!state.activeModel) return;
     const updated = await api.patchModel(state.activeModel.id, { favorite: !state.activeModel.favorite });
@@ -2979,7 +3117,25 @@ function initV22Features() {
   // 4. Klipper / Moonraker Network Printers Modal
   let moonrakerTargetModelId = null;
 
+  function syncPrinterProtocolUi() {
+    const protoSel = document.getElementById("prt-protocol-select");
+    const isBambu = protoSel && protoSel.value === "bambu_lan";
+    const serialWrap = document.getElementById("prt-serial-wrap");
+    const lblUrl = document.getElementById("lbl-prt-url");
+    const urlIn = document.getElementById("prt-url-input");
+    const lblKey = document.getElementById("lbl-prt-apikey");
+    const keyIn = document.getElementById("prt-apikey-input");
+    if (serialWrap) serialWrap.hidden = !isBambu;
+    if (lblUrl) lblUrl.textContent = isBambu ? t("net_prt_host_bambu") : t("net_prt_url");
+    if (urlIn) urlIn.placeholder = isBambu ? "192.168.1.60" : "http://voron350.local:7125";
+    if (lblKey) lblKey.textContent = isBambu ? t("net_prt_access_code") : t("net_prt_key");
+    if (keyIn) keyIn.placeholder = isBambu ? "12345678" : "";
+  }
+
+  document.getElementById("prt-protocol-select")?.addEventListener("change", syncPrinterProtocolUi);
+
   async function renderNetworkPrintersModal() {
+    syncPrinterProtocolUi();
     const tplWrap = document.getElementById("net-printer-templates");
     const listWrap = document.getElementById("net-printers-list");
     if (!tplWrap || !listWrap) return;
@@ -2990,11 +3146,14 @@ function initV22Features() {
       tplWrap.innerHTML = templates
         .map(
           (tp) =>
-            `<button class="btn-secondary btn-net-tpl" data-name="${escapeHtml(tp.name)}" data-url="${escapeHtml(tp.base_url)}" data-plate="${escapeHtml(tp.plate_mm)}">+ ${escapeHtml(tp.name)}</button>`,
+            `<button class="btn-secondary btn-net-tpl" data-proto="${escapeHtml(tp.protocol || "moonraker")}" data-name="${escapeHtml(tp.name)}" data-url="${escapeHtml(tp.protocol === "bambu_lan" ? tp.host || tp.base_url : tp.base_url)}" data-plate="${escapeHtml(tp.plate_mm)}">+ ${escapeHtml(tp.name)}</button>`,
         )
         .join("");
       tplWrap.querySelectorAll(".btn-net-tpl").forEach((b) => {
         b.addEventListener("click", () => {
+          const protoSel = document.getElementById("prt-protocol-select");
+          if (protoSel) protoSel.value = b.dataset.proto || "moonraker";
+          syncPrinterProtocolUi();
           document.getElementById("prt-name-input").value = b.dataset.name || "";
           document.getElementById("prt-url-input").value = b.dataset.url || "";
         });
@@ -3010,7 +3169,8 @@ function initV22Features() {
           (p) => `<div class="rule-row" data-pid="${escapeHtml(p.id)}">
             <div>
               <strong>${escapeHtml(p.name)}</strong>
-              <div class="muted mono-path" style="font-size:11.5px;">${escapeHtml(p.base_url)}</div>
+              <span class="badge-pill" style="margin-left:6px;">${escapeHtml(p.protocol === "bambu_lan" ? "Bambu LAN" : "Moonraker")}</span>
+              <div class="muted mono-path" style="font-size:11.5px;">${escapeHtml(p.protocol === "bambu_lan" ? (p.host || p.base_url) + (p.serial ? " · SN " + p.serial : "") : p.base_url)}</div>
               <div class="muted prt-live-status" style="font-size:11.5px;"></div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -3033,13 +3193,26 @@ function initV22Features() {
           try {
             const st = await api.probeNetworkPrinter(b.dataset.pid);
             if (statusEl) {
-              statusEl.textContent = st.online
-                ? t("net_prt_online", {
-                    state: st.state || "ready",
-                    ext: st.extruder_temp ?? "—",
-                    bed: st.bed_temp ?? "—",
-                  })
-                : `${t("net_prt_offline")}: ${st.error || ""}`;
+              if (!st.online) {
+                statusEl.textContent = `${t("net_prt_offline")}: ${st.error || ""}`;
+              } else if (st.protocol === "bambu_lan") {
+                const extLabel = st.extruder2_temp !== null && st.extruder2_temp !== undefined
+                  ? `${st.extruder_temp ?? "—"} / ${st.extruder2_temp}`
+                  : `${st.extruder_temp ?? "—"}`;
+                const pctLabel = st.progress_pct !== null && st.progress_pct !== undefined ? `${st.progress_pct}%` : "—";
+                statusEl.textContent = t("net_prt_online_bambu", {
+                  state: st.print_state || st.state || "IDLE",
+                  ext: extLabel,
+                  bed: st.bed_temp ?? "—",
+                  pct: pctLabel,
+                });
+              } else {
+                statusEl.textContent = t("net_prt_online", {
+                  state: st.state || "ready",
+                  ext: st.extruder_temp ?? "—",
+                  bed: st.bed_temp ?? "—",
+                });
+              }
             }
           } catch (err) {
             if (statusEl) statusEl.textContent = err.message;
@@ -3051,7 +3224,7 @@ function initV22Features() {
         b.addEventListener("click", async () => {
           if (!moonrakerTargetModelId) return;
           try {
-            const up = await api.uploadToMoonraker(b.dataset.pid, moonrakerTargetModelId, false);
+            const up = await api.uploadToNetworkPrinter(b.dataset.pid, moonrakerTargetModelId, false);
             showToast(t("toast_prt_uploaded", { file: up.filename, printer: up.printer_name }));
           } catch (err) {
             showToast(err.message);
@@ -3084,12 +3257,17 @@ function initV22Features() {
     document.getElementById("printers-modal").hidden = true;
   });
   document.getElementById("btn-prt-save")?.addEventListener("click", async () => {
+    const protocol = document.getElementById("prt-protocol-select")?.value || "moonraker";
     const name = document.getElementById("prt-name-input").value.trim();
     const baseUrl = document.getElementById("prt-url-input").value.trim();
     const apiKey = document.getElementById("prt-apikey-input").value.trim();
+    const serial = document.getElementById("prt-serial-input")?.value.trim() || "";
     if (!name || !baseUrl) return;
     try {
-      await api.saveNetworkPrinter({ name, base_url: baseUrl, api_key: apiKey });
+      const payload = protocol === "bambu_lan"
+        ? { protocol, name, host: baseUrl, api_key: apiKey, serial }
+        : { protocol, name, base_url: baseUrl, api_key: apiKey };
+      await api.saveNetworkPrinter(payload);
       document.getElementById("prt-apikey-input").value = "";
       showToast(t("toast_prt_saved"));
       renderNetworkPrintersModal();

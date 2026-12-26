@@ -32,6 +32,10 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.3
+- **Pont Réseau Bambu Lab Mode LAN (X1C & H2D / X2D)** : télémétrie temps réel MQTT TLS (`8883`, températures simple/double buse, plateau, chambre, progression `%`) et envoi FTPS implicite (`990`) de `.3mf`/`.gcode` aux côtés de Klipper / Moonraker (`Voron 2.4 R2`, `RatRig V-Core 4.1`).
+- **Éditeur de Code CAO Paramétrique en Direct (`.pycad` / `.scad`)** : édition directe des scripts OpenCASCADE Python & OpenSCAD dans le Studio 3D avec aperçu B-Rep 3D en direct sans écraser (`Ctrl+Entrée`), diagnostics d'erreur intégrés et sauvegarde atomique sur disque (`Ctrl+S`).
+
 ### Nouveautés v2.2
 - **Studio de Compression Draco (Moteur `DracoConv`)** : compression par lots `.drc` vérifiée (bit-exacte ou tolérance mm), protection de topologie slicer (`keep_topology`), remplacement SQLite en place préservant favoris/notes/tags/collections et **Comparaison 3D Avant/Après** en 1 clic.
 - **Intégration Desktop Windows Native & Installeur Autonome** : icône System Tray Win32 native (*Ouvrir / Scanner / Quitter*), arrêt propre du serveur, menu clic droit Explorateur Windows (`HKCU`), **DLL C++ x64 native `IThumbnailProvider`** pour les miniatures 3D dans l'Explorateur Windows, et installeur Windows autonome `PyInstaller` + `Inno Setup 6` (`tools/build_installer.ps1`).

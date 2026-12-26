@@ -72,10 +72,11 @@ export const api = {
       body: JSON.stringify({ app_id: appId, model_ids: modelIds }),
     }),
 
-  rebuildParametric: (id, parameters, confirmExecute = false) =>
+  getParametricSource: (id) => requestJSON("/api/models/" + id + "/parametric-source"),
+  rebuildParametric: (id, parameters, confirmExecute = false, extra = {}) =>
     requestJSON("/api/models/" + id + "/parametric", {
       method: "POST",
-      body: JSON.stringify({ parameters, confirm_execute: Boolean(confirmExecute) }),
+      body: JSON.stringify({ parameters, confirm_execute: Boolean(confirmExecute), ...extra }),
     }),
   getConvertUrl: (id, target) =>
     "/api/models/" + id + "/convert?target=" + encodeURIComponent(target),
@@ -166,6 +167,11 @@ export const api = {
   deleteNetworkPrinter: (id) => requestJSON(`/api/printers/network/${encodeURIComponent(id)}`, { method: "DELETE" }),
   probeNetworkPrinter: (id) =>
     requestJSON(`/api/printers/network/${encodeURIComponent(id)}/probe`, { method: "POST", body: JSON.stringify({}) }),
+  uploadToNetworkPrinter: (printerId, modelId, startPrint = false) =>
+    requestJSON(`/api/printers/network/${encodeURIComponent(printerId)}/upload`, {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, start_print: Boolean(startPrint) }),
+    }),
   uploadToMoonraker: (printerId, modelId, startPrint = false) =>
     requestJSON(`/api/printers/network/${encodeURIComponent(printerId)}/upload`, {
       method: "POST",

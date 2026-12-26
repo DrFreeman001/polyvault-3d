@@ -2263,3 +2263,56 @@ html, body {
   font-size: 12.5px;
   flex-wrap: wrap;
 }
+
+/* Live Parametric Code Editor (v2.3) */
+.param-editor-wrap {
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
+  background: rgba(10, 14, 24, 0.55);
+}
+.param-editor-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.param-dirty-badge {
+  font-size: 11px;
+  color: #f59e0b;
+  font-weight: 600;
+}
+.code-editor-area {
+  width: 100%;
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  tab-size: 4;
+  resize: vertical;
+  min-height: 180px;
+  background: rgba(6, 9, 18, 0.85);
+  color: #e2e8f0;
+  white-space: pre;
+  overflow-x: auto;
+}
+.code-error-box {
+  margin: 6px 0 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  color: #fca5a5;
+  font-size: 11px;
+  max-height: 110px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.param-editor-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.param-editor-actions button {
+  flex: 1;
+}

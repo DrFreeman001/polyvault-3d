@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ import trimesh
 
 MAX_EXTRACTED_PARAMS = 30
 MAX_LOOP_ITERATIONS = 5000
+MAX_PARAMETRIC_SOURCE_BYTES = 256 * 1024
 
 
 class ScadCompileError(ValueError):
@@ -1946,12 +1948,13 @@ def evaluate_parametric_file(
     timeout_sec: float = 12.0,
     *,
     allow_subprocess: bool = True,
+    source_override: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a parametric .scad or .pycad/*.cad.py/*.ocp.py file into an OCP shape & trimesh Scene."""
     from backend.parsers import _tessellate_ocp_shape
 
     file_path = Path(path)
-    if not file_path.is_file():
+    if source_override is None and not file_path.is_file():
         return {
             "ok": False,
             "shape": None,
@@ -1964,7 +1967,22 @@ def evaluate_parametric_file(
             "error": f"Parametric source file not found: {file_path.name}",
         }
 
-    code = file_path.read_text(encoding="utf-8", errors="ignore")
+    if source_override is not None:
+        if len(source_override.encode("utf-8")) > MAX_PARAMETRIC_SOURCE_BYTES:
+            return {
+                "ok": False,
+                "shape": None,
+                "scene": None,
+                "volume_cm3": 0.0,
+                "area_cm2": 0.0,
+                "cad_meta": {},
+                "parameters": [],
+                "engine": "ocp_python" if _is_pycad_file(file_path) else "ocp_scad",
+                "error": f"Parametric source exceeds {MAX_PARAMETRIC_SOURCE_BYTES // 1024} KB limit",
+            }
+        code = source_override
+    else:
+        code = file_path.read_text(encoding="utf-8", errors="ignore")
 
     # 1. OpenSCAD (.scad) evaluation
     if file_path.suffix.lower() == ".scad":
@@ -1995,6 +2013,11 @@ def evaluate_parametric_file(
             if allow_subprocess:
                 openscad_bin = _find_openscad_binary()
                 if openscad_bin:
+                    if source_override is not None:
+                        with tempfile.TemporaryDirectory() as tmp_scad_dir:
+                            tmp_scad = Path(tmp_scad_dir) / file_path.name
+                            tmp_scad.write_text(code, encoding="utf-8")
+                            return _evaluate_scad_via_cli(tmp_scad, effective_params, merged_overrides or None, openscad_bin, timeout_sec)
                     return _evaluate_scad_via_cli(file_path, effective_params, merged_overrides or None, openscad_bin, timeout_sec)
             return {
                 "ok": False,
@@ -2032,16 +2055,24 @@ def evaluate_parametric_file(
 
         with tempfile.TemporaryDirectory() as tmpd:
             tmp_brep = Path(tmpd) / "result.brep"
+            run_script = file_path
+            if source_override is not None:
+                run_script = Path(tmpd) / file_path.name
+                run_script.write_text(code, encoding="utf-8")
             cmd = [
                 sys.executable,
                 "-c",
                 _PYCAD_SUBPROCESS_RUNNER,
-                str(file_path),
+                str(run_script),
                 json.dumps(overrides or {}),
                 str(tmp_brep),
             ]
+            env = dict(os.environ)
+            if file_path.parent.is_dir():
+                prev_pp = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{file_path.parent}{os.pathsep}{prev_pp}" if prev_pp else str(file_path.parent)
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False, env=env)
             except subprocess.TimeoutExpired:
                 return {
                     "ok": False,
