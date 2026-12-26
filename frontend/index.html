@@ -297,6 +297,19 @@
             <h3 data-i18n="insp_parametric_title">CAO Paramétrique</h3>
             <div id="inspector-parametric-inputs" class="parametric-inputs-grid"></div>
             <button id="btn-insp-rebuild-param" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_rebuild_param">⚡ Régénérer 3D</button>
+            <button id="btn-toggle-param-editor" class="btn-secondary full-width" style="margin-top:6px;" data-i18n="param_editor_toggle">&lt;/&gt; Éditeur de code en direct</button>
+            <div id="parametric-editor-wrap" class="param-editor-wrap" hidden>
+              <div class="param-editor-head">
+                <span id="param-editor-lang" class="badge-pill">.pycad</span>
+                <span id="param-editor-dirty" class="param-dirty-badge" hidden data-i18n="param_editor_dirty">● Modifié</span>
+              </div>
+              <textarea id="parametric-code-editor" class="input-ctrl code-editor-area" rows="12" spellcheck="false" aria-label="Parametric script source code"></textarea>
+              <pre id="parametric-error-box" class="code-error-box" hidden></pre>
+              <div class="param-editor-actions">
+                <button id="btn-param-preview-code" class="btn-secondary" data-i18n="param_editor_preview">⚡ Aperçu 3D</button>
+                <button id="btn-param-save-code" class="btn-primary" data-i18n="param_editor_save">💾 Enregistrer</button>
+              </div>
+            </div>
           </div>
 
           <div id="inspector-3mf-section" class="inspector-section" hidden>
@@ -724,18 +737,31 @@
         <div id="net-printer-templates" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
         <div class="draco-grid-2">
           <div>
-            <label class="field-label" for="prt-name-input" data-i18n="net_prt_name">Nom de l'imprimante</label>
-            <input id="prt-name-input" type="text" class="input-ctrl full-width" placeholder="Voron 2.4 R2 (350)" />
+            <label class="field-label" for="prt-protocol-select" data-i18n="net_prt_protocol">Protocole réseau</label>
+            <select id="prt-protocol-select" class="input-ctrl full-width">
+              <option value="moonraker" data-i18n="net_prt_proto_moonraker">Klipper / Moonraker (Voron, RatRig)</option>
+              <option value="bambu_lan" data-i18n="net_prt_proto_bambu">Bambu Lab Mode LAN (X1C, H2D / X2D)</option>
+            </select>
           </div>
           <div>
-            <label class="field-label" for="prt-url-input" data-i18n="net_prt_url">URL Moonraker</label>
-            <input id="prt-url-input" type="text" class="input-ctrl full-width" placeholder="http://voron350.local:7125" />
+            <label class="field-label" for="prt-name-input" data-i18n="net_prt_name">Nom de l'imprimante</label>
+            <input id="prt-name-input" type="text" class="input-ctrl full-width" placeholder="Bambu Lab H2D / X2D" />
           </div>
         </div>
         <div class="draco-grid-2" style="margin-top:8px;">
           <div>
-            <label class="field-label" for="prt-apikey-input" data-i18n="net_prt_key">Clé API Moonraker (optionnel)</label>
+            <label class="field-label" id="lbl-prt-url" for="prt-url-input" data-i18n="net_prt_url">URL Moonraker</label>
+            <input id="prt-url-input" type="text" class="input-ctrl full-width" placeholder="http://voron350.local:7125" />
+          </div>
+          <div>
+            <label class="field-label" id="lbl-prt-apikey" for="prt-apikey-input" data-i18n="net_prt_key">Clé API Moonraker (optionnel)</label>
             <input id="prt-apikey-input" type="password" class="input-ctrl full-width" placeholder="" />
+          </div>
+        </div>
+        <div class="draco-grid-2" style="margin-top:8px;">
+          <div id="prt-serial-wrap" hidden>
+            <label class="field-label" for="prt-serial-input" data-i18n="net_prt_serial">Numéro de série Bambu (optionnel)</label>
+            <input id="prt-serial-input" type="text" class="input-ctrl full-width" placeholder="01P00A..." />
           </div>
           <div style="display:flex;align-items:flex-end;">
             <button id="btn-prt-save" class="btn-primary full-width" data-i18n="net_prt_add">+ Ajouter / Mettre à jour</button>

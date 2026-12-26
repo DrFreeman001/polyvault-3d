@@ -2,6 +2,10 @@
 
 # PolyVault 3D — Feuille de route
 
+## v2.3 — Publiée (Terminée)
+- [x] **Pont Réseau Bambu Lab LAN (MQTT TLS + FTPS Implicite)** : télémétrie directe et envoi `.3mf`/`.gcode` vers Bambu Lab X1C & H2D/X2D aux côtés de Klipper/Moonraker.
+- [x] **Éditeur de Code CAO Paramétrique en Direct** : édition intégrée des scripts OpenCASCADE `.pycad` et OpenSCAD `.scad` avec aperçu 3D B-Rep en direct (`Ctrl+Entrée`) et sauvegarde atomique (`Ctrl+S`).
+
 ## v2.2 — Publiée (Terminée)
 - [x] **Studio de Compression Draco (Convergence `DracoConv`)** : encodage Draco vérifié, remplacement SQLite en place préservant les métadonnées utilisateur, comparaison 3D Avant/Après et menu contextuel Explorateur Windows (`HKCU`).
 - [x] **Cycle de vie Windows Natif & Packaging Autonome** : icône System Tray Win32, arrêt propre, DLL C++ x64 native `IThumbnailProvider` pour l'Explorateur Windows, et installeur `PyInstaller` + `Inno Setup 6`.

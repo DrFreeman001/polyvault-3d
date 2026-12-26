@@ -32,6 +32,10 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.3
+- **Bambu Lab LAN Mode Bridge (X1C & H2D / X2D)**: Pure-Python TLS MQTT (`8883`) live telemetry (single & dual-nozzle temperatures, bed/chamber temps, progress `%`) and Implicit FTPS (`990`) `.3mf`/`.gcode` upload alongside Klipper / Moonraker (`Voron 2.4 R2`, `RatRig V-Core 4.1`).
+- **Live Parametric CAD Code Editor (`.pycad` / `.scad`)**: Edit OpenCASCADE Python & OpenSCAD scripts directly inside the 3D Studio with instant unsaved B-Rep 3D preview (`Ctrl+Enter`), inline error diagnostics, and atomic disk save (`Ctrl+S`).
+
 ### What's New in v2.2
 - **Draco Compression Studio (`DracoConv` Engine)**: Verified bit-exact or mm-tolerance batch `.drc` compression, slicer topology protection (`keep_topology`), in-place SQLite replacement preserving favorites/notes/tags/collections, and 1-click **Before/After 3D Comparison**.
 - **Native Windows Desktop Lifecycle & Explorer Integration**: Pure Win32 System Tray icon (`Ouvrir / Scanner / Quitter`), clean shutdown lifecycle, HKCU Windows Explorer right-click menu (`--open-path` / `--compress-draco`), **native x64 C++ `IThumbnailProvider` DLL** for 3D thumbnails in Windows Explorer, and standalone `PyInstaller` + `Inno Setup 6` Windows installer (`tools/build_installer.ps1`).

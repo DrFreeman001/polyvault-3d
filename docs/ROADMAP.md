@@ -2,6 +2,10 @@
 
 # PolyVault 3D — Roadmap
 
+## v2.3 — Released (Completed)
+- [x] **Bambu Lab LAN Bridge (MQTT TLS + Implicit FTPS)**: Direct LAN telemetry and `.3mf`/`.gcode` upload for Bambu Lab X1C & H2D/X2D alongside Klipper/Moonraker.
+- [x] **Live Parametric CAD Script Editor**: In-studio source editor for OpenCASCADE `.pycad` and OpenSCAD `.scad` with unsaved live B-Rep preview (`Ctrl+Enter`) and atomic disk save (`Ctrl+S`).
+
 ## v2.2 — Released (Completed)
 - [x] **Draco Compression Studio (`DracoConv` Convergence)**: Headless verified Draco encoding, in-place SQLite replacement preserving user metadata, Before/After 3D comparison, and Windows Explorer context menu (`HKCU`).
 - [x] **Native Windows Lifecycle & Packaging**: Pure Win32 System Tray icon, clean shutdown API, native x64 C++ Explorer `IThumbnailProvider` DLL, and standalone `PyInstaller` + `Inno Setup 6` Windows installer.

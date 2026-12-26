@@ -34,15 +34,15 @@ from backend.organizer import (
     preview_physical_organize,
     undo_physical_organize,
 )
-from backend.parametric import evaluate_parametric_file
+from backend.parametric import MAX_PARAMETRIC_SOURCE_BYTES, evaluate_parametric_file
 from backend.parsers import ParsedModel, _finalize_scene_metrics, export_preview_cache, parse_3d_file
 from backend.printer_bridge import (
     delete_network_printer,
     get_network_printer,
     list_network_printers,
-    probe_moonraker_printer,
+    probe_network_printer,
     save_network_printer,
-    upload_gcode_to_moonraker,
+    upload_to_network_printer,
 )
 from backend.printers import list_printer_presets
 from backend.scanner import (
@@ -487,6 +487,34 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_bytes(ppath.read_bytes(), "application/json; charset=utf-8")
             else:
                 self._send_json({"error": "Nuage de points indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "parametric-source":
+            if model["ext"].lower() not in (".scad", ".pycad"):
+                self._send_json({"error": "Ce modèle n'est pas un script CAO paramétrique"}, HTTPStatus.BAD_REQUEST)
+                return
+            editable = not is_virtual_archive_path(model["path"])
+            try:
+                with materialize_model_path(model["path"]) as src:
+                    if not src.is_file():
+                        self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
+                        return
+                    raw_bytes = src.read_bytes()[: MAX_PARAMETRIC_SOURCE_BYTES + 1]
+                    if len(raw_bytes) > MAX_PARAMETRIC_SOURCE_BYTES:
+                        self._send_json(
+                            {"error": f"Script trop volumineux (> {MAX_PARAMETRIC_SOURCE_BYTES // 1024} Ko)"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    src_text = raw_bytes.decode("utf-8", errors="replace")
+                self._send_json({
+                    "model_id": model_id,
+                    "filename": model["filename"],
+                    "ext": model["ext"],
+                    "editable": editable,
+                    "source_code": src_text,
+                    "parameters": model.get("extra_meta", {}).get("parameters", []),
+                })
+            except (OSError, ValueError) as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         elif sub == "print-audit":
             try:
                 audit = audit_mesh_printability(model["path"])
@@ -613,8 +641,35 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 else:
                     overrides = {}
 
+                source_code = body.get("source_code")
+                save_to_disk = bool(body.get("save_to_disk", False))
+                if source_code is not None and not isinstance(source_code, str):
+                    self._send_json({"error": "source_code doit être une chaîne UTF-8"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if save_to_disk:
+                    if is_virtual_archive_path(m["path"]):
+                        self._send_json(
+                            {"error": "Refus de sécurité : enregistrement impossible dans une archive"},
+                            HTTPStatus.FORBIDDEN,
+                        )
+                        return
+                    if not isinstance(source_code, str) or not source_code.strip():
+                        self._send_json({"error": "Code source requis pour enregistrer"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if len(source_code.encode("utf-8")) > MAX_PARAMETRIC_SOURCE_BYTES:
+                        self._send_json(
+                            {"error": f"Script trop volumineux (> {MAX_PARAMETRIC_SOURCE_BYTES // 1024} Ko)"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+
                 with materialize_model_path(m["path"]) as src_path:
-                    res = evaluate_parametric_file(src_path, overrides=overrides, allow_subprocess=True)
+                    res = evaluate_parametric_file(
+                        src_path,
+                        overrides=overrides,
+                        allow_subprocess=True,
+                        source_override=source_code,
+                    )
 
                 scene = res.get("scene")
                 if not res.get("ok") or scene is None or len(scene.geometry) == 0:
@@ -650,6 +705,49 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
                 )
                 export_preview_cache(parsed_param, glb_path)
+
+                # Unsaved live draft preview: return updated preview GLB & metrics without modifying disk/DB
+                if source_code is not None and not save_to_disk:
+                    preview_model = {
+                        **m,
+                        "vertex_count": parsed_param.vertex_count,
+                        "face_count": parsed_param.face_count,
+                        "body_count": parsed_param.body_count,
+                        "is_watertight": parsed_param.is_watertight,
+                        "dim_x": parsed_param.dim_x,
+                        "dim_y": parsed_param.dim_y,
+                        "dim_z": parsed_param.dim_z,
+                        "volume_cm3": parsed_param.volume_cm3,
+                        "area_cm2": parsed_param.area_cm2,
+                        "preview_glb_path": str(glb_path),
+                        "extra_meta": extra_meta,
+                    }
+                    self._send_json({
+                        "ok": True,
+                        "saved": False,
+                        "parameters": res.get("parameters", []),
+                        "volume_cm3": parsed_param.volume_cm3,
+                        "area_cm2": parsed_param.area_cm2,
+                        "dim_x": parsed_param.dim_x,
+                        "dim_y": parsed_param.dim_y,
+                        "dim_z": parsed_param.dim_z,
+                        "model": preview_model,
+                    })
+                    return
+
+                if save_to_disk and isinstance(source_code, str):
+                    target_disk = Path(m["path"])
+                    tmp_file = target_disk.with_suffix(target_disk.suffix + f".pvtmp_{secrets.token_hex(4)}")
+                    tmp_file.write_text(source_code, encoding="utf-8")
+                    os.replace(str(tmp_file), str(target_disk))
+                    st_new = target_disk.stat()
+                    with self.server.db._lock:
+                        self.server.db._conn.execute(
+                            "UPDATE models SET size_bytes = ?, mtime_ns = ? WHERE id = ?",
+                            (int(st_new.st_size), int(st_new.st_mtime_ns), model_id),
+                        )
+                        self.server.db._conn.commit()
+
                 generate_model_thumbnail(parsed_param, thumb_path, size=512)
                 mv_cached = thumb_path.parent / f"{thumb_path.stem}_mv.png"
                 if mv_cached.is_file():
@@ -675,7 +773,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     preview_glb_path=str(glb_path),
                     extra_meta=parsed_param.extra_meta,
                 )
-                self._send_json({"ok": True, "model": updated_model})
+                self._send_json({"ok": True, "saved": bool(save_to_disk), "model": updated_model})
             elif path == "/api/scan/cancel":
                 self._send_json(self.server.scanner.cancel())
             elif path == "/api/models/batch":
@@ -910,7 +1008,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if not prt:
                     self._send_json({"error": "Imprimante introuvable"}, HTTPStatus.NOT_FOUND)
                     return
-                self._send_json(probe_moonraker_printer(prt))
+                self._send_json(probe_network_printer(prt))
             elif path.startswith("/api/printers/network/") and path.endswith("/upload"):
                 pid = path.split("/")[4]
                 prt = get_network_printer(self.server.data_dir / "network_printers.json", pid)
@@ -924,7 +1022,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     with materialize_model_path(m["path"]) as src:
-                        res = upload_gcode_to_moonraker(
+                        res = upload_to_network_printer(
                             prt,
                             src,
                             m["filename"],
