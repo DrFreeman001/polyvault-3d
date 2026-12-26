@@ -2,6 +2,16 @@
 
 # PolyVault 3D — Roadmap
 
+## v2.2 — Released (Completed)
+- [x] **Draco Compression Studio (`DracoConv` Convergence)**: Headless verified Draco encoding, in-place SQLite replacement preserving user metadata, Before/After 3D comparison, and Windows Explorer context menu (`HKCU`).
+- [x] **Native Windows Lifecycle & Packaging**: Pure Win32 System Tray icon, clean shutdown API, native x64 C++ Explorer `IThumbnailProvider` DLL, and standalone `PyInstaller` + `Inno Setup 6` Windows installer.
+- [x] **Deep Recursive Watcher**: Depth 0–16 monitoring with Win32 subtree notifications and targeted changed-subtree rescans.
+- [x] **Zero-Extract `.7z` & `.rar` Archives**: Virtual archive indexing and single-member materialization alongside `.zip`.
+- [x] **3D Printability Doctor & 1-Click Repair**: Manifold/open-edge/overhang audit and 1-click mesh repair (`trimesh` + `manifold3d`).
+- [x] **Klipper / Moonraker Network Bridge**: Live status/temperature probe and safe multipart `.gcode`/`.bgcode` upload (`Voron 2.4 R2`, `RatRig V-Core 4.1`).
+- [x] **Smart Physical Organizer with Rollback**: Mandatory `Dry-Run` token, atomic move, in-place SQLite relocation, and 1-click Undo journal.
+- [x] **Background AI Vision Queue**: Rate-limited cancellable batch classification respecting locked themes.
+
 ## v2.0 — Released (Completed)
 
 ### T1 — Parametric CAD Script Integration & Real 3D Model Rendering

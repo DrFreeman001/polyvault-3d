@@ -2506,23 +2506,123 @@ function bindEvents() {
   document.getElementById("btn-organize-close").addEventListener("click", () => {
     document.getElementById("organize-modal").hidden = true;
   });
+  let orgPreviewToken = "";
+  const orgModeSel = document.getElementById("org-mode-select");
+  const orgPatternWrap = document.getElementById("org-pattern-wrap");
+  const orgExecBtn = document.getElementById("btn-org-execute");
+  const orgHistWrap = document.getElementById("org-history-wrap");
+
+  async function refreshOrganizerHistory() {
+    const histList = document.getElementById("org-history-list");
+    if (!histList) return;
+    try {
+      const res = await api.organizerHistory();
+      const batches = res.batches || [];
+      if (!batches.length) {
+        histList.innerHTML = "";
+        return;
+      }
+      histList.innerHTML = batches
+        .map((b) => {
+          const undone = b.status === "undone";
+          return `<div class="rule-row">
+            <span><strong>${escapeHtml(b.created_at)}</strong> · ${b.moved_count} · <span class="mono-path">${escapeHtml(b.target_root)}</span></span>
+            ${
+              undone
+                ? `<span class="muted">${escapeHtml(t("org_undone_badge"))}</span>`
+                : `<button class="btn-secondary btn-org-undo" data-batch-id="${escapeHtml(b.batch_id)}">${escapeHtml(t("org_undo_btn"))}</button>`
+            }
+          </div>`;
+        })
+        .join("");
+      histList.querySelectorAll(".btn-org-undo").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            const u = await api.organizerUndo(btn.dataset.batchId);
+            showToast(t("toast_undo_ok", { n: u.restored_count }));
+            refreshOrganizerHistory();
+            refreshCurrentView();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  function syncOrganizerModeUI() {
+    const isMove = orgModeSel && orgModeSel.value === "move";
+    if (orgPatternWrap) orgPatternWrap.hidden = !isMove;
+    if (orgHistWrap) orgHistWrap.hidden = !isMove;
+    if (orgExecBtn) {
+      orgExecBtn.textContent = isMove ? t("org_execute_move") : t("org_execute");
+      orgExecBtn.disabled = true;
+    }
+    orgPreviewToken = "";
+    if (isMove) refreshOrganizerHistory();
+  }
+  orgModeSel?.addEventListener("change", syncOrganizerModeUI);
+
   document.getElementById("btn-org-preview").addEventListener("click", async () => {
     const target = document.getElementById("org-target-path").value.trim();
     if (!target) return;
-    const res = await api.organizeExport({ model_ids: [...state.selectedIds], target_root: target, dry_run: true });
-    document.getElementById("org-preview-list").innerHTML =
-      `<div class="muted" style="margin-bottom:6px;">${res.total_files} · ${formatBytes(res.total_bytes)}</div>` +
-      res.items
-        .map((it) => `<div class="rule-row"><span class="mono-path">${escapeHtml(it.dest_path)}</span></div>`)
-        .join("");
-    document.getElementById("btn-org-execute").disabled = res.total_files === 0;
+    const isMove = orgModeSel && orgModeSel.value === "move";
+    try {
+      if (isMove) {
+        const pattern = document.getElementById("org-pattern-select")?.value || "{project}/{theme}/{filename}";
+        const res = await api.organizerPreview({
+          model_ids: [...state.selectedIds],
+          target_root: target,
+          pattern,
+        });
+        orgPreviewToken = res.preview_token || "";
+        document.getElementById("org-preview-list").innerHTML =
+          `<div class="muted" style="margin-bottom:6px;">${res.planned_count} / ${res.skipped_count} skipped</div>` +
+          (res.moves || [])
+            .map((it) => `<div class="rule-row"><span class="mono-path">${escapeHtml(it.old_path)} → ${escapeHtml(it.new_path)}</span></div>`)
+            .join("");
+        orgExecBtn.disabled = res.planned_count === 0;
+      } else {
+        const res = await api.organizeExport({ model_ids: [...state.selectedIds], target_root: target, dry_run: true });
+        document.getElementById("org-preview-list").innerHTML =
+          `<div class="muted" style="margin-bottom:6px;">${res.total_files} · ${formatBytes(res.total_bytes)}</div>` +
+          res.items
+            .map((it) => `<div class="rule-row"><span class="mono-path">${escapeHtml(it.dest_path)}</span></div>`)
+            .join("");
+        orgExecBtn.disabled = res.total_files === 0;
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
   });
   document.getElementById("btn-org-execute").addEventListener("click", async () => {
     const target = document.getElementById("org-target-path").value.trim();
     if (!target) return;
-    const res = await api.organizeExport({ model_ids: [...state.selectedIds], target_root: target, dry_run: false });
-    showToast(t("toast_copied", { n: res.copied_count, dest: res.target_root }));
-    document.getElementById("organize-modal").hidden = true;
+    const isMove = orgModeSel && orgModeSel.value === "move";
+    try {
+      if (isMove) {
+        const pattern = document.getElementById("org-pattern-select")?.value || "{project}/{theme}/{filename}";
+        const res = await api.organizerExecute({
+          model_ids: [...state.selectedIds],
+          target_root: target,
+          pattern,
+          preview_token: orgPreviewToken,
+        });
+        showToast(t("toast_moved_phys", { n: res.moved_count }));
+        orgPreviewToken = "";
+        orgExecBtn.disabled = true;
+        refreshOrganizerHistory();
+        refreshCurrentView();
+      } else {
+        const res = await api.organizeExport({ model_ids: [...state.selectedIds], target_root: target, dry_run: false });
+        showToast(t("toast_copied", { n: res.copied_count, dest: res.target_root }));
+        document.getElementById("organize-modal").hidden = true;
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -2549,6 +2649,8 @@ function bindEvents() {
       document.getElementById("smart-view-modal").hidden = true;
       document.getElementById("ai-modal").hidden = true;
       document.getElementById("draco-modal").hidden = true;
+      const prtModal = document.getElementById("printers-modal");
+      if (prtModal) prtModal.hidden = true;
       closeMobileSidebar();
     } else if (state.activeModel && document.activeElement.tagName !== "INPUT" && document.activeElement.tagName !== "TEXTAREA") {
       if (e.key.toLowerCase() === "f") viewer?.setCameraPreset("fit");
@@ -2757,6 +2859,7 @@ async function openDracoModal(preferredScope = "") {
   syncDracoFormVisibility();
   refreshDracoEstimate(false);
   api.getContextMenuStatus().then(renderContextMenuStatus).catch(() => {});
+  api.getExplorerThumbsStatus().then(renderThumbProviderStatus).catch(() => {});
   api
     .dracoStatus()
     .then((st) => {
@@ -2766,6 +2869,299 @@ async function openDracoModal(preferredScope = "") {
       }
     })
     .catch(() => {});
+}
+
+function renderThumbProviderStatus(st) {
+  const btn = document.getElementById("btn-thumb-provider-toggle");
+  if (!btn) return;
+  if (!st || !st.supported) {
+    btn.hidden = true;
+    return;
+  }
+  btn.hidden = false;
+  btn.dataset.installed = st.installed ? "1" : "0";
+  btn.textContent = st.installed ? t("thumb_prov_uninstall") : t("thumb_prov_install");
+}
+
+function initV22Features() {
+  // 1. Lifecycle heartbeat + clean quit
+  const tabId = `tab_${Math.random().toString(36).slice(2, 10)}`;
+  api.lifecycleHeartbeat(tabId).catch(() => {});
+  setInterval(() => {
+    api.lifecycleHeartbeat(tabId).catch(() => {});
+  }, 10000);
+  window.addEventListener("pagehide", () => {
+    api.lifecycleClientCloseKeepalive(tabId);
+  });
+
+  document.getElementById("btn-quit-app")?.addEventListener("click", async () => {
+    if (!window.confirm(t("quit_confirm_prompt"))) return;
+    try {
+      showToast(t("toast_quit_confirm"));
+      await api.lifecycleShutdown();
+      setTimeout(() => window.close(), 350);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // 2. Explorer Thumbnail Provider toggle
+  document.getElementById("btn-thumb-provider-toggle")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-thumb-provider-toggle");
+    const action = btn.dataset.installed === "1" ? "uninstall" : "install";
+    try {
+      const st = await api.setExplorerThumbs(action);
+      renderThumbProviderStatus(st);
+      showToast(t(st.installed ? "toast_thumb_prov_installed" : "toast_thumb_prov_uninstalled"));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // 3. Printability Doctor & 1-Click Mesh Repair
+  function renderAuditBox(audit, extraHtml = "") {
+    const box = document.getElementById("inspector-print-audit-box");
+    if (!box || !audit) return;
+    const statusKey =
+      audit.status === "ready"
+        ? "doctor_ready"
+        : audit.status === "warning"
+          ? "doctor_warning"
+          : "doctor_needs_repair";
+    box.hidden = false;
+    box.innerHTML =
+      `<div><strong>${escapeHtml(t(statusKey))}</strong> · ${escapeHtml(t("doctor_score", { score: audit.score }))}</div>` +
+      `<div class="muted" style="font-size:11.5px;margin-top:4px;">` +
+      `${escapeHtml(t("doctor_open_edges", { n: audit.open_edges_count }))} · ` +
+      `${escapeHtml(t("doctor_non_manifold", { n: audit.non_manifold_edges_count }))} · ` +
+      `${escapeHtml(t("doctor_overhangs", { pct: audit.overhang_45_percent }))}` +
+      `</div>` +
+      extraHtml;
+  }
+
+  document.getElementById("btn-insp-print-audit")?.addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    try {
+      const res = await api.getPrintAudit(state.activeModel.id);
+      renderAuditBox(res.audit);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById("btn-insp-mesh-repair")?.addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    const origId = state.activeModel.id;
+    try {
+      const res = await api.repairModelMesh(origId, ".stl");
+      const cmpHtml = res.new_model_id
+        ? `<div style="margin-top:6px;"><button id="btn-audit-compare-repaired" class="btn-secondary">${escapeHtml(t("draco_compare_btn"))}</button></div>`
+        : "";
+      renderAuditBox(res.after, cmpHtml);
+      showToast(
+        t("doctor_repaired_ok", {
+          name: res.new_model?.filename || "repaired.stl",
+          before: res.before?.score ?? "?",
+          after: res.after?.score ?? "?",
+        }),
+      );
+      document.getElementById("btn-audit-compare-repaired")?.addEventListener("click", () => {
+        closeViewer();
+        openCompareModal(origId, res.new_model_id);
+      });
+      refreshCurrentView();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // 4. Klipper / Moonraker Network Printers Modal
+  let moonrakerTargetModelId = null;
+
+  async function renderNetworkPrintersModal() {
+    const tplWrap = document.getElementById("net-printer-templates");
+    const listWrap = document.getElementById("net-printers-list");
+    if (!tplWrap || !listWrap) return;
+    try {
+      const data = await api.getNetworkPrinters();
+      const templates = data.templates || [];
+      const printers = data.printers || [];
+      tplWrap.innerHTML = templates
+        .map(
+          (tp) =>
+            `<button class="btn-secondary btn-net-tpl" data-name="${escapeHtml(tp.name)}" data-url="${escapeHtml(tp.base_url)}" data-plate="${escapeHtml(tp.plate_mm)}">+ ${escapeHtml(tp.name)}</button>`,
+        )
+        .join("");
+      tplWrap.querySelectorAll(".btn-net-tpl").forEach((b) => {
+        b.addEventListener("click", () => {
+          document.getElementById("prt-name-input").value = b.dataset.name || "";
+          document.getElementById("prt-url-input").value = b.dataset.url || "";
+        });
+      });
+
+      if (!printers.length) {
+        listWrap.innerHTML = `<div class="muted">${escapeHtml(t("net_prt_empty"))}</div>`;
+        return;
+      }
+
+      listWrap.innerHTML = printers
+        .map(
+          (p) => `<div class="rule-row" data-pid="${escapeHtml(p.id)}">
+            <div>
+              <strong>${escapeHtml(p.name)}</strong>
+              <div class="muted mono-path" style="font-size:11.5px;">${escapeHtml(p.base_url)}</div>
+              <div class="muted prt-live-status" style="font-size:11.5px;"></div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn-secondary btn-prt-probe" data-pid="${escapeHtml(p.id)}">${escapeHtml(t("net_prt_probe"))}</button>
+              ${
+                moonrakerTargetModelId
+                  ? `<button class="btn-primary btn-prt-send" data-pid="${escapeHtml(p.id)}">${escapeHtml(t("net_prt_send"))}</button>`
+                  : ""
+              }
+              <button class="btn-danger-sm btn-prt-del" data-pid="${escapeHtml(p.id)}">${escapeHtml(t("net_prt_delete"))}</button>
+            </div>
+          </div>`,
+        )
+        .join("");
+
+      listWrap.querySelectorAll(".btn-prt-probe").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const row = b.closest(".rule-row");
+          const statusEl = row?.querySelector(".prt-live-status");
+          try {
+            const st = await api.probeNetworkPrinter(b.dataset.pid);
+            if (statusEl) {
+              statusEl.textContent = st.online
+                ? t("net_prt_online", {
+                    state: st.state || "ready",
+                    ext: st.extruder_temp ?? "—",
+                    bed: st.bed_temp ?? "—",
+                  })
+                : `${t("net_prt_offline")}: ${st.error || ""}`;
+            }
+          } catch (err) {
+            if (statusEl) statusEl.textContent = err.message;
+          }
+        });
+      });
+
+      listWrap.querySelectorAll(".btn-prt-send").forEach((b) => {
+        b.addEventListener("click", async () => {
+          if (!moonrakerTargetModelId) return;
+          try {
+            const up = await api.uploadToMoonraker(b.dataset.pid, moonrakerTargetModelId, false);
+            showToast(t("toast_prt_uploaded", { file: up.filename, printer: up.printer_name }));
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      });
+
+      listWrap.querySelectorAll(".btn-prt-del").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await api.deleteNetworkPrinter(b.dataset.pid);
+          renderNetworkPrintersModal();
+        });
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function openNetworkPrintersModal(modelId = null) {
+    moonrakerTargetModelId = modelId;
+    document.getElementById("printers-modal").hidden = false;
+    renderNetworkPrintersModal();
+  }
+
+  document.getElementById("btn-open-printers")?.addEventListener("click", () => openNetworkPrintersModal(null));
+  document.getElementById("btn-viewer-moonraker")?.addEventListener("click", () => {
+    openNetworkPrintersModal(state.activeModel ? state.activeModel.id : null);
+  });
+  document.getElementById("btn-printers-close")?.addEventListener("click", () => {
+    document.getElementById("printers-modal").hidden = true;
+  });
+  document.getElementById("btn-prt-save")?.addEventListener("click", async () => {
+    const name = document.getElementById("prt-name-input").value.trim();
+    const baseUrl = document.getElementById("prt-url-input").value.trim();
+    const apiKey = document.getElementById("prt-apikey-input").value.trim();
+    if (!name || !baseUrl) return;
+    try {
+      await api.saveNetworkPrinter({ name, base_url: baseUrl, api_key: apiKey });
+      document.getElementById("prt-apikey-input").value = "";
+      showToast(t("toast_prt_saved"));
+      renderNetworkPrintersModal();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // 5. Background AI Vision Batch Queue
+  let aiPollTimer = null;
+  function renderAiBatchStatus(st) {
+    const box = document.getElementById("ai-batch-progress-box");
+    const cancelBtn = document.getElementById("btn-ai-batch-cancel");
+    const lbl = document.getElementById("ai-batch-status-label");
+    const fill = document.getElementById("ai-batch-progress-fill");
+    const tel = document.getElementById("ai-batch-telemetry");
+    if (!box || !st) return;
+    if (st.status === "idle" && !st.total) return;
+    box.hidden = false;
+    const running = st.status === "running" || st.status === "cancelling";
+    if (cancelBtn) cancelBtn.hidden = !running;
+    const pct = st.total > 0 ? Math.round((st.processed / st.total) * 100) : 100;
+    if (fill) fill.style.width = `${pct}%`;
+    if (lbl) {
+      lbl.textContent = running
+        ? t("ai_queue_running", { done: st.processed, total: st.total })
+        : t("ai_queue_done", { updated: st.updated, errors: st.errors });
+    }
+    if (tel) tel.textContent = st.current_file ? `${st.provider} · ${st.current_file}` : `${st.provider} · ${st.status}`;
+  }
+
+  function pollAiBatchStatus() {
+    clearTimeout(aiPollTimer);
+    aiPollTimer = setTimeout(async () => {
+      try {
+        const st = await api.aiBatchStatus();
+        renderAiBatchStatus(st);
+        if (st.status === "running" || st.status === "cancelling") {
+          pollAiBatchStatus();
+        } else {
+          refreshCurrentView();
+        }
+      } catch {
+        // ignore
+      }
+    }, 600);
+  }
+
+  document.getElementById("btn-ai-batch-start")?.addEventListener("click", async () => {
+    const scope = document.getElementById("ai-batch-scope")?.value || "unclassified";
+    const delaySec = Number(document.getElementById("ai-batch-delay")?.value || 0.5);
+    try {
+      const st = await api.aiBatchStart({
+        scope,
+        model_ids: [...state.selectedIds],
+        delay_sec: delaySec,
+        apply: true,
+      });
+      renderAiBatchStatus(st);
+      if (st.status === "running") pollAiBatchStatus();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById("btn-ai-batch-cancel")?.addEventListener("click", async () => {
+    try {
+      const st = await api.aiBatchCancel();
+      renderAiBatchStatus(st);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 }
 
 function handleCliHashRoutes() {
@@ -2787,6 +3183,7 @@ function handleCliHashRoutes() {
 
 loadPersistedState();
 bindEvents();
+initV22Features();
 api.getPrinters()
   .then((p) => {
     state.printers = p;

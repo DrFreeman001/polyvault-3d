@@ -8,13 +8,15 @@ import json
 import os
 import secrets
 import subprocess
+import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from backend.ai_classifier import classify_shape_with_ai, load_ai_config, save_ai_config
+from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
 from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
@@ -25,8 +27,23 @@ from backend.integrations import (
     open_models_in_app,
     save_external_apps_config,
 )
+from backend.mesh_doctor import audit_mesh_printability, repair_model_mesh
+from backend.organizer import (
+    execute_physical_organize,
+    list_organize_journals,
+    preview_physical_organize,
+    undo_physical_organize,
+)
 from backend.parametric import evaluate_parametric_file
 from backend.parsers import ParsedModel, _finalize_scene_metrics, export_preview_cache, parse_3d_file
+from backend.printer_bridge import (
+    delete_network_printer,
+    get_network_printer,
+    list_network_printers,
+    probe_moonraker_printer,
+    save_network_printer,
+    upload_gcode_to_moonraker,
+)
 from backend.printers import list_printer_presets
 from backend.scanner import (
     ScanManager,
@@ -41,6 +58,11 @@ from backend.windows_context_menu import (
     get_context_menu_status,
     install_context_menu,
     uninstall_context_menu,
+)
+from backend.windows_thumbnails import (
+    get_thumbnail_provider_status,
+    install_thumbnail_provider,
+    uninstall_thumbnail_provider,
 )
 
 MIME_MAP: dict[str, str] = {
@@ -81,11 +103,16 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.frontend_dir = Path(frontend_dir)
         self.api_token: str = secrets.token_urlsafe(32)
         self.draco_manager = DracoBatchManager(self.db, self.data_dir)
+        self.ai_batch_manager = AIBatchManager(self.db, self.data_dir)
+        self.active_clients: dict[str, float] = {}
+        self.auto_exit_on_close: bool = False
+        self._lifecycle_lock = threading.Lock()
         self._session_file = self.data_dir / ".server_session.json"
         self.watcher = FolderWatchManager(
             get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
             on_folder_changed_fn=lambda folder: self.scanner.scan_folder_quick(folder),
             is_busy_fn=lambda: self.scanner.get_status().get("status") in ("scanning", "cancelling"),
+            target_subtrees=True,
         )
         super().__init__(server_address, handler_cls)
         self._write_session_file()
@@ -105,6 +132,11 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         try:
             if getattr(self, "draco_manager", None) is not None:
                 self.draco_manager.cancel()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "ai_batch_manager", None) is not None:
+                self.ai_batch_manager.cancel()
         except Exception:
             pass
         try:
@@ -314,8 +346,22 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"apps": apps})
             elif path == "/api/integrations/context-menu":
                 self._send_json(get_context_menu_status())
+            elif path == "/api/integrations/explorer-thumbnails":
+                self._send_json(get_thumbnail_provider_status())
             elif path == "/api/draco/status":
                 self._send_json(self.server.draco_manager.get_status())
+            elif path == "/api/ai/batch/status":
+                self._send_json(self.server.ai_batch_manager.get_status())
+            elif path == "/api/printers/network":
+                self._send_json(list_network_printers(self.server.data_dir / "network_printers.json", mask_secret=True))
+            elif path == "/api/organizer/history":
+                self._send_json({"batches": list_organize_journals(self.server.data_dir / "organize_journals")})
+            elif path == "/api/lifecycle/status":
+                now = time.monotonic()
+                with self.server._lifecycle_lock:
+                    active = sum(1 for ts in self.server.active_clients.values() if now - ts < 30.0)
+                    auto_exit = bool(self.server.auto_exit_on_close)
+                self._send_json({"active_clients": active, "auto_exit_on_close": auto_exit, "pid": os.getpid()})
             elif path == "/api/models":
                 filters: dict[str, Any] = {}
                 for key in ("q", "theme", "project", "drive", "folder_prefix", "ext", "family", "tag", "sort"):
@@ -441,6 +487,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_bytes(ppath.read_bytes(), "application/json; charset=utf-8")
             else:
                 self._send_json({"error": "Nuage de points indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "print-audit":
+            try:
+                audit = audit_mesh_printability(model["path"])
+                self._send_json({"ok": True, "model_id": model_id, "audit": audit})
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
         elif sub == "raw":
             try:
                 with materialize_model_path(model["path"]) as src:
@@ -780,6 +834,170 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json(uninstall_context_menu())
                 else:
                     self._send_json(get_context_menu_status())
+            elif path == "/api/integrations/explorer-thumbnails":
+                action = str(body.get("action") or "status").strip().lower()
+                try:
+                    if action == "install":
+                        self._send_json(install_thumbnail_provider())
+                    elif action == "uninstall":
+                        self._send_json(uninstall_thumbnail_provider())
+                    else:
+                        self._send_json(get_thumbnail_provider_status())
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path == "/api/lifecycle/heartbeat":
+                tab_id = str(body.get("tab_id") or "default")[:64]
+                with self.server._lifecycle_lock:
+                    self.server.active_clients[tab_id] = time.monotonic()
+                    if "auto_exit_on_close" in body:
+                        self.server.auto_exit_on_close = bool(body.get("auto_exit_on_close"))
+                    auto_exit = bool(self.server.auto_exit_on_close)
+                    active = len(self.server.active_clients)
+                self._send_json({"ok": True, "active_clients": active, "auto_exit_on_close": auto_exit})
+            elif path == "/api/lifecycle/client-close":
+                tab_id = str(body.get("tab_id") or "default")[:64]
+                with self.server._lifecycle_lock:
+                    self.server.active_clients.pop(tab_id, None)
+                    auto_exit = bool(self.server.auto_exit_on_close)
+                if auto_exit:
+                    def _delayed_auto_shutdown() -> None:
+                        time.sleep(5.0)
+                        now = time.monotonic()
+                        with self.server._lifecycle_lock:
+                            still_alive = any(now - ts < 15.0 for ts in self.server.active_clients.values())
+                            should_exit = bool(self.server.auto_exit_on_close and not still_alive)
+                        if should_exit:
+                            self.server.shutdown()
+
+                    threading.Thread(target=_delayed_auto_shutdown, daemon=True).start()
+                self._send_json({"ok": True, "auto_exit_scheduled": auto_exit})
+            elif path == "/api/lifecycle/shutdown":
+                self._send_json({"ok": True, "status": "shutting_down"})
+                if not body.get("dry_run"):
+                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+            elif path.startswith("/api/models/") and path.endswith("/repair"):
+                model_id = int(path.split("/")[3])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                target_ext = str(body.get("target_ext") or ".stl").strip().lower()
+                try:
+                    res = repair_model_mesh(
+                        self.server.db,
+                        m,
+                        target_ext=target_ext,
+                        thumbs_dir=self.server.scanner.thumbs_dir,
+                    )
+                    self._send_json(res)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path == "/api/printers/network":
+                try:
+                    res = save_network_printer(
+                        self.server.data_dir / "network_printers.json",
+                        body,
+                        forbidden_local_port=int(self.server.server_address[1]),
+                    )
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path.startswith("/api/printers/network/") and path.endswith("/probe"):
+                pid = path.split("/")[4]
+                prt = get_network_printer(self.server.data_dir / "network_printers.json", pid)
+                if not prt:
+                    self._send_json({"error": "Imprimante introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                self._send_json(probe_moonraker_printer(prt))
+            elif path.startswith("/api/printers/network/") and path.endswith("/upload"):
+                pid = path.split("/")[4]
+                prt = get_network_printer(self.server.data_dir / "network_printers.json", pid)
+                if not prt:
+                    self._send_json({"error": "Imprimante introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                mid = int(body.get("model_id") or 0)
+                m = self.server.db.get_model(mid)
+                if not m:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                try:
+                    with materialize_model_path(m["path"]) as src:
+                        res = upload_gcode_to_moonraker(
+                            prt,
+                            src,
+                            m["filename"],
+                            start_print=bool(body.get("start_print", False)),
+                        )
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
+            elif path == "/api/organizer/preview":
+                ids = body.get("model_ids", [])
+                target_root = str(body.get("target_root") or "").strip()
+                pattern = str(body.get("pattern") or "{project}/{theme}/{filename}").strip()
+                if not target_root:
+                    self._send_json({"error": "Dossier cible requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json(
+                    preview_physical_organize(self.server.db, ids, Path(target_root), pattern=pattern)
+                )
+            elif path == "/api/organizer/execute":
+                ids = body.get("model_ids", [])
+                target_root = str(body.get("target_root") or "").strip()
+                pattern = str(body.get("pattern") or "{project}/{theme}/{filename}").strip()
+                token = str(body.get("preview_token") or "").strip()
+                if not target_root:
+                    self._send_json({"error": "Dossier cible requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = execute_physical_organize(
+                        self.server.db,
+                        ids,
+                        Path(target_root),
+                        pattern=pattern,
+                        preview_token=token,
+                        journal_dir=self.server.data_dir / "organize_journals",
+                    )
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            elif path == "/api/organizer/undo":
+                batch_id = str(body.get("batch_id") or "").strip()
+                if not batch_id:
+                    self._send_json({"error": "batch_id requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = undo_physical_organize(
+                        self.server.db,
+                        batch_id,
+                        self.server.data_dir / "organize_journals",
+                    )
+                    self._send_json(res)
+                except FileNotFoundError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            elif path == "/api/ai/batch/start":
+                try:
+                    res = self.server.ai_batch_manager.start(
+                        scope=str(body.get("scope") or "unclassified"),
+                        model_ids=body.get("model_ids"),
+                        delay_sec=body.get("delay_sec"),
+                        max_items=int(body.get("max_items") or 200),
+                        apply_theme=bool(body.get("apply", True)),
+                        sync=bool(body.get("sync", False)),
+                    )
+                    self._send_json(res)
+                except RuntimeError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            elif path == "/api/ai/batch/cancel":
+                self._send_json(self.server.ai_batch_manager.cancel())
             elif path == "/api/cli/open-path":
                 raw_target = str(body.get("path") or "").strip()
                 mode = str(body.get("mode") or "open").strip().lower()
@@ -868,6 +1086,9 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif len(parts) == 3 and parts[0] == "api" and parts[1] == "watcher" and parts[2].isdigit():
                 ok = self.server.db.delete_watched_folder(int(parts[2]))
                 self._send_json({"ok": ok})
+            elif len(parts) == 4 and parts[0] == "api" and parts[1] == "printers" and parts[2] == "network":
+                res = delete_network_printer(self.server.data_dir / "network_printers.json", parts[3])
+                self._send_json(res)
             else:
                 self._send_json({"error": "Endpoint DELETE inconnu"}, HTTPStatus.NOT_FOUND)
         except Exception:

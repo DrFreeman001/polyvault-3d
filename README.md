@@ -32,6 +32,17 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.2
+- **Draco Compression Studio (`DracoConv` Engine)**: Verified bit-exact or mm-tolerance batch `.drc` compression, slicer topology protection (`keep_topology`), in-place SQLite replacement preserving favorites/notes/tags/collections, and 1-click **Before/After 3D Comparison**.
+- **Native Windows Desktop Lifecycle & Explorer Integration**: Pure Win32 System Tray icon (`Ouvrir / Scanner / Quitter`), clean shutdown lifecycle, HKCU Windows Explorer right-click menu (`--open-path` / `--compress-draco`), **native x64 C++ `IThumbnailProvider` DLL** for 3D thumbnails in Windows Explorer, and standalone `PyInstaller` + `Inno Setup 6` Windows installer (`tools/build_installer.ps1`).
+- **Deep Recursive Folder Watcher**: Full-depth (0–16) folder monitoring with Win32 subtree notifications and targeted changed-subtree rescans for deep NAS hierarchies.
+- **Zero-Extraction `.zip`, `.7z`, and `.rar` Virtual Archives**: Browse and preview 3D models inside `.zip`, `.7z`, and `.rar` packs (`pack.7z::part.stl`) with strict path-traversal protection.
+- **3D Printability Doctor & 1-Click Mesh Repair**: Watertight/manifold check, open/non-manifold edge counts, >45° overhang ratio, and 1-click mesh repair (`trimesh` + `manifold3d`) saving a new indexed sibling model with Before/After 3D comparison.
+- **Direct Klipper / Moonraker Network Printer Bridge**: Live temperature/state probing and RFC 7578 multipart `.gcode`/`.bgcode` uploads to Voron 2.4 R2, RatRig V-Core 4.1, and any Klipper/Moonraker machine.
+- **Smart Physical File Organizer with Rollback**: Assisted physical moving on disk/NAS with template trees (`{project}/{theme}/{filename}`), mandatory `Dry-Run` token verification, in-place SQLite relocation, and 1-click **Undo Rollback Journal**.
+- **Background AI Vision Batch Queue**: Rate-limited, cancellable background AI classification for unclassified models without touching user-locked themes.
+- **Hardened Local Security & 50,000+ Model Scale**: Host/DNS-rebinding & CSRF token guard, zero scan-time script execution, and `O(page_size)` indexed SQLite pagination.
+
 ### What's New in v2.0
 - **Parametric CAD & Live Customizer (T1)**: Real OpenCASCADE 3D B-Rep rendering & live parameter editing for `.scad` (OpenSCAD) and `.pycad` / `*.cad.py` / `*.ocp.py` OpenCASCADE Python scripts with `.step`/`.stl` export.
 - **Zero-Extraction Archives & Slicer `.3mf` (T2)**: Zero-extraction `.zip` 3D archive indexing (`archive.zip::part.stl`) plus Bambu Studio, OrcaSlicer, and PrusaSlicer `.3mf` multi-plate & AMS filament color metadata.
@@ -86,8 +97,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) for guidelines
 
 ## Roadmap
 
-Planned for upcoming versions — see [docs/ROADMAP.md](docs/ROADMAP.md) ([Version française](docs/ROADMAP.fr.md)):
-- **OpenCASCADE (`OCP`, `CadQuery`, `Build123d`) & OpenSCAD (`.scad`) Script Visualization**: Inspect what parametric CAD scripts build and evaluate them in an isolated worker to render the **real resulting 3D model** directly in the WebGL2 Studio.
+See [docs/ROADMAP.md](docs/ROADMAP.md) ([Version française](docs/ROADMAP.fr.md)) for the full changelog and upcoming milestones (including the `radiology-dicom` CBCT/Medical MPR & 3D Isosurface branch).
 
 ## License
 

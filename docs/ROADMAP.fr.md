@@ -2,6 +2,16 @@
 
 # PolyVault 3D — Feuille de route
 
+## v2.2 — Publiée (Terminée)
+- [x] **Studio de Compression Draco (Convergence `DracoConv`)** : encodage Draco vérifié, remplacement SQLite en place préservant les métadonnées utilisateur, comparaison 3D Avant/Après et menu contextuel Explorateur Windows (`HKCU`).
+- [x] **Cycle de vie Windows Natif & Packaging Autonome** : icône System Tray Win32, arrêt propre, DLL C++ x64 native `IThumbnailProvider` pour l'Explorateur Windows, et installeur `PyInstaller` + `Inno Setup 6`.
+- [x] **Surveillance Temps Réel en Profondeur** : suivi récursif 0–16 niveaux avec notifications Win32 et rescan ciblé des sous-dossiers modifiés.
+- [x] **Archives Virtuelles `.7z` & `.rar` sans extraction** : indexation et matérialisation à la volée aux côtés du `.zip`.
+- [x] **Diagnostic Impression 3D & Réparation 1-clic** : audit manifold/arêtes ouvertes/surplombs et réparation géométrique (`trimesh` + `manifold3d`).
+- [x] **Pont Réseau Klipper / Moonraker** : supervision temps réel et envoi `.gcode`/`.bgcode` vers Voron 2.4 R2 et RatRig V-Core 4.1.
+- [x] **Rangement Physique Assisté avec Annulation** : jeton `Dry-Run` obligatoire, déplacement atomique, réassociation SQLite en place et journal d'annulation 1-clic.
+- [x] **File d'attente IA Vision en Arrière-Plan** : classification par lots cadencée et annulable respectant les thèmes verrouillés.
+
 ## v2.0 — Publiée (Terminée)
 
 ### T1 — Intégration des scripts CAO paramétriques & Rendu 3D réel

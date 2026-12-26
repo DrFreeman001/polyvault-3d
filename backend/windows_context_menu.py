@@ -37,6 +37,8 @@ _DRACO_KEY = "polyvault3d.draco"
 
 
 def _launcher_command(flag: str, project_root: Path | None = None) -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{Path(sys.executable).resolve()}" {flag} "%1"'
     root = project_root or Path(__file__).resolve().parent.parent
     entry = root / "polyvault.py"
     py_exe = Path(sys.executable)

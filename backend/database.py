@@ -570,6 +570,77 @@ class LibraryDatabase:
             self._invalidate_caches()
             self._conn.commit()
 
+    def get_model_by_path(self, path_str: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM models WHERE path = ?", (str(path_str),)).fetchone()
+            if not row:
+                row = self._conn.execute("SELECT id FROM models WHERE LOWER(path) = LOWER(?)", (str(path_str),)).fetchone()
+        if not row:
+            return None
+        return self.get_model(int(row["id"]))
+
+    def relocate_model_filepath(self, model_id: int, new_filepath: str) -> dict[str, Any] | None:
+        """Update a model's physical path in-place, preserving id, notes, tags, favorites, and collections."""
+        new_p = Path(new_filepath)
+        drive = new_p.drive.upper() if new_p.drive else (
+            f"\\\\{new_p.parts[0].lstrip(chr(92))}" if str(new_p).startswith("\\\\") and new_p.parts else "LOCAL"
+        )
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return None
+            self._conn.execute(
+                """
+                UPDATE models SET
+                    path=?, drive=?, filename=?, ext=?, is_missing=0, is_offline=0
+                WHERE id=?
+                """,
+                (str(new_p), drive, new_p.name, new_p.suffix.lower(), int(model_id)),
+            )
+            self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
+            self._conn.commit()
+        return self.get_model(int(model_id))
+
+    def get_models_for_ai_batch(
+        self,
+        scope: str = "unclassified",
+        model_ids: list[int] | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit or 200)))
+        with self._lock:
+            if scope == "selection":
+                ids = [int(i) for i in (model_ids or [])][:lim]
+                if not ids:
+                    return []
+                ph = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    f"SELECT id FROM models WHERE id IN ({ph}) AND is_missing = 0 AND is_offline = 0 AND theme_locked = 0",
+                    ids,
+                ).fetchall()
+            elif scope == "all_unlocked":
+                rows = self._conn.execute(
+                    "SELECT id FROM models WHERE is_missing = 0 AND is_offline = 0 AND theme_locked = 0 ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id FROM models
+                    WHERE is_missing = 0 AND is_offline = 0 AND theme_locked = 0
+                      AND (theme IN ('general', 'other', '') OR extra_meta_json NOT LIKE '%"ai_vision"%')
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            m = self.get_model(int(r["id"]))
+            if m is not None:
+                out.append(m)
+        return out
+
     def get_models_for_draco_scope(
         self,
         scope: str,

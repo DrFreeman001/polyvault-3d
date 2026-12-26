@@ -5,12 +5,15 @@ from __future__ import annotations
 import base64
 import json
 import os
+import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+from backend.archive_vfs import materialize_model_path
 from backend.classifier import BUILTIN_THEMES, THEME_MAP
-from backend.parsers import ParsedModel
+from backend.parsers import ParsedModel, parse_3d_file
 from backend.thumbnails import render_multiview_sheet_png
 
 AI_PROVIDERS: dict[str, dict[str, Any]] = {
@@ -376,3 +379,128 @@ def classify_shape_with_ai(
         "tags": [str(x)[:32] for x in parsed_json.get("tags", [])[:6]],
         "confidence": float(parsed_json.get("confidence", 0.85)),
     }
+
+
+class AIBatchManager:
+    """Rate-limited, cancellable background AI Vision batch classification queue."""
+
+    def __init__(self, db: Any, data_dir: Path) -> None:
+        self.db = db
+        self.data_dir = Path(data_dir)
+        self._lock = threading.Lock()
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "status": "idle",
+            "scope": "unclassified",
+            "provider": "free_geometry",
+            "total": 0,
+            "processed": 0,
+            "updated": 0,
+            "errors": 0,
+            "current_file": "",
+            "delay_sec": 0.5,
+            "started_at": 0.0,
+            "finished_at": 0.0,
+            "recent_results": [],
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {**self._state, "recent_results": list(self._state["recent_results"])}
+
+    def cancel(self) -> dict[str, Any]:
+        self._cancel_event.set()
+        with self._lock:
+            if self._state["status"] == "running":
+                self._state["status"] = "cancelling"
+        return self.get_status()
+
+    def start(
+        self,
+        *,
+        scope: str = "unclassified",
+        model_ids: list[int] | None = None,
+        delay_sec: float | None = None,
+        max_items: int = 200,
+        apply_theme: bool = True,
+        sync: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._state["status"] in ("running", "cancelling"):
+                raise RuntimeError("Une file de classification IA est déjà en cours")
+
+        cfg = load_ai_config(self.data_dir / "ai_config.json", mask_secret=False)
+        prov = str(cfg.get("provider") or "free_geometry")
+        default_delay = 0.02 if prov in ("free_geometry", "ollama_local") else 1.5
+        eff_delay = max(0.0, min(30.0, float(default_delay if delay_sec is None else delay_sec)))
+        targets = self.db.get_models_for_ai_batch(scope=scope, model_ids=model_ids, limit=max_items)
+
+        self._cancel_event.clear()
+        with self._lock:
+            self._state = {
+                "status": "running",
+                "scope": scope,
+                "provider": prov,
+                "total": len(targets),
+                "processed": 0,
+                "updated": 0,
+                "errors": 0,
+                "current_file": "",
+                "delay_sec": eff_delay,
+                "started_at": time.time(),
+                "finished_at": 0.0,
+                "recent_results": [],
+            }
+
+        def _worker() -> None:
+            try:
+                for idx, m in enumerate(targets):
+                    if self._cancel_event.is_set():
+                        break
+                    with self._lock:
+                        self._state["current_file"] = str(m.get("filename") or "")
+                    try:
+                        parsed = None
+                        if prov != "free_geometry":
+                            try:
+                                with materialize_model_path(m["path"]) as src:
+                                    parsed = parse_3d_file(src) if src.is_file() else None
+                            except (OSError, ValueError):
+                                parsed = None
+                        ai_res = classify_shape_with_ai(m, parsed, cfg)
+                        self.db.update_model_ai_meta(int(m["id"]), ai_res, apply_theme=apply_theme)
+                        with self._lock:
+                            self._state["processed"] += 1
+                            self._state["updated"] += 1
+                            rec = {
+                                "id": int(m["id"]),
+                                "filename": m.get("filename", ""),
+                                "theme": ai_res.get("theme", ""),
+                                "shape_fr": ai_res.get("shape_fr", ""),
+                                "shape_en": ai_res.get("shape_en", ""),
+                            }
+                            self._state["recent_results"] = (self._state["recent_results"] + [rec])[-15:]
+                    except Exception as exc:
+                        with self._lock:
+                            self._state["processed"] += 1
+                            self._state["errors"] += 1
+                            rec = {"id": int(m["id"]), "filename": m.get("filename", ""), "error": str(exc)[:140]}
+                            self._state["recent_results"] = (self._state["recent_results"] + [rec])[-15:]
+
+                    if idx + 1 < len(targets) and eff_delay > 0:
+                        if self._cancel_event.wait(eff_delay):
+                            break
+            finally:
+                with self._lock:
+                    self._state["current_file"] = ""
+                    self._state["finished_at"] = time.time()
+                    self._state["status"] = "cancelled" if self._cancel_event.is_set() else "completed"
+
+        if sync:
+            _worker()
+            return self.get_status()
+
+        self._thread = threading.Thread(target=_worker, name="PolyVaultAIBatch", daemon=True)
+        self._thread.start()
+        return self.get_status()

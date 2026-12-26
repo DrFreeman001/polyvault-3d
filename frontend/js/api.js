@@ -151,4 +151,60 @@ export const api = {
   getContextMenuStatus: () => requestJSON("/api/integrations/context-menu"),
   setContextMenu: (action, lang) =>
     requestJSON("/api/integrations/context-menu", { method: "POST", body: JSON.stringify({ action, lang }) }),
+
+  getExplorerThumbsStatus: () => requestJSON("/api/integrations/explorer-thumbnails"),
+  setExplorerThumbs: (action) =>
+    requestJSON("/api/integrations/explorer-thumbnails", { method: "POST", body: JSON.stringify({ action }) }),
+
+  getPrintAudit: (id) => requestJSON(`/api/models/${id}/print-audit`),
+  repairModelMesh: (id, targetExt = ".stl") =>
+    requestJSON(`/api/models/${id}/repair`, { method: "POST", body: JSON.stringify({ target_ext: targetExt }) }),
+
+  getNetworkPrinters: () => requestJSON("/api/printers/network"),
+  saveNetworkPrinter: (payload) =>
+    requestJSON("/api/printers/network", { method: "POST", body: JSON.stringify(payload) }),
+  deleteNetworkPrinter: (id) => requestJSON(`/api/printers/network/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  probeNetworkPrinter: (id) =>
+    requestJSON(`/api/printers/network/${encodeURIComponent(id)}/probe`, { method: "POST", body: JSON.stringify({}) }),
+  uploadToMoonraker: (printerId, modelId, startPrint = false) =>
+    requestJSON(`/api/printers/network/${encodeURIComponent(printerId)}/upload`, {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, start_print: Boolean(startPrint) }),
+    }),
+
+  organizerPreview: (payload) =>
+    requestJSON("/api/organizer/preview", { method: "POST", body: JSON.stringify(payload) }),
+  organizerExecute: (payload) =>
+    requestJSON("/api/organizer/execute", { method: "POST", body: JSON.stringify(payload) }),
+  organizerHistory: () => requestJSON("/api/organizer/history"),
+  organizerUndo: (batchId) =>
+    requestJSON("/api/organizer/undo", { method: "POST", body: JSON.stringify({ batch_id: batchId }) }),
+
+  aiBatchStart: (payload) => requestJSON("/api/ai/batch/start", { method: "POST", body: JSON.stringify(payload) }),
+  aiBatchStatus: () => requestJSON("/api/ai/batch/status"),
+  aiBatchCancel: () => requestJSON("/api/ai/batch/cancel", { method: "POST", body: JSON.stringify({}) }),
+
+  lifecycleHeartbeat: (tabId, autoExit) =>
+    requestJSON("/api/lifecycle/heartbeat", {
+      method: "POST",
+      body: JSON.stringify(autoExit === undefined ? { tab_id: tabId } : { tab_id: tabId, auto_exit_on_close: Boolean(autoExit) }),
+    }),
+  lifecycleShutdown: () =>
+    requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
+  lifecycleClientCloseKeepalive: (tabId) => {
+    const token = getApiToken();
+    try {
+      fetch("/api/lifecycle/client-close", {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "X-PolyVault-Token": token } : {}),
+        },
+        body: JSON.stringify({ tab_id: tabId }),
+      });
+    } catch {
+      // ignore during page teardown
+    }
+  },
 };

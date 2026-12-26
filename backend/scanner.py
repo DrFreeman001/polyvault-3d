@@ -19,8 +19,9 @@ from typing import Any
 import psutil
 
 from backend.archive_vfs import (
+    is_supported_archive_name,
     is_virtual_archive_path,
-    list_zip_3d_entries,
+    list_archive_3d_entries,
     materialize_model_path,
     split_archive_path,
     virtual_display_filename,
@@ -269,7 +270,7 @@ def browse_directory(path_str: str | None) -> dict[str, Any]:
                             "accessible": True,
                         })
                     elif entry.is_file(follow_symlinks=False):
-                        if resolve_3d_extension(entry.name) or entry.name.lower().endswith(".zip"):
+                        if resolve_3d_extension(entry.name) or is_supported_archive_name(entry.name):
                             direct_3d += 1
                 except OSError:
                     continue
@@ -517,12 +518,12 @@ class ScanManager:
                             elif entry.is_file(follow_symlinks=False):
                                 f_cnt += 1
                                 low_name = entry.name.lower()
-                                if low_name.endswith(".zip"):
+                                if is_supported_archive_name(low_name):
                                     st = entry.stat(follow_symlinks=False)
                                     if int(st.st_size) <= 0 or _is_cloud_placeholder(st):
                                         continue
                                     zip_mtime_ns = int(st.st_mtime_ns)
-                                    for member, u_size in list_zip_3d_entries(Path(entry.path), SUPPORTED_EXTENSIONS):
+                                    for member, u_size in list_archive_3d_entries(Path(entry.path), SUPPORTED_EXTENSIONS):
                                         if self._cancel_event.is_set():
                                             break
                                         vpath = Path(f"{entry.path}::{member}")
