@@ -29,7 +29,7 @@ if (-not $iscc) {
 $isRadiology = Test-Path "$root\backend\dicom_engine.py"
 if ($isRadiology) {
     $outBase = "PolyVault3D-Radiology-$version-setup"
-    & $iscc /Qp "/DAppName=PolyVault 3D Radiology" "/DAppVersion=$version" "/DOutputBaseName=$outBase" "$PSScriptRoot\installer\polyvault.iss"
+    & $iscc /Qp "/DIsRadiology=1" "/DAppName=PolyVault 3D Radiology" "/DAppVersion=$version" "/DOutputBaseName=$outBase" "$PSScriptRoot\installer\polyvault.iss"
 } else {
     $outBase = "PolyVault3D-$version-setup"
     & $iscc /Qp "/DAppVersion=$version" "/DOutputBaseName=$outBase" "$PSScriptRoot\installer\polyvault.iss"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import subprocess
@@ -37,11 +38,17 @@ def get_bundle_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+def is_radiology_edition() -> bool:
+    """Return True when the Radiology & DICOM modules are bundled in this edition."""
+    return importlib.util.find_spec("backend.dicom_engine") is not None
+
+
 def get_default_data_dir(bundle_root: Path) -> Path:
-    """Return a writable data directory (LOCALAPPDATA when frozen, repo/data when running from source)."""
+    """Return a writable data directory (LOCALAPPDATA when frozen, isolated per edition)."""
     if getattr(sys, "frozen", False):
         local_app = os.environ.get("LOCALAPPDATA") or str(Path.home())
-        return Path(local_app) / "PolyVault3D" / "data"
+        app_folder = "PolyVault3D-Radiology" if is_radiology_edition() else "PolyVault3D"
+        return Path(local_app) / app_folder / "data"
     return bundle_root / "data"
 
 
@@ -135,10 +142,30 @@ def try_forward_to_running_server(data_dir: Path, target_path: Path, mode: str =
         return None
 
 
+def try_get_running_server_url(data_dir: Path) -> str | None:
+    """Return the URL of an already-running local instance sharing this data_dir, if alive."""
+    session_file = Path(data_dir) / ".server_session.json"
+    if not session_file.is_file():
+        return None
+    try:
+        sess = json.loads(session_file.read_text(encoding="utf-8"))
+        base_url = str(sess.get("url") or "").rstrip("/")
+        if not base_url:
+            return None
+        req = urllib.request.Request(f"{base_url}/api/lifecycle/status", method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            if resp.status == 200:
+                return base_url
+    except Exception:
+        return None
+    return None
+
+
 def main() -> None:
+    default_port = 8775 if is_radiology_edition() else 8765
     parser = argparse.ArgumentParser(description="PolyVault 3D — Bibliothèque 3D multi-disques")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=default_port)
     parser.add_argument("--data-dir", default="")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--no-tray", action="store_true", help="Désactive l'icône en barre système Windows")
@@ -200,8 +227,17 @@ def main() -> None:
             if not args.no_browser:
                 _open_desktop_window(forwarded_url)
             return
+    elif not args.seed_only:
+        running_url = try_get_running_server_url(data_dir)
+        if running_url:
+            if not args.no_browser:
+                _open_desktop_window(running_url)
+            return
 
-    server = create_server(args.host, args.port, data_dir=data_dir, frontend_dir=frontend_dir)
+    try:
+        server = create_server(args.host, args.port, data_dir=data_dir, frontend_dir=frontend_dir)
+    except OSError:
+        server = create_server(args.host, 0, data_dir=data_dir, frontend_dir=frontend_dir)
     if args.auto_exit_on_close:
         server.auto_exit_on_close = True
 
