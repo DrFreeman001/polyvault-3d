@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -566,6 +567,223 @@ def _unique_output_path(base_dir: Path, stem: str, suffix: str) -> Path:
     return cand
 
 
+# Minimal 3x5 vector block-stroke glyphs for Zero-PHI embossed 3D labels ([A-Z0-9-: ])
+_STROKE_FONT: dict[str, list[tuple[float, float, float, float]]] = {
+    "A": [(0, 0, 0, 0.8), (0, 0.8, 0.5, 1), (0.5, 1, 1, 0.8), (1, 0.8, 1, 0), (0, 0.45, 1, 0.45)],
+    "B": [(0, 0, 0, 1), (0, 1, 0.85, 1), (0.85, 1, 1, 0.75), (1, 0.75, 0.85, 0.5), (0, 0.5, 0.85, 0.5), (0.85, 0.5, 1, 0.25), (1, 0.25, 0.85, 0), (0, 0, 0.85, 0)],
+    "C": [(1, 0.9, 0.2, 1), (0.2, 1, 0, 0.8), (0, 0.8, 0, 0.2), (0, 0.2, 0.2, 0), (0.2, 0, 1, 0.1)],
+    "D": [(0, 0, 0, 1), (0, 1, 0.75, 1), (0.75, 1, 1, 0.75), (1, 0.75, 1, 0.25), (1, 0.25, 0.75, 0), (0, 0, 0.75, 0)],
+    "E": [(0, 0, 0, 1), (0, 1, 1, 1), (0, 0.5, 0.8, 0.5), (0, 0, 1, 0)],
+    "F": [(0, 0, 0, 1), (0, 1, 1, 1), (0, 0.5, 0.8, 0.5)],
+    "G": [(1, 0.9, 0.2, 1), (0.2, 1, 0, 0.8), (0, 0.8, 0, 0.2), (0, 0.2, 0.2, 0), (0.2, 0, 1, 0), (1, 0, 1, 0.45), (0.5, 0.45, 1, 0.45)],
+    "H": [(0, 0, 0, 1), (1, 0, 1, 1), (0, 0.5, 1, 0.5)],
+    "I": [(0.2, 1, 0.8, 1), (0.5, 0, 0.5, 1), (0.2, 0, 0.8, 0)],
+    "J": [(0.2, 1, 1, 1), (0.75, 1, 0.75, 0.2), (0.75, 0.2, 0.5, 0), (0.5, 0, 0, 0.2)],
+    "K": [(0, 0, 0, 1), (0, 0.5, 1, 1), (0, 0.5, 1, 0)],
+    "L": [(0, 1, 0, 0), (0, 0, 1, 0)],
+    "M": [(0, 0, 0, 1), (0, 1, 0.5, 0.45), (0.5, 0.45, 1, 1), (1, 1, 1, 0)],
+    "N": [(0, 0, 0, 1), (0, 1, 1, 0), (1, 0, 1, 1)],
+    "O": [(0, 0.2, 0, 0.8), (0, 0.8, 0.2, 1), (0.2, 1, 0.8, 1), (0.8, 1, 1, 0.8), (1, 0.8, 1, 0.2), (1, 0.2, 0.8, 0), (0.8, 0, 0.2, 0), (0.2, 0, 0, 0.2)],
+    "P": [(0, 0, 0, 1), (0, 1, 0.85, 1), (0.85, 1, 1, 0.75), (1, 0.75, 0.85, 0.5), (0, 0.5, 0.85, 0.5)],
+    "Q": [(0, 0.2, 0, 0.8), (0, 0.8, 0.2, 1), (0.2, 1, 0.8, 1), (0.8, 1, 1, 0.8), (1, 0.8, 1, 0.2), (1, 0.2, 0.8, 0), (0.8, 0, 0.2, 0), (0.2, 0, 0, 0.2), (0.6, 0.3, 1, 0)],
+    "R": [(0, 0, 0, 1), (0, 1, 0.85, 1), (0.85, 1, 1, 0.75), (1, 0.75, 0.85, 0.5), (0, 0.5, 0.85, 0.5), (0.5, 0.5, 1, 0)],
+    "S": [(1, 0.9, 0.2, 1), (0.2, 1, 0, 0.75), (0, 0.75, 0.2, 0.5), (0.2, 0.5, 0.8, 0.5), (0.8, 0.5, 1, 0.25), (1, 0.25, 0.8, 0), (0.8, 0, 0, 0.1)],
+    "T": [(0, 1, 1, 1), (0.5, 0, 0.5, 1)],
+    "U": [(0, 1, 0, 0.2), (0, 0.2, 0.2, 0), (0.2, 0, 0.8, 0), (0.8, 0, 1, 0.2), (1, 0.2, 1, 1)],
+    "V": [(0, 1, 0.5, 0), (0.5, 0, 1, 1)],
+    "W": [(0, 1, 0.25, 0), (0.25, 0, 0.5, 0.55), (0.5, 0.55, 0.75, 0), (0.75, 0, 1, 1)],
+    "X": [(0, 1, 1, 0), (0, 0, 1, 1)],
+    "Y": [(0, 1, 0.5, 0.5), (1, 1, 0.5, 0.5), (0.5, 0.5, 0.5, 0)],
+    "Z": [(0, 1, 1, 1), (1, 1, 0, 0), (0, 0, 1, 0)],
+    "0": [(0, 0, 0, 1), (0, 1, 1, 1), (1, 1, 1, 0), (1, 0, 0, 0), (0, 0, 1, 1)],
+    "1": [(0.2, 0.8, 0.5, 1), (0.5, 1, 0.5, 0), (0.15, 0, 0.85, 0)],
+    "2": [(0, 0.8, 0.2, 1), (0.2, 1, 0.8, 1), (0.8, 1, 1, 0.75), (1, 0.75, 0, 0), (0, 0, 1, 0)],
+    "3": [(0, 1, 1, 1), (1, 1, 1, 0), (1, 0, 0, 0), (0.2, 0.5, 1, 0.5)],
+    "4": [(0, 1, 0, 0.45), (0, 0.45, 1, 0.45), (0.8, 1, 0.8, 0)],
+    "5": [(1, 1, 0, 1), (0, 1, 0, 0.5), (0, 0.5, 0.85, 0.5), (0.85, 0.5, 1, 0.25), (1, 0.25, 0.85, 0), (0.85, 0, 0, 0)],
+    "6": [(1, 1, 0, 1), (0, 1, 0, 0), (0, 0, 1, 0), (1, 0, 1, 0.5), (1, 0.5, 0, 0.5)],
+    "7": [(0, 1, 1, 1), (1, 1, 0.35, 0)],
+    "8": [(0, 0, 0, 1), (0, 1, 1, 1), (1, 1, 1, 0), (1, 0, 0, 0), (0, 0.5, 1, 0.5)],
+    "9": [(1, 0, 1, 1), (1, 1, 0, 1), (0, 1, 0, 0.5), (0, 0.5, 1, 0.5), (0, 0, 1, 0)],
+    "-": [(0.15, 0.5, 0.85, 0.5)],
+    ":": [(0.45, 0.72, 0.55, 0.82), (0.45, 0.18, 0.55, 0.28)],
+}
+
+
+def sanitize_anon_label(label: str | None, fallback: str = "ANON") -> str:
+    """Strictly sanitize base plinth label to [A-Z0-9-], max 14 chars (Zero-PHI)."""
+    cleaned = re.sub(r"[^A-Z0-9-]", "", str(label or "").upper())[:14]
+    return cleaned or fallback
+
+
+def normalize_osteotomy_cut(osteotomy_cut: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Validate optional planar osteotomy cut config."""
+    if not osteotomy_cut or not isinstance(osteotomy_cut, dict) or not bool(osteotomy_cut.get("enabled", False)):
+        return None
+    axis = str(osteotomy_cut.get("axis") or "z").strip().lower()
+    if axis not in ("x", "y", "z"):
+        axis = "z"
+    keep_side = str(osteotomy_cut.get("keep_side") or "lower").strip().lower()
+    if keep_side not in ("lower", "upper"):
+        keep_side = "lower"
+    try:
+        pos_pct = max(5.0, min(95.0, float(osteotomy_cut.get("position_pct", 50.0))))
+    except Exception:
+        pos_pct = 50.0
+    return {"enabled": True, "axis": axis, "position_pct": round(pos_pct, 2), "keep_side": keep_side}
+
+
+def _build_osteotomy_keep_box(
+    bounds_min: tuple[float, float, float],
+    bounds_max: tuple[float, float, float],
+    cut_cfg: dict[str, Any],
+) -> manifold3d.Manifold:
+    margin = 10.0
+    lo = [bounds_min[0] - margin, bounds_min[1] - margin, bounds_min[2] - margin]
+    hi = [bounds_max[0] + margin, bounds_max[1] + margin, bounds_max[2] + margin]
+    axis_idx = {"x": 0, "y": 1, "z": 2}[cut_cfg["axis"]]
+    cut_coord = bounds_min[axis_idx] + (bounds_max[axis_idx] - bounds_min[axis_idx]) * (cut_cfg["position_pct"] / 100.0)
+    if cut_cfg["keep_side"] == "lower":
+        hi[axis_idx] = cut_coord
+    else:
+        lo[axis_idx] = cut_coord
+    size = [max(hi[i] - lo[i], 1e-3) for i in range(3)]
+    return manifold3d.Manifold.cube(size, False).translate(lo)
+
+
+def apply_osteotomy_cut_manifold(
+    mf: manifold3d.Manifold,
+    bounds_min: tuple[float, float, float],
+    bounds_max: tuple[float, float, float],
+    osteotomy_cut: dict[str, Any] | None,
+) -> manifold3d.Manifold:
+    """Perform an exact watertight manifold3d half-space planar osteotomy cut."""
+    cut_cfg = normalize_osteotomy_cut(osteotomy_cut)
+    if cut_cfg is None or mf.is_empty():
+        return mf
+    keep_box = _build_osteotomy_keep_box(bounds_min, bounds_max, cut_cfg)
+    return mf ^ keep_box
+
+
+def _build_stroke_text_manifolds(
+    text: str,
+    *,
+    origin_x: float,
+    origin_y: float,
+    z_base: float,
+    char_w: float,
+    char_h: float,
+    stroke_w: float,
+    extrude_h: float,
+) -> list[manifold3d.Manifold]:
+    parts: list[manifold3d.Manifold] = []
+    step_x = char_w * 1.38
+    cx = origin_x
+    for ch in text:
+        segs = _STROKE_FONT.get(ch)
+        if not segs:
+            cx += step_x * 0.65
+            continue
+        for x0, y0, x1, y1 in segs:
+            p0 = np.array([cx + x0 * char_w, origin_y + y0 * char_h], dtype=np.float64)
+            p1 = np.array([cx + x1 * char_w, origin_y + y1 * char_h], dtype=np.float64)
+            vec = p1 - p0
+            seg_len = float(np.linalg.norm(vec))
+            box_len = seg_len + stroke_w
+            angle_deg = float(np.degrees(np.arctan2(vec[1], vec[0]))) if seg_len > 1e-5 else 0.0
+            mid = (p0 + p1) * 0.5
+            bar = manifold3d.Manifold.cube([box_len, stroke_w, extrude_h], True)
+            if abs(angle_deg) > 1e-3:
+                bar = bar.rotate([0.0, 0.0, angle_deg])
+            bar = bar.translate([float(mid[0]), float(mid[1]), z_base + extrude_h * 0.5])
+            parts.append(bar)
+        cx += step_x
+    return parts
+
+
+def add_anon_base_plinth(
+    bone_mf: manifold3d.Manifold,
+    *,
+    anon_label: str = "ANON",
+    plinth_height_mm: float = 3.0,
+) -> tuple[manifold3d.Manifold, str]:
+    """Fuse a flat 3.0 mm beveled printable pedestal under Z_min with embossed ANON 1:1 label & 10 mm reference notch."""
+    safe_label = sanitize_anon_label(anon_label)
+    if bone_mf.is_empty():
+        return bone_mf, safe_label
+
+    x0, y0, z0, x1, y1, _ = bone_mf.bounding_box()
+    cx = 0.5 * (x0 + x1)
+    h = max(2.0, float(plinth_height_mm))
+    apron_d = 7.5
+    bevel = 0.8
+
+    # Ensure plinth is wide enough to hold the embossed label and 10 mm calibration notch comfortably
+    label_full = f"{safe_label} 1:1"
+    w = max(32.0, (x1 - x0) + 6.0)
+    d_body = max(14.0, (y1 - y0) + 4.0)
+    d_total = d_body + apron_d
+    y_front = y0 - apron_d - 2.0
+    y_back = y_front + d_total
+    cy = 0.5 * (y_front + y_back)
+
+    # Beveled pedestal: bottom slab at z0 - h, top slab embedded +0.6 mm into bone bottom for watertight fusion
+    bot_slab = manifold3d.Manifold.cube([w, d_total, 0.4], True).translate([cx, cy, z0 - h + 0.2])
+    top_slab = manifold3d.Manifold.cube([w - 2.0 * bevel, d_total - 2.0 * bevel, 0.6], True).translate(
+        [cx, cy, z0 + 0.3]
+    )
+    plinth_mf = (bot_slab + top_slab).hull()
+
+    # Recessed 10.0 mm calibration reference notch centered on the front edge of the plinth
+    notch_w = 10.0
+    notch_d = 1.4
+    notch_h = h + 1.0
+    notch_box = manifold3d.Manifold.cube([notch_w, notch_d * 2.0, notch_h], True).translate(
+        [cx, y_front, z0 - h * 0.5]
+    )
+    plinth_mf = plinth_mf - notch_box
+
+    # Embossed 3D block-stroke label ("ANON-XXXX 1:1") + 10.0 mm scale bar on front apron shelf
+    avail_w = max(16.0, w - 5.0)
+    char_count = max(len(label_full), 4)
+    char_w = min(2.0, avail_w / (char_count * 1.42))
+    char_h = char_w * 1.45
+    stroke_w = max(0.32, char_w * 0.24)
+    text_total_w = char_count * char_w * 1.38
+    text_x0 = cx - 0.5 * text_total_w
+    text_y0 = y_front + 2.2
+    emboss_z = z0 + 0.45
+
+    emboss_parts = _build_stroke_text_manifolds(
+        label_full,
+        origin_x=text_x0,
+        origin_y=text_y0,
+        z_base=emboss_z,
+        char_w=char_w,
+        char_h=char_h,
+        stroke_w=stroke_w,
+        extrude_h=0.55,
+    )
+    # 10.0 mm physical calibration bar with end ticks directly behind the notch
+    cal_y = y_front + 1.5
+    emboss_parts.append(
+        manifold3d.Manifold.cube([10.0, 0.45, 0.55], True).translate([cx, cal_y, emboss_z + 0.275])
+    )
+    emboss_parts.append(
+        manifold3d.Manifold.cube([0.45, 1.1, 0.55], True).translate([cx - 5.0, cal_y, emboss_z + 0.275])
+    )
+    emboss_parts.append(
+        manifold3d.Manifold.cube([0.45, 1.1, 0.55], True).translate([cx + 5.0, cal_y, emboss_z + 0.275])
+    )
+
+    emboss_union = _union_manifolds(emboss_parts)
+    if emboss_union is not None and not emboss_union.is_empty():
+        plinth_mf = plinth_mf + emboss_union
+
+    fused = bone_mf + plinth_mf
+    return fused, safe_label
+
+
 def build_anatomical_print_model(
     db: LibraryDatabase,
     model_record: dict[str, Any],
@@ -599,6 +817,10 @@ def build_anatomical_print_model(
     tendon_radius_mm = max(0.6, min(6.0, float(params.get("tendon_radius_mm", 1.8))))
     anchor_depth_mm = max(1.0, min(5.0, float(params.get("anchor_depth_mm", 2.2))))
     anchor_clearance_mm = max(0.0, min(0.5, float(params.get("anchor_clearance_mm", 0.15))))
+    osteotomy_cut = normalize_osteotomy_cut(params.get("osteotomy_cut"))
+    add_anon_base = bool(params.get("add_anon_base", False))
+    raw_anon_label = params.get("anon_label")
+    anon_label_used = sanitize_anon_label(raw_anon_label if raw_anon_label else series.patient_label)
 
     bones, eff_thresh = _segment_bone_components(
         vol,
@@ -628,8 +850,8 @@ def build_anatomical_print_model(
     out_dir.mkdir(parents=True, exist_ok=True)
     stem_base = f"{series.modality}_{series.patient_label}"
 
-    soft_final_tm: trimesh.Trimesh | None = None
-    bone_final_tm: trimesh.Trimesh
+    bone_final_mf: manifold3d.Manifold = all_bones_mf
+    soft_final_mf: manifold3d.Manifold | None = None
 
     if mode == "biomechanical_3mf" and len(bones) >= 2:
         soft_parts: list[manifold3d.Manifold] = []
@@ -688,16 +910,43 @@ def build_anatomical_print_model(
                 bone_final_mf = all_bones_mf
                 soft_final_mf = all_soft_mf - all_bones_mf
 
-            bone_final_tm = _manifold_to_trimesh(bone_final_mf, BONE_COLOR_RGBA)
-            soft_final_tm = _manifold_to_trimesh(soft_final_mf, SOFT_COLOR_RGBA)
-            out_path = _unique_output_path(out_dir, f"{stem_base}_biomech_PLA_TPU", ".3mf")
-            _export_dual_material_3mf(bone_final_tm, soft_final_tm, out_path)
+    # Optional exact watertight planar osteotomy cut across bone (and soft tissue when dual-material)
+    if osteotomy_cut is not None:
+        bx0, by0, bz0, bx1, by1, bz1 = bone_final_mf.bounding_box()
+        if soft_final_mf is not None and not soft_final_mf.is_empty():
+            sx0, sy0, sz0, sx1, sy1, sz1 = soft_final_mf.bounding_box()
+            bmin = (min(bx0, sx0), min(by0, sy0), min(bz0, sz0))
+            bmax = (max(bx1, sx1), max(by1, sy1), max(bz1, sz1))
         else:
-            bone_final_tm = _manifold_to_trimesh(all_bones_mf, BONE_COLOR_RGBA)
-            out_path = _unique_output_path(out_dir, f"{stem_base}_bone_printable", ".stl")
-            out_path.write_bytes(bytes(bone_final_tm.export(file_type="stl")))
+            bmin = (bx0, by0, bz0)
+            bmax = (bx1, by1, bz1)
+        bone_final_mf = apply_osteotomy_cut_manifold(bone_final_mf, bmin, bmax, osteotomy_cut)
+        if bone_final_mf.is_empty():
+            raise ValueError("La coupe d'ostéotomie a supprimé tout le volume osseux (ajustez le % ou le côté conservé)")
+        if soft_final_mf is not None:
+            soft_final_mf = apply_osteotomy_cut_manifold(soft_final_mf, bmin, bmax, osteotomy_cut)
+            if soft_final_mf.is_empty():
+                soft_final_mf = None
+
+    # Optional flat 3.0 mm beveled ANON-XXXX 1:1 base plinth with 10 mm calibration notch
+    if add_anon_base:
+        bone_final_mf, anon_label_used = add_anon_base_plinth(
+            bone_final_mf,
+            anon_label=anon_label_used,
+            plinth_height_mm=3.0,
+        )
+        if soft_final_mf is not None and not soft_final_mf.is_empty():
+            soft_final_mf = soft_final_mf - bone_final_mf
+            if soft_final_mf.is_empty():
+                soft_final_mf = None
+
+    soft_final_tm: trimesh.Trimesh | None = None
+    bone_final_tm = _manifold_to_trimesh(bone_final_mf, BONE_COLOR_RGBA)
+    if soft_final_mf is not None and not soft_final_mf.is_empty():
+        soft_final_tm = _manifold_to_trimesh(soft_final_mf, SOFT_COLOR_RGBA)
+        out_path = _unique_output_path(out_dir, f"{stem_base}_biomech_PLA_TPU", ".3mf")
+        _export_dual_material_3mf(bone_final_tm, soft_final_tm, out_path)
     else:
-        bone_final_tm = _manifold_to_trimesh(all_bones_mf, BONE_COLOR_RGBA)
         out_path = _unique_output_path(out_dir, f"{stem_base}_bone_printable", ".stl")
         out_path.write_bytes(bytes(bone_final_tm.export(file_type="stl")))
 
@@ -764,6 +1013,9 @@ def build_anatomical_print_model(
                 "tendon_count": tendon_count,
                 "anchor_count": anchor_count,
                 "dual_material": soft_final_tm is not None,
+                "osteotomy_cut": osteotomy_cut,
+                "add_anon_base": add_anon_base,
+                "anon_label": anon_label_used if add_anon_base else None,
             },
         },
     }
@@ -779,6 +1031,9 @@ def build_anatomical_print_model(
         "tendon_count": tendon_count,
         "anchor_count": anchor_count,
         "dual_material": soft_final_tm is not None,
+        "osteotomy_cut": osteotomy_cut,
+        "add_anon_base": add_anon_base,
+        "anon_label": anon_label_used if add_anon_base else None,
         "is_watertight": bool(bone_final_tm.is_watertight and (soft_final_tm is None or soft_final_tm.is_watertight)),
         "output_path": str(out_path.resolve()),
         "filename": out_path.name,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import re
 import sys
@@ -574,6 +575,162 @@ def render_single_mpr_slice_png_bytes(
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def render_volume_raycast_png(
+    file_path: Path,
+    *,
+    mode: str = "composite",
+    azimuth_deg: float = 35.0,
+    elevation_deg: float = 20.0,
+    wl: float = 300.0,
+    ww: float = 1500.0,
+    roi: dict[str, Any] | None = None,
+    suppress_metal: bool = False,
+    max_dim: int = 192,
+) -> bytes:
+    """Fast orthographic 3D volume raycaster supporting 'mip' and translucent 'composite' PNG previews (<250 ms)."""
+    series, vol = get_cached_series_from_file(Path(file_path), anonymize=True)
+    vol, _ = crop_volume_to_roi(vol, roi)
+    if suppress_metal:
+        vol = suppress_dental_metal_streaks(vol, series.spacing_mm)
+
+    out_dim = max(64, min(512, int(max_dim)))
+    mode_norm = str(mode or "composite").strip().lower()
+    if mode_norm not in ("mip", "composite"):
+        mode_norm = "composite"
+
+    nz, ny, nx = vol.shape
+    low = float(wl) - float(ww) * 0.5
+    inv_span = 1.0 / max(float(ww), 1e-4)
+
+    # Graceful fallback for single-slice 2D radiographs (.pano / .rvg)
+    if nz <= 1:
+        im2d = _apply_hu_window(vol[0, :, :], wl, ww)
+        im_fit = im2d.resize((out_dim, out_dim), Image.Resampling.BILINEAR)
+        draw = ImageDraw.Draw(im_fit)
+        draw.rectangle((0, 0, out_dim - 1, out_dim - 1), outline=(56, 189, 248))
+        buf = io.BytesIO()
+        im_fit.save(buf, format="PNG")
+        return buf.getvalue()
+
+    dz, dy, dx = (max(float(s), 1e-3) for s in series.spacing_mm)
+    work_hw = min(out_dim, 128)
+    work_d = min(out_dim, 96)
+
+    # Stride-subsample very large volumes so affine_transform stays well under 100 ms
+    sz = max(1, nz // (work_hw * 2))
+    sy = max(1, ny // (work_hw * 2))
+    sx = max(1, nx // (work_hw * 2))
+    vol_sub = np.ascontiguousarray(vol[::sz, ::sy, ::sx], dtype=np.float32)
+    dz_s, dy_s, dx_s = dz * sz, dy * sy, dx * sx
+    snz, sny, snx = vol_sub.shape
+
+    az = math.radians(float(azimuth_deg))
+    el = math.radians(float(elevation_deg))
+    cos_az, sin_az = math.cos(az), math.sin(az)
+    cos_el, sin_el = math.cos(el), math.sin(el)
+
+    # Orthonormal camera basis in physical (x, y, z) space
+    ux, uy, uz = -sin_az, cos_az, 0.0
+    vx, vy, vz = -sin_el * cos_az, -sin_el * sin_az, cos_el
+    wx, wy, wz = -cos_el * cos_az, -cos_el * sin_az, -sin_el
+
+    diag = math.sqrt((snx * dx_s) ** 2 + (sny * dy_s) ** 2 + (snz * dz_s) ** 2)
+    extent = max(diag, 1e-3)
+    step_xy = extent / max(work_hw - 1, 1)
+    step_d = extent / max(work_d - 1, 1)
+
+    mat = np.array(
+        [
+            [wz * step_d / dz_s, -vz * step_xy / dz_s, uz * step_xy / dz_s],
+            [wy * step_d / dy_s, -vy * step_xy / dy_s, uy * step_xy / dy_s],
+            [wx * step_d / dx_s, -vx * step_xy / dx_s, ux * step_xy / dx_s],
+        ],
+        dtype=np.float64,
+    )
+    center_in = np.array([(snz - 1) * 0.5, (sny - 1) * 0.5, (snx - 1) * 0.5], dtype=np.float64)
+    center_out = np.array([(work_d - 1) * 0.5, (work_hw - 1) * 0.5, (work_hw - 1) * 0.5], dtype=np.float64)
+    offset = center_in - mat @ center_out
+
+    cval = float(low - 500.0)
+    sampled = ndimage.affine_transform(
+        vol_sub,
+        matrix=mat,
+        offset=offset,
+        output_shape=(work_d, work_hw, work_hw),
+        order=1,
+        mode="constant",
+        cval=cval,
+    )
+
+    if mode_norm == "mip":
+        proj = np.max(sampled, axis=0)
+        t = np.clip((proj - low) * inv_span, 0.0, 1.0)
+        bg = np.array([10.0, 13.0, 22.0], dtype=np.float32)
+        rgb = np.empty((work_hw, work_hw, 3), dtype=np.uint8)
+        rgb[..., 0] = np.clip(bg[0] + t * (245.0 - bg[0]), 0, 255).astype(np.uint8)
+        rgb[..., 1] = np.clip(bg[1] + t * (248.0 - bg[1]), 0, 255).astype(np.uint8)
+        rgb[..., 2] = np.clip(bg[2] + np.minimum(1.0, t * 1.06) * (255.0 - bg[2]), 0, 255).astype(np.uint8)
+    else:
+        acc_r = np.zeros((work_hw, work_hw), dtype=np.float32)
+        acc_g = np.zeros((work_hw, work_hw), dtype=np.float32)
+        acc_b = np.zeros((work_hw, work_hw), dtype=np.float32)
+        trans = np.ones((work_hw, work_hw), dtype=np.float32)
+        step_scale = 96.0 / max(float(work_d), 1.0)
+
+        for k in range(work_d):
+            if float(trans.max()) < 0.015:
+                break
+            t = np.clip((sampled[k] - low) * inv_span, 0.0, 1.0)
+            active = t > 0.06
+            if not np.any(active):
+                continue
+
+            # Soft-tissue (0.06..0.44) -> translucent warm amber/coral; bone (>=0.44) -> ivory/enamel
+            soft_w = np.clip((t - 0.06) / 0.38, 0.0, 1.0)
+            bone_w = np.clip((t - 0.44) / 0.56, 0.0, 1.0)
+            alpha = np.where(
+                bone_w > 0.0,
+                0.08 + 0.52 * (bone_w ** 1.35),
+                0.055 * (soft_w ** 1.2),
+            )
+            alpha = np.clip(alpha * step_scale, 0.0, 0.92)
+            alpha = np.where(active, alpha, 0.0)
+
+            # Subtle front-to-back depth cue for 3D legibility
+            depth_shade = 1.0 - 0.28 * (k / max(work_d - 1, 1))
+            cr = (0.76 * (1.0 - bone_w) + 0.96 * bone_w) * depth_shade
+            cg = (0.39 * (1.0 - bone_w) + 0.91 * bone_w) * depth_shade
+            cb = (0.33 * (1.0 - bone_w) + 0.80 * bone_w) * depth_shade
+
+            w = trans * alpha
+            acc_r += w * cr
+            acc_g += w * cg
+            acc_b += w * cb
+            trans *= 1.0 - alpha
+
+        rgb = np.empty((work_hw, work_hw, 3), dtype=np.uint8)
+        rgb[..., 0] = np.clip(acc_r * 255.0 + trans * 10.0, 0, 255).astype(np.uint8)
+        rgb[..., 1] = np.clip(acc_g * 255.0 + trans * 13.0, 0, 255).astype(np.uint8)
+        rgb[..., 2] = np.clip(acc_b * 255.0 + trans * 22.0, 0, 255).astype(np.uint8)
+
+    im = Image.fromarray(rgb, mode="RGB")
+    if work_hw != out_dim:
+        im = im.resize((out_dim, out_dim), Image.Resampling.BILINEAR)
+
+    draw = ImageDraw.Draw(im)
+    try:
+        font = ImageFont.truetype("segoeui.ttf", 11)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.rectangle((0, 0, out_dim - 1, out_dim - 1), outline=(56, 189, 248))
+    tag = "3D MIP" if mode_norm == "mip" else "3D Composite"
+    draw.text((6, 5), f"{tag} · Az {int(round(azimuth_deg))}° El {int(round(elevation_deg))}°", fill=(56, 189, 248), font=font)
+
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
     return buf.getvalue()
 
 

@@ -3578,8 +3578,57 @@ function setupDicomInspector(m) {
     planeObj.img.src = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww, getActiveRoi());
   }
 
+  function refreshRaycast() {
+    const rcBox = document.getElementById("dicom-raycast-box");
+    const rcImg = document.getElementById("dicom-img-raycast");
+    if (!rcImg || (rcBox && rcBox.hidden)) return;
+    const mode = document.getElementById("dicom-raycast-mode")?.value || "composite";
+    const azimuth = Number(document.getElementById("dicom-raycast-azimuth")?.value ?? 35);
+    const elevation = Number(document.getElementById("dicom-raycast-elevation")?.value ?? 20);
+    const wl = Number(wlInput?.value || 300);
+    const ww = Number(wwInput?.value || 1500);
+    const suppressMetal = Boolean(document.getElementById("chk-dicom-mar")?.checked);
+    const azLbl = document.getElementById("dicom-lbl-raycast-az");
+    const elLbl = document.getElementById("dicom-lbl-raycast-el");
+    if (azLbl) azLbl.textContent = `${azimuth}°`;
+    if (elLbl) elLbl.textContent = `${elevation}°`;
+    rcImg.src = api.getDicomRaycastUrl(m.id, {
+      mode,
+      azimuth,
+      elevation,
+      wl,
+      ww,
+      suppressMetal,
+      roi: getActiveRoi(),
+    });
+  }
+
   function refreshAllSlices() {
     planes.forEach((p) => refreshSlice(p));
+    refreshRaycast();
+  }
+
+  const rcModeSel = document.getElementById("dicom-raycast-mode");
+  const rcAzSlider = document.getElementById("dicom-raycast-azimuth");
+  const rcElSlider = document.getElementById("dicom-raycast-elevation");
+  const marChk = document.getElementById("chk-dicom-mar");
+  if (rcModeSel) rcModeSel.onchange = refreshRaycast;
+  if (marChk) marChk.onchange = refreshRaycast;
+  if (rcAzSlider) {
+    rcAzSlider.oninput = () => {
+      const azLbl = document.getElementById("dicom-lbl-raycast-az");
+      if (azLbl) azLbl.textContent = `${rcAzSlider.value}°`;
+      clearTimeout(dicomRefreshTimers.raycast);
+      dicomRefreshTimers.raycast = setTimeout(refreshRaycast, 80);
+    };
+  }
+  if (rcElSlider) {
+    rcElSlider.oninput = () => {
+      const elLbl = document.getElementById("dicom-lbl-raycast-el");
+      if (elLbl) elLbl.textContent = `${rcElSlider.value}°`;
+      clearTimeout(dicomRefreshTimers.raycast);
+      dicomRefreshTimers.raycast = setTimeout(refreshRaycast, 80);
+    };
   }
 
   Object.values(roiInputs).forEach((el) => {
@@ -3640,11 +3689,45 @@ function setupDicomInspector(m) {
         printModeSel.onchange = syncPrintMode;
         syncPrintMode();
       }
+      const ostChk = document.getElementById("chk-dicom-osteotomy");
+      const ostOpts = document.getElementById("dicom-osteotomy-opts");
+      const ostPosIn = document.getElementById("dicom-osteotomy-pos");
+      const ostPosVal = document.getElementById("dicom-osteotomy-pos-val");
+      const anonBaseChk = document.getElementById("chk-dicom-anon-base");
+      const anonBaseOpts = document.getElementById("dicom-anon-base-opts");
+      const anonLabelIn = document.getElementById("dicom-anon-label");
+      if (ostChk && ostOpts) {
+        ostChk.onchange = () => {
+          ostOpts.hidden = !ostChk.checked;
+        };
+        ostOpts.hidden = !ostChk.checked;
+      }
+      if (ostPosIn && ostPosVal) {
+        ostPosIn.oninput = () => {
+          ostPosVal.textContent = String(ostPosIn.value);
+        };
+      }
+      if (anonBaseChk && anonBaseOpts) {
+        anonBaseChk.onchange = () => {
+          anonBaseOpts.hidden = !anonBaseChk.checked;
+        };
+        anonBaseOpts.hidden = !anonBaseChk.checked;
+      }
+      if (anonLabelIn && info.patient_label && !anonLabelIn.value) {
+        anonLabelIn.value = String(info.patient_label).replace(/[^A-Za-z0-9-]/g, "").toUpperCase().slice(0, 14);
+      }
+
       const buildBtn = document.getElementById("btn-dicom-build-printable");
       if (buildBtn) {
         buildBtn.onclick = async () => {
           const mode = printModeSel?.value || "bone_only";
           const threshMode = document.getElementById("dicom-thresh-mode")?.value || "hu";
+          const ostEnabled = Boolean(ostChk?.checked);
+          const addAnonBase = Boolean(anonBaseChk?.checked);
+          const anonLabel = String(anonLabelIn?.value || info.patient_label || "ANON")
+            .replace(/[^A-Za-z0-9-]/g, "")
+            .toUpperCase()
+            .slice(0, 14);
           const payload = {
             mode,
             threshold_mode: threshMode,
@@ -3659,6 +3742,16 @@ function setupDicomInspector(m) {
             max_joint_gap_mm: Number(document.getElementById("dicom-disc-gap")?.value || 8.0),
             tendon_radius_mm: Number(document.getElementById("dicom-tendon-rad")?.value || 1.8),
             anchor_clearance_mm: Number(document.getElementById("dicom-anchor-clr")?.value ?? 0.15),
+            osteotomy_cut: ostEnabled
+              ? {
+                  enabled: true,
+                  axis: document.getElementById("dicom-osteotomy-axis")?.value || "z",
+                  position_pct: Number(ostPosIn?.value || 50),
+                  keep_side: document.getElementById("dicom-osteotomy-side")?.value || "lower",
+                }
+              : null,
+            add_anon_base: addAnonBase,
+            anon_label: addAnonBase ? anonLabel : undefined,
           };
           buildBtn.disabled = true;
           if (resBox) {
@@ -3715,6 +3808,8 @@ function setupDicomInspector(m) {
 
       const dims = { axial: nz, coronal: ny, sagittal: nx };
       const is2d = nz <= 1;
+      const rcBox = document.getElementById("dicom-raycast-box");
+      if (rcBox) rcBox.hidden = is2d;
       planes.forEach((p) => {
         const card = p.img?.closest(".dicom-slice-card");
         if (card) card.hidden = is2d && p.key !== "axial";
