@@ -128,6 +128,29 @@ def _prepare_scene_triangles(
     max_tris: int = 24_000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract and stride-subsample scene triangles once for single- or multi-angle rendering."""
+    default_rgb = FAMILY_BASE_RGB.get(parsed.family, (140, 185, 240))
+    preview_tris = getattr(parsed, "preview_tris", None)
+    if (parsed.scene is None or len(parsed.scene.geometry) == 0) and preview_tris is not None and len(preview_tris) > 0:
+        tris = np.asarray(preview_tris, dtype=np.float32)
+        if tris.ndim == 3 and tris.shape[1:] == (3, 3):
+            if len(tris) > max_tris:
+                idx = np.linspace(0, len(tris) - 1, max_tris, dtype=np.int64)
+                tris = tris[idx]
+                pcols = getattr(parsed, "preview_face_rgb", None)
+                if pcols is not None and len(pcols) == len(preview_tris):
+                    fcols = np.asarray(pcols[idx], dtype=np.float32)
+                else:
+                    fcols = np.tile(np.array(default_rgb, dtype=np.float32), (len(tris), 1))
+            else:
+                pcols = getattr(parsed, "preview_face_rgb", None)
+                if pcols is not None and len(pcols) == len(tris):
+                    fcols = np.asarray(pcols, dtype=np.float32)
+                else:
+                    fcols = np.tile(np.array(default_rgb, dtype=np.float32), (len(tris), 1))
+            verts = tris.reshape(-1, 3)
+            faces = np.arange(len(verts), dtype=np.int64).reshape(-1, 3)
+            return verts, faces, fcols
+
     if parsed.scene is None or len(parsed.scene.geometry) == 0:
         return (
             np.empty((0, 3), dtype=np.float32),
@@ -135,7 +158,6 @@ def _prepare_scene_triangles(
             np.empty((0, 3), dtype=np.float32),
         )
 
-    default_rgb = FAMILY_BASE_RGB.get(parsed.family, (140, 185, 240))
     verts, faces, fcols = _extract_scene_triangles(parsed.scene, default_rgb)
     if len(faces) > max_tris:
         idx = np.linspace(0, len(faces) - 1, max_tris, dtype=np.int64)
@@ -152,72 +174,102 @@ def _render_triangles_view(
     size: int,
     yaw_deg: float = 38.0,
     pitch_deg: float = 26.0,
+    *,
+    ss_factor: float = 2.0,
 ) -> Image.Image:
-    """Rasterize pre-extracted triangles from a given yaw/pitch onto a 2x-supersampled studio backdrop."""
-    ss = size * 2
+    """Rasterize pre-extracted triangles from a given yaw/pitch onto a supersampled studio backdrop."""
+    ss = max(size, int(round(size * ss_factor)))
     bg = _get_studio_backdrop(ss)
     if len(faces) == 0:
-        return bg.resize((size, size), Image.Resampling.LANCZOS)
+        return bg.resize((size, size), Image.Resampling.BILINEAR)
 
     if len(fcols) != len(faces):
         default_rgb = FAMILY_BASE_RGB.get(family, (140, 185, 240))
         fcols = np.tile(np.array(default_rgb, dtype=np.float32), (len(faces), 1))
 
     u, v, depth = _project_iso(verts, ss, yaw_deg=yaw_deg, pitch_deg=pitch_deg)
-    tri_pts_3d = verts[faces]
+    u3 = u[faces]
+    v3 = v[faces]
+
+    # Screen-space sub-pixel triangle culling before sorting & rasterizing
+    area2 = np.abs((u3[:, 1] - u3[:, 0]) * (v3[:, 2] - v3[:, 0]) - (u3[:, 2] - u3[:, 0]) * (v3[:, 1] - v3[:, 0]))
+    keep = area2 >= 0.35
+    if np.any(keep):
+        faces_k = faces[keep]
+        fcols_k = fcols[keep]
+        u3 = u3[keep]
+        v3 = v3[keep]
+    else:
+        faces_k = faces
+        fcols_k = fcols
+
+    tri_pts_3d = verts[faces_k]
     v0 = tri_pts_3d[:, 0, :]
     e1 = tri_pts_3d[:, 1, :] - v0
     e2 = tri_pts_3d[:, 2, :] - v0
-    normals = np.cross(e1, e2)
-    norms = np.linalg.norm(normals, axis=1, keepdims=True)
-    normals = normals / np.maximum(norms, 1e-8)
+    nx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
+    ny = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
+    nz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    inv_len = 1.0 / np.maximum(np.sqrt(nx * nx + ny * ny + nz * nz), 1e-8)
+    nx *= inv_len
+    ny *= inv_len
+    nz *= inv_len
 
-    # 3-point studio lighting in world space
-    key_dir = np.array([0.52, -0.48, 0.71], dtype=np.float32)
-    fill_dir = np.array([-0.68, -0.25, 0.45], dtype=np.float32)
-    rim_dir = np.array([0.10, 0.86, 0.50], dtype=np.float32)
-    view_dir = np.array([0.55, -0.62, 0.44], dtype=np.float32)
-    view_dir /= np.linalg.norm(view_dir)
+    # 3-point studio lighting in world space (two-sided absolute-safe shading)
+    dot_key = nx * 0.52 - ny * 0.48 + nz * 0.71
+    ndotl_key = np.abs(dot_key) * 0.75 + np.maximum(0.0, dot_key) * 0.25
+    ndotl_fill = np.abs(-nx * 0.68 - ny * 0.25 + nz * 0.45)
+    ndotl_rim = np.abs(nx * 0.10 + ny * 0.86 + nz * 0.50)
 
-    # Two-sided absolute-safe lighting so open/flipped shells stay well lit
-    ndotl_key = np.maximum(0.0, np.abs(normals @ key_dir) * 0.75 + np.maximum(0.0, normals @ key_dir) * 0.25)
-    ndotl_fill = np.maximum(0.0, np.abs(normals @ fill_dir))
-    ndotl_rim = np.maximum(0.0, np.abs(normals @ rim_dir))
+    # Normalized half_vec of key_dir + view_dir
+    ndoth = np.abs(nx * 0.5831 - ny * 0.5993 + nz * 0.5485)
+    spec = np.power(ndoth, 22.0) * (0.34 * 255.0)
 
-    half_vec = key_dir + view_dir
-    half_vec /= np.linalg.norm(half_vec)
-    spec = np.power(np.maximum(0.0, np.abs(normals @ half_vec)), 22.0) * 0.34
+    intensity = np.clip(0.24 + 0.68 * ndotl_key + 0.22 * ndotl_fill + 0.16 * ndotl_rim, 0.18, 1.25)
+    shaded = np.clip(fcols_k * intensity[:, None] + spec[:, None], 0, 255).astype(np.uint8)
 
-    ambient = 0.24
-    intensity = np.clip(ambient + 0.68 * ndotl_key + 0.22 * ndotl_fill + 0.16 * ndotl_rim, 0.18, 1.25)
-    shaded = fcols * intensity[:, None] + (spec[:, None] * 255.0)
-    shaded = np.clip(shaded, 0, 255).astype(np.uint8)
-
-    tri_depth = depth[faces].mean(axis=1)
+    tri_depth = depth[faces_k].mean(axis=1)
     order = np.argsort(tri_depth)[::-1]  # back-to-front painter's sort
 
-    draw = ImageDraw.Draw(bg)
-    u_arr = u[faces[order]]
-    v_arr = v[faces[order]]
-    c_arr = shaded[order]
+    u_ord = u3[order]
+    v_ord = v3[order]
+    coords_flat = np.empty((len(order), 6), dtype=np.float32)
+    coords_flat[:, 0] = u_ord[:, 0]
+    coords_flat[:, 1] = v_ord[:, 0]
+    coords_flat[:, 2] = u_ord[:, 1]
+    coords_flat[:, 3] = v_ord[:, 1]
+    coords_flat[:, 4] = u_ord[:, 2]
+    coords_flat[:, 5] = v_ord[:, 2]
 
-    for i in range(len(order)):
-        poly = [
-            (float(u_arr[i, 0]), float(v_arr[i, 0])),
-            (float(u_arr[i, 1]), float(v_arr[i, 1])),
-            (float(u_arr[i, 2]), float(v_arr[i, 2])),
-        ]
-        col = (int(c_arr[i, 0]), int(c_arr[i, 1]), int(c_arr[i, 2]))
-        draw.polygon(poly, fill=col)
+    draw_poly = ImageDraw.Draw(bg).polygon
+    for pts6, rgb in zip(coords_flat.tolist(), shaded[order].tolist(), strict=False):
+        draw_poly(pts6, fill=tuple(rgb))
 
-    return bg.resize((size, size), Image.Resampling.LANCZOS)
+    return bg.resize((size, size), Image.Resampling.BILINEAR)
 
 
-def _render_mesh_studio(parsed: ParsedModel, size: int, yaw_deg: float = 38.0, pitch_deg: float = 26.0) -> Image.Image:
-    verts, faces, fcols = _prepare_scene_triangles(parsed)
+def _render_mesh_studio(
+    parsed: ParsedModel,
+    size: int,
+    yaw_deg: float = 38.0,
+    pitch_deg: float = 26.0,
+    *,
+    max_tris: int = 24_000,
+    ss_factor: float = 2.0,
+) -> Image.Image:
+    verts, faces, fcols = _prepare_scene_triangles(parsed, max_tris=max_tris)
     if len(faces) == 0:
         return _render_vector_card(parsed, size)
-    return _render_triangles_view(verts, faces, fcols, parsed.family, size, yaw_deg=yaw_deg, pitch_deg=pitch_deg)
+    return _render_triangles_view(
+        verts,
+        faces,
+        fcols,
+        parsed.family,
+        size,
+        yaw_deg=yaw_deg,
+        pitch_deg=pitch_deg,
+        ss_factor=ss_factor,
+    )
 
 
 def _render_point_cloud_studio(
@@ -328,6 +380,9 @@ def generate_model_thumbnail(
     out_png_path: Path,
     size: int = 512,
     prefer_embedded: bool = False,
+    *,
+    fast_save: bool = False,
+    max_tris: int = 24_000,
 ) -> Path:
     """Render and save a crisp studio PNG or WebP thumbnail for any ParsedModel."""
     out_png_path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,8 +391,14 @@ def generate_model_thumbnail(
     if prefer_embedded and parsed.embedded_thumb_png:
         img = _render_embedded_composite(parsed.embedded_thumb_png, size)
 
-    if img is None and parsed.scene is not None and len(parsed.scene.geometry) > 0:
-        img = _render_mesh_studio(parsed, size)
+    has_preview_tris = getattr(parsed, "preview_tris", None) is not None and len(parsed.preview_tris) > 0
+    if img is None and (has_preview_tris or (parsed.scene is not None and len(parsed.scene.geometry) > 0)):
+        img = _render_mesh_studio(
+            parsed,
+            size,
+            max_tris=max_tris,
+            ss_factor=1.5 if fast_save else 2.0,
+        )
     elif img is None and parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0:
         img = _render_point_cloud_studio(parsed, size)
     elif img is None and parsed.embedded_thumb_png:
@@ -347,9 +408,9 @@ def generate_model_thumbnail(
         img = _render_vector_card(parsed, size)
 
     if out_png_path.suffix.lower() == ".webp":
-        img.save(out_png_path, format="WEBP", quality=84, method=4)
+        img.save(out_png_path, format="WEBP", quality=84, method=1 if fast_save else 4)
     else:
-        img.save(out_png_path, format="PNG", optimize=True)
+        img.save(out_png_path, format="PNG", compress_level=1 if fast_save else 3)
     return out_png_path
 
 

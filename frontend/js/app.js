@@ -1593,13 +1593,15 @@ function pollScanStatus() {
       const processed = Number(st.processed_3d || 0);
       const totalToProcess = Number(st.total_to_process || 0);
       const etaStr = formatEta(st.eta_sec);
+      const mps = Number(st.models_per_sec || 0);
+      const mpsSuffix = st.phase === "indexing" && mps > 0 ? ` · ${mps.toFixed(1)} mod/s` : "";
       const etaEl = document.getElementById("scan-eta-counter");
       if (etaEl) {
         if (totalToProcess > 0) {
           etaEl.hidden = false;
-          etaEl.textContent = etaStr
+          etaEl.textContent = (etaStr
             ? t("scan_processed_eta", { processed, total: totalToProcess, eta: etaStr })
-            : t("scan_processed_only", { processed, total: totalToProcess });
+            : t("scan_processed_only", { processed, total: totalToProcess })) + mpsSuffix;
         } else {
           etaEl.hidden = true;
           etaEl.textContent = "";
