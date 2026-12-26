@@ -26,7 +26,14 @@ if (-not $iscc) {
     throw "Inno Setup 6 introuvable (winget install JRSoftware.InnoSetup --scope user)"
 }
 
-& $iscc /Qp "/DAppVersion=$version" "$PSScriptRoot\installer\polyvault.iss"
+$isRadiology = Test-Path "$root\backend\dicom_engine.py"
+if ($isRadiology) {
+    $outBase = "PolyVault3D-Radiology-$version-setup"
+    & $iscc /Qp "/DIsRadiology=1" "/DAppName=PolyVault 3D Radiology" "/DAppVersion=$version" "/DOutputBaseName=$outBase" "$PSScriptRoot\installer\polyvault.iss"
+} else {
+    $outBase = "PolyVault3D-$version-setup"
+    & $iscc /Qp "/DAppVersion=$version" "/DOutputBaseName=$outBase" "$PSScriptRoot\installer\polyvault.iss"
+}
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup a échoué (code $LASTEXITCODE)" }
 
-Get-Item "$root\dist\PolyVault3D-$version-setup.exe"
+Get-Item "$root\dist\$outBase.exe"
