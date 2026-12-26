@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import secrets
+import socket
 import subprocess
 import threading
 import time
@@ -85,7 +86,12 @@ MIME_MAP: dict[str, str] = {
 
 class PolyVaultHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(
         self,

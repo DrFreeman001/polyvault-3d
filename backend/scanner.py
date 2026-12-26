@@ -796,7 +796,7 @@ class ScanManager:
             else:
                 with materialize_model_path(path_str) as real_src:
                     parsed = parse_3d_file(real_src, cache_glb_path=glb_path)
-                    if c_hash is None and not self._cancel_event.is_set():
+                    if c_hash is None and sz <= 32 * 1024 * 1024 and not self._cancel_event.is_set():
                         c_hash = _compute_file_blake2b_full(real_src, cancel_event=self._cancel_event)
 
             if self._cancel_event.is_set():
@@ -858,13 +858,26 @@ class ScanManager:
                 in_flight: set[Future[dict[str, Any] | None]] = set()
                 batch_limit = parse_workers * 2
                 cursor = 0
+                last_progress_ts = time.monotonic()
                 while (cursor < len(to_parse) or in_flight) and not self._cancel_event.is_set():
                     while cursor < len(to_parse) and len(in_flight) < batch_limit and not self._cancel_event.is_set():
                         in_flight.add(pool.submit(_parse_and_thumb_worker, to_parse[cursor]))
                         cursor += 1
                     if not in_flight:
                         break
-                    done, in_flight = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
+                    done, in_flight = wait(in_flight, timeout=0.25, return_when=FIRST_COMPLETED)
+                    if done:
+                        last_progress_ts = time.monotonic()
+                    elif (time.monotonic() - last_progress_ts) > 30.0:
+                        # Recover from hung C-extension or unresponsive SMB file handle instead of stalling forever
+                        total_errors += len(in_flight)
+                        for hung_fut in in_flight:
+                            hung_fut.cancel()
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        pool = ThreadPoolExecutor(max_workers=parse_workers)
+                        in_flight = set()
+                        last_progress_ts = time.monotonic()
+                        continue
                     for fut in done:
                         if self._cancel_event.is_set():
                             break

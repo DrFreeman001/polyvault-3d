@@ -303,3 +303,16 @@ def test_parametric_live_code_editor_preview_and_save(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_windows_exclusive_port_prevents_hijack(tmp_path: Path) -> None:
+    """Verify a second local server cannot silently co-bind an occupied port via SO_REUSEADDR."""
+    frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
+    srv1 = create_server(host="127.0.0.1", port=0, data_dir=tmp_path / "d1", frontend_dir=frontend_dir)
+    port = srv1.server_address[1]
+    try:
+        with pytest.raises(OSError):
+            srv2 = create_server(host="127.0.0.1", port=port, data_dir=tmp_path / "d2", frontend_dir=frontend_dir)
+            srv2.server_close()
+    finally:
+        srv1.server_close()
