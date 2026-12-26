@@ -36,10 +36,21 @@ from backend.thumbnails import generate_model_thumbnail
 
 DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset({
     "$recycle.bin",
+    ".recycle.bin",
     "system volume information",
     "windows",
     "programdata",
+    "program files",
+    "program files (x86)",
+    "steamlibrary",
+    "steamapps",
+    "epic games",
+    "xboxgames",
     "node_modules",
+    "site-packages",
+    ".cargo",
+    ".rustup",
+    ".cache",
     ".git",
     ".hg",
     ".svn",
@@ -64,6 +75,8 @@ DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset({
     ".spotlight-v100",
     ".trashes",
 })
+
+UNRAID_NAS_SYSTEM_SHARES: frozenset[str] = frozenset({"appdata", "domains", "isos", "system"})
 
 CLOUD_PATH_MARKERS: tuple[str, ...] = (
     "onedrive",
@@ -843,6 +856,7 @@ class ScanManager:
             cur_str = str(cur_dir)
             if not self._wait_if_paused():
                 return sub_dirs, local_cands, local_crcs, local_new_archives, f_cnt, e_cnt, cur_str
+            is_root_dir = cur_dir == root_path
             try:
                 with os.scandir(cur_dir) as it:
                     for entry in it:
@@ -850,7 +864,10 @@ class ScanManager:
                             break
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if entry.name.lower() in excluded:
+                                low_dir = entry.name.lower()
+                                if low_dir in excluded:
+                                    continue
+                                if root_tier == "nas" and is_root_dir and low_dir in UNRAID_NAS_SYSTEM_SHARES:
                                     continue
                                 sub_dirs.append(Path(entry.path))
                             elif entry.is_file(follow_symlinks=False):

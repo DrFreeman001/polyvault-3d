@@ -1475,8 +1475,18 @@ class LibraryDatabase:
             h = self._hydrate_row(r)
             groups_map.setdefault(str(h["duplicate_group"]), []).append(h)
 
+        def _safe_is_file(path_str: str) -> bool:
+            if not path_str or "::" in path_str:
+                return False
+            try:
+                return Path(path_str).is_file()
+            except OSError:
+                return False
+
         groups = []
         total_wasted = 0
+        wasted_by_drive: dict[str, int] = {}
+        auto_quarantine_ids: list[int] = []
         for dhash, items in groups_map.items():
             if len(items) < 2:
                 continue
@@ -1515,6 +1525,14 @@ class LibraryDatabase:
             else:
                 best["keep_reason_key"] = "dup_reason_structured"
 
+            keeper_path = str(best.get("path") or "")
+            keeper_safe = not best.get("is_offline") and _safe_is_file(keeper_path)
+            for _sc, non_keeper in scored[1:]:
+                drv = str(non_keeper.get("drive") or "")
+                wasted_by_drive[drv] = wasted_by_drive.get(drv, 0) + int(non_keeper.get("size_bytes") or 0)
+                if keeper_safe and _safe_is_file(str(non_keeper.get("path") or "")):
+                    auto_quarantine_ids.append(int(non_keeper["id"]))
+
             has_cloud = any(it.get("storage_tier") == "cloud" for it in items)
             groups.append({
                 "hash": dhash,
@@ -1552,6 +1570,8 @@ class LibraryDatabase:
             "groups": groups,
             "total_groups": len(groups),
             "total_wasted_bytes": total_wasted,
+            "wasted_by_drive": wasted_by_drive,
+            "auto_quarantine_ids": auto_quarantine_ids,
             "geometric_groups": geometric_groups,
             "total_geometric_groups": len(geometric_groups),
             "strategy": strategy,
@@ -1586,6 +1606,99 @@ class LibraryDatabase:
             items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
         self.recompute_duplicates()
         return {"quarantined": moved, "items": items}
+
+    def list_quarantined_models(self) -> list[dict[str, Any]]:
+        """List models previously moved to quarantine along with on-disk availability."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, filename, path, drive, size_bytes, extra_meta_json
+                FROM models
+                WHERE is_missing = 1 AND extra_meta_json LIKE '%"quarantined_to"%'
+                ORDER BY id DESC
+                """
+            ).fetchall()
+
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                meta = json.loads(r["extra_meta_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+            q_to = str(meta.get("quarantined_to") or "")
+            if not q_to:
+                continue
+            try:
+                exists = Path(q_to).is_file()
+            except OSError:
+                exists = False
+            result.append({
+                "id": int(r["id"]),
+                "filename": str(r["filename"]),
+                "original_path": str(r["path"]),
+                "quarantined_to": q_to,
+                "drive": str(r["drive"]),
+                "size_bytes": int(r["size_bytes"] or 0),
+                "file_exists": exists,
+            })
+        return result
+
+    def restore_quarantined_models(self, model_ids: list[int]) -> dict[str, Any]:
+        """Restore quarantined models back to their original paths (or *_restored on collision)."""
+        restored = 0
+        items: list[dict[str, Any]] = []
+        for raw_mid in model_ids:
+            mid = int(raw_mid)
+            m = self.get_model(mid)
+            if not m:
+                continue
+            meta = dict(m.get("extra_meta") or {})
+            q_to = str(meta.get("quarantined_to") or "")
+            if not q_to:
+                continue
+            q_src = Path(q_to)
+            try:
+                if not q_src.is_file():
+                    continue
+            except OSError:
+                continue
+
+            target = Path(str(m["path"]))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            dest = target
+            if dest.exists():
+                dest = target.with_name(f"{target.stem}_restored{target.suffix}")
+                counter = 2
+                while dest.exists():
+                    dest = target.with_name(f"{target.stem}_restored_{counter}{target.suffix}")
+                    counter += 1
+
+            shutil.move(str(q_src), str(dest))
+            meta.pop("quarantined_to", None)
+            with self._lock:
+                self._conn.execute(
+                    """
+                    UPDATE models
+                    SET path = ?, filename = ?, is_missing = 0, extra_meta_json = ?
+                    WHERE id = ?
+                    """,
+                    (str(dest), dest.name, json.dumps(meta, ensure_ascii=False), mid),
+                )
+                self._sync_fts_row_unlocked(mid)
+                self._invalidate_caches()
+                self._conn.commit()
+            restored += 1
+            items.append({
+                "model_id": mid,
+                "from": str(q_src),
+                "to": str(dest),
+                "filename": dest.name,
+            })
+
+        self.recompute_duplicates()
+        return {"restored": restored, "items": items}
 
     def update_model_ai_meta(self, model_id: int, ai_result: dict[str, Any], apply_theme: bool = False) -> dict[str, Any] | None:
         m = self.get_model(model_id)
