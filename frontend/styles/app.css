@@ -2359,3 +2359,151 @@ html, body {
 .param-editor-actions button {
   flex: 1;
 }
+
+/* ---------- v2.5 Studio UX: Project Stacks, Smart Keeper, BOM, Ollama, Cold Draco & System Controls ---------- */
+
+.card-hover-mv.is-sprite-strip {
+  background-size: 400% 100%;
+}
+
+.model-card.stack-card {
+  position: relative;
+  box-shadow: 0 4px 0 -1px var(--bg-panel), 0 4px 0 0 var(--border-subtle), 0 8px 0 -2px var(--bg-panel), 0 8px 0 -1px var(--border-subtle);
+}
+
+.stack-count-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: linear-gradient(135deg, #6366f1, #38bdf8);
+  color: #ffffff;
+  font-weight: 700;
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  z-index: 3;
+}
+
+.fit-pill.diag {
+  background: rgba(245, 158, 11, 0.16);
+  color: #f59e0b;
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.fit-pill.dual {
+  background: rgba(168, 85, 247, 0.16);
+  color: #c084fc;
+  border: 1px solid rgba(168, 85, 247, 0.35);
+}
+
+.v25-bom-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.v25-bom-controls select {
+  flex: 1;
+}
+
+.v25-bom-controls input {
+  width: 68px;
+}
+
+.v25-dup-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.v25-drive-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.v25-drive-chip {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: var(--text-primary);
+}
+
+.v25-quarantine-panel {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.v25-quarantine-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.v25-ollama-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.v25-ollama-badge {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.v25-ollama-badge.online {
+  color: #10b981;
+}
+
+.v25-ollama-badge.offline {
+  color: var(--text-muted);
+}
+
+.v25-campaign-chip {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.v25-sys-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v25-sys-meta,
+.v25-update-badge {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 4px;
+}
+
+.v25-update-badge.has-update {
+  color: #38bdf8;
+  font-weight: 600;
+}

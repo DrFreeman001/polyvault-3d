@@ -3,21 +3,33 @@
 from __future__ import annotations
 
 import base64
+import gzip
+import hashlib
 import hmac
+import importlib
 import inspect
+import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
+import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
+from backend import __version__
+from backend import ai_classifier as _ai_classifier_mod
+from backend import draco_engine as _draco_engine_mod
+from backend import thumbnails as _thumbnails_mod
 from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
@@ -77,12 +89,117 @@ MIME_MAP: dict[str, str] = {
     ".glb": "model/gltf-binary",
     ".gltf": "model/gltf+json",
     ".png": "image/png",
+    ".webp": "image/webp",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".svg": "image/svg+xml",
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
 }
+
+
+_VALID_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+
+
+def _optional_attr(module_name: str, attr_name: str) -> Any:
+    try:
+        mod = importlib.import_module(module_name)
+    except Exception:
+        return None
+    return getattr(mod, attr_name, None)
+
+
+def _is_valid_lan_or_tailscale_host(host_only: str) -> bool:
+    cleaned = host_only.strip().lower()
+    if not cleaned:
+        return False
+    bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    try:
+        ipaddress.ip_address(bare)
+        return True
+    except ValueError:
+        pass
+    if bare.endswith(".ts.net") or bare.endswith(".local") or bare.endswith(".lan"):
+        return bool(_VALID_HOSTNAME_RE.match(bare))
+    return bool(_VALID_HOSTNAME_RE.match(bare))
+
+
+def _fallback_estimate_filament_and_cost(
+    volume_cm3: float,
+    area_cm2: float,
+    *,
+    material: str = "PLA",
+    infill_pct: float = 15.0,
+    wall_thickness_mm: float = 1.2,
+    cost_per_kg: float | None = None,
+) -> dict[str, Any]:
+    profiles = {
+        "PLA": (1.24, 22.0),
+        "PETG": (1.27, 24.0),
+        "ASA": (1.07, 29.0),
+        "TPU": (1.21, 34.0),
+        "ABS": (1.04, 23.0),
+    }
+    mat = (material or "PLA").strip().upper()
+    density, default_eur = profiles.get(mat, profiles["PLA"])
+    eur_kg = float(cost_per_kg) if cost_per_kg is not None else default_eur
+    vol = max(0.0, float(volume_cm3 or 0.0))
+    area = max(0.0, float(area_cm2 or 0.0))
+    infill = max(0.0, min(100.0, float(infill_pct or 15.0)))
+    shell_cm3 = min(vol, area * (max(0.4, float(wall_thickness_mm or 1.2)) / 10.0))
+    interior_cm3 = max(0.0, vol - shell_cm3)
+    effective_cm3 = round(shell_cm3 + interior_cm3 * (infill / 100.0), 3)
+    grams = round(effective_cm3 * density, 2)
+    meters_175mm = round(effective_cm3 / 2.40528, 2)
+    estimated_cost_eur = round((grams / 1000.0) * eur_kg, 2)
+    estimated_print_minutes = max(1, int(round(effective_cm3 * 2.4))) if effective_cm3 > 0 else 0
+    return {
+        "material": mat,
+        "infill_pct": infill,
+        "effective_cm3": effective_cm3,
+        "grams": grams,
+        "meters_175mm": meters_175mm,
+        "estimated_cost_eur": estimated_cost_eur,
+        "estimated_print_minutes": estimated_print_minutes,
+    }
+
+
+def _fallback_create_catalog_backup(db_path: Path, dest_dir: Path, *, max_keep: int = 5) -> dict[str, Any]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_gz = dest_dir / f"polyvault_backup_{ts}.db.gz"
+    models_count = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_db = Path(tmp) / "snapshot.db"
+        src = sqlite3.connect(str(db_path))
+        dst = sqlite3.connect(str(tmp_db))
+        try:
+            src.backup(dst)
+            row = dst.execute("SELECT COUNT(*) FROM models WHERE is_missing = 0").fetchone()
+            models_count = int(row[0]) if row else 0
+        finally:
+            dst.close()
+            src.close()
+        with tmp_db.open("rb") as f_in, gzip.open(out_gz, "wb", compresslevel=6) as f_out:
+            while chunk := f_in.read(65536):
+                f_out.write(chunk)
+    digest = hashlib.sha256(out_gz.read_bytes()).hexdigest()
+    created_iso = datetime.now(timezone.utc).isoformat()
+    all_snaps = sorted(dest_dir.glob("polyvault_backup_*.db.gz"), key=lambda p: p.name, reverse=True)
+    for old in all_snaps[max_keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "backup_path": str(out_gz),
+        "filename": out_gz.name,
+        "size_bytes": out_gz.stat().st_size,
+        "sha256": digest,
+        "models_count": models_count,
+        "created_at_iso": created_iso,
+    }
 
 
 class PolyVaultHTTPServer(ThreadingHTTPServer):
@@ -211,8 +328,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             return {}
 
     def _enforce_request_security(self, *, mutating: bool, is_api: bool) -> bool:
-        """Guard against DNS rebinding, cross-site requests, and CSRF on the local HTTP server."""
+        """Guard against DNS rebinding, cross-site requests, and CSRF on the HTTP server."""
         port = int(self.server.server_address[1])
+        bind_host = str(self.server.server_address[0] or "127.0.0.1").strip()
+        allow_lan = os.environ.get("POLYVAULT_ALLOW_LAN") == "1" or bind_host == "0.0.0.0"
         allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
         host_hdr = (self.headers.get("Host") or "").strip()
@@ -229,12 +348,25 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         else:
             host_only, port_part = host_hdr.lower(), ""
 
-        if host_only not in allowed_hosts:
-            self._send_json({"error": "Host non autorisé"}, HTTPStatus.FORBIDDEN)
-            return False
-        if port_part and (not port_part.isdigit() or int(port_part) != port):
-            self._send_json({"error": "Port Host non autorisé"}, HTTPStatus.FORBIDDEN)
-            return False
+        if allow_lan:
+            if host_only not in allowed_hosts and not _is_valid_lan_or_tailscale_host(host_only):
+                self._send_json({"error": "Host non autorisé"}, HTTPStatus.FORBIDDEN)
+                return False
+            if port_part:
+                if not port_part.isdigit():
+                    self._send_json({"error": "Port Host non autorisé"}, HTTPStatus.FORBIDDEN)
+                    return False
+                is_ts = host_only.endswith(".ts.net")
+                if int(port_part) != port and not (is_ts and int(port_part) in (80, 443)):
+                    self._send_json({"error": "Port Host non autorisé"}, HTTPStatus.FORBIDDEN)
+                    return False
+        else:
+            if host_only not in allowed_hosts:
+                self._send_json({"error": "Host non autorisé"}, HTTPStatus.FORBIDDEN)
+                return False
+            if port_part and (not port_part.isdigit() or int(port_part) != port):
+                self._send_json({"error": "Port Host non autorisé"}, HTTPStatus.FORBIDDEN)
+                return False
 
         if is_api or mutating:
             sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -249,9 +381,20 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 parsed_o = urlparse(origin)
                 o_host = (parsed_o.hostname or "").lower()
                 o_port = parsed_o.port or (443 if parsed_o.scheme == "https" else 80)
-                if parsed_o.scheme not in ("http", "https") or o_host not in ("127.0.0.1", "localhost", "::1") or o_port != port:
-                    self._send_json({"error": "Origin non autorisé"}, HTTPStatus.FORBIDDEN)
-                    return False
+                if allow_lan:
+                    bare_host = host_only[1:-1] if host_only.startswith("[") and host_only.endswith("]") else host_only
+                    expected_ports = {port}
+                    if port_part and port_part.isdigit():
+                        expected_ports.add(int(port_part))
+                    if bare_host.endswith(".ts.net") or parsed_o.scheme == "https":
+                        expected_ports.update({80, 443})
+                    if parsed_o.scheme not in ("http", "https") or o_host != bare_host or o_port not in expected_ports:
+                        self._send_json({"error": "Origin non autorisé"}, HTTPStatus.FORBIDDEN)
+                        return False
+                else:
+                    if parsed_o.scheme not in ("http", "https") or o_host not in ("127.0.0.1", "localhost", "::1") or o_port != port:
+                        self._send_json({"error": "Origin non autorisé"}, HTTPStatus.FORBIDDEN)
+                        return False
 
         if mutating:
             if self.command in ("POST", "PATCH"):
@@ -311,7 +454,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/health":
-                self._send_json({"status": "ok", "app": "PolyVault 3D"})
+                self._send_json({"status": "ok", "app": "PolyVault 3D", "version": __version__})
             elif path == "/api/dashboard":
                 self._send_json(self.server.db.get_dashboard_summary())
             elif path == "/api/drives":
@@ -323,6 +466,26 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json({"overrides": self.server.db.list_storage_overrides()})
             elif path == "/api/ai/config":
                 self._send_json(load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=True))
+            elif path == "/api/ai/ollama/status":
+                cfg = load_ai_config(self.server.data_dir / "ai_config.json", mask_secret=True)
+                base_url = qs.get("base_url", [""])[0] or cfg.get("base_url") or "http://127.0.0.1:11434"
+                probe_fn = getattr(_ai_classifier_mod, "probe_ollama_local", None)
+                if callable(probe_fn):
+                    self._send_json(probe_fn(base_url=base_url))
+                else:
+                    self._send_json({
+                        "online": False,
+                        "base_url": base_url,
+                        "models": [],
+                        "vision_models": [],
+                        "recommended_model": "",
+                    })
+            elif path == "/api/ai/suggest-rules":
+                suggest_fn = getattr(_ai_classifier_mod, "suggest_rules_from_locked_models", None)
+                models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                existing = {str(r.get("pattern") or "").strip().lower() for r in self.server.db.list_rules()}
+                suggestions = suggest_fn(models, existing_patterns=existing) if callable(suggest_fn) else []
+                self._send_json({"suggestions": suggestions, "total": len(suggestions)})
             elif path == "/api/formats":
                 self._send_json({"groups": list_formats_grouped()})
             elif path == "/api/fs/browse":
@@ -335,6 +498,104 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/duplicates":
                 strategy = qs.get("strategy", ["nas_first"])[0]
                 self._send_json(self.server.db.get_duplicates_summary(strategy=strategy))
+            elif path == "/api/duplicates/quarantine":
+                list_q_fn = getattr(self.server.db, "list_quarantined_models", None)
+                items = list_q_fn() if callable(list_q_fn) else []
+                self._send_json({"items": items, "total": len(items)})
+            elif path == "/api/kits":
+                material = qs.get("material", ["PLA"])[0] or "PLA"
+                infill_pct = float(qs.get("infill_pct", ["15"])[0] or 15.0)
+                models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                kits_fn = _optional_attr("backend.production_kits", "build_production_kits_summary")
+                if callable(kits_fn):
+                    kits = kits_fn(models, material=material, infill_pct=infill_pct)
+                else:
+                    grouped: dict[str, list[dict[str, Any]]] = {}
+                    for m in models:
+                        key = str(m.get("parent_dir") or m.get("project_name") or "root")
+                        grouped.setdefault(key, []).append(m)
+                    kits = [
+                        {
+                            "kit_key": k,
+                            "project_name": Path(k).name or k,
+                            "folder_path": k,
+                            "drive": items[0].get("drive", ""),
+                            "total_files": len(items),
+                            "source_parts_count": len(items),
+                            "sliced_plates_count": 0,
+                            "total_grams": 0.0,
+                            "total_cost_eur": 0.0,
+                            "recommended_printer_id": "",
+                            "recommended_printer_name": "",
+                            "part_ids": [int(it["id"]) for it in items],
+                        }
+                        for k, items in grouped.items()
+                    ]
+                    kits.sort(key=lambda item: item["total_files"], reverse=True)
+                self._send_json({"kits": kits, "total": len(kits), "material": material, "infill_pct": infill_pct})
+            elif path == "/api/backups":
+                backup_dir = self.server.data_dir / "backups"
+                list_fn = _optional_attr("backend.backup_sync", "list_catalog_backups")
+                if callable(list_fn):
+                    backups = list_fn(backup_dir)
+                elif backup_dir.is_dir():
+                    backups = [
+                        {
+                            "filename": p.name,
+                            "backup_path": str(p),
+                            "size_bytes": p.stat().st_size,
+                        }
+                        for p in sorted(backup_dir.glob("polyvault_backup_*.db.gz"), key=lambda x: x.name, reverse=True)
+                    ]
+                else:
+                    backups = []
+                self._send_json({"backups": backups, "backup_dir": str(backup_dir)})
+            elif path == "/api/draco/cold-campaign":
+                min_size_mb = float(qs.get("min_size_mb", ["5.0"])[0] or 5.0)
+                min_age_days = int(qs.get("min_age_days", ["30"])[0] or 30)
+                tier_filter = qs.get("tier", ["nas"])[0] or "nas"
+                profile = qs.get("profile", ["lossless"])[0] or "lossless"
+                plan_fn = getattr(_draco_engine_mod, "plan_nas_cold_draco_campaign", None)
+                if callable(plan_fn):
+                    models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                    self._send_json(
+                        plan_fn(
+                            models,
+                            min_size_mb=min_size_mb,
+                            min_age_days=min_age_days,
+                            tier_filter=tier_filter,
+                            profile=profile,
+                        )
+                    )
+                else:
+                    self._send_json({
+                        "eligible_count": 0,
+                        "current_bytes": 0,
+                        "estimated_after_bytes": 0,
+                        "estimated_saved_bytes": 0,
+                        "estimated_saved_gb": 0.0,
+                        "by_drive": {},
+                        "model_ids": [],
+                        "candidates": [],
+                    })
+            elif path == "/api/system/update-check":
+                edition = qs.get("edition", ["general"])[0] or "general"
+                check_fn = _optional_attr("backend.auto_updater", "check_github_update")
+                if callable(check_fn):
+                    self._send_json(check_fn(__version__, edition=edition))
+                else:
+                    self._send_json({
+                        "ok": False,
+                        "update_available": False,
+                        "current_version": __version__,
+                        "latest_version": __version__,
+                        "edition": edition,
+                        "asset_name": "",
+                        "download_url": "",
+                        "sha256": "",
+                        "release_url": "",
+                        "error": "updater_unavailable",
+                    })
             elif path == "/api/collections":
                 self._send_json({"collections": self.server.db.list_collections()})
             elif path == "/api/rules":
@@ -423,6 +684,13 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         sub = parts[3]
         if sub == "thumbnail":
             tpath = Path(model["thumb_path"]) if model["thumb_path"] else None
+            if tpath and not tpath.is_file():
+                alt_webp = tpath.with_suffix(".webp")
+                alt_png = tpath.with_suffix(".png")
+                if alt_webp.is_file():
+                    tpath = alt_webp
+                elif alt_png.is_file():
+                    tpath = alt_png
             if not tpath or not tpath.is_file():
                 tpath = self.server.scanner.thumbs_dir / f"model_{model_id}.png"
                 try:
@@ -433,9 +701,63 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 except (OSError, ValueError):
                     pass
             if tpath and tpath.is_file():
-                self._send_bytes(tpath.read_bytes(), "image/png", cache_control="no-cache")
+                ct = MIME_MAP.get(tpath.suffix.lower(), "image/png")
+                self._send_bytes(tpath.read_bytes(), ct, cache_control="no-cache")
             else:
                 self._send_json({"error": "Miniature indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "hover-sprite.webp":
+            cache_key = Path(model["thumb_path"]).stem if model.get("thumb_path") else f"model_{model_id}"
+            sprite_path = self.server.scanner.thumbs_dir / f"{cache_key}_hover4.webp"
+            if not sprite_path.is_file():
+                gen_sprite = getattr(_thumbnails_mod, "generate_hover_sprite_webp", None)
+                if callable(gen_sprite):
+                    try:
+                        with materialize_model_path(model["path"]) as src:
+                            parsed = parse_3d_file(src) if src.is_file() else None
+                        if parsed is not None:
+                            sprite_path.parent.mkdir(parents=True, exist_ok=True)
+                            gen_sprite(parsed, sprite_path)
+                    except (OSError, ValueError):
+                        pass
+            if sprite_path.is_file():
+                self._send_bytes(sprite_path.read_bytes(), "image/webp", cache_control="private, max-age=3600")
+            else:
+                self._send_json({"error": "Sprite 4 angles indisponible"}, HTTPStatus.NOT_FOUND)
+        elif sub == "cost-estimate":
+            material = qs.get("material", ["PLA"])[0] or "PLA"
+            infill_pct = float(qs.get("infill_pct", ["15"])[0] or 15.0)
+            wall_mm = float(qs.get("wall_thickness_mm", ["1.2"])[0] or 1.2)
+            raw_cost = qs.get("cost_per_kg", [""])[0]
+            cost_per_kg = float(raw_cost) if raw_cost else None
+            est_fn = _optional_attr("backend.production_kits", "estimate_filament_and_cost")
+            tel_fn = _optional_attr("backend.production_kits", "extract_sliced_telemetry")
+            if callable(est_fn):
+                estimate = est_fn(
+                    float(model.get("volume_cm3") or 0.0),
+                    float(model.get("area_cm2") or 0.0),
+                    material=material,
+                    infill_pct=infill_pct,
+                    wall_thickness_mm=wall_mm,
+                    cost_per_kg=cost_per_kg,
+                )
+            else:
+                estimate = _fallback_estimate_filament_and_cost(
+                    float(model.get("volume_cm3") or 0.0),
+                    float(model.get("area_cm2") or 0.0),
+                    material=material,
+                    infill_pct=infill_pct,
+                    wall_thickness_mm=wall_mm,
+                    cost_per_kg=cost_per_kg,
+                )
+            telemetry: dict[str, Any] = {"kind": "source_model"}
+            if callable(tel_fn) and not is_virtual_archive_path(model["path"]):
+                p = Path(model["path"])
+                if p.is_file():
+                    try:
+                        telemetry = tel_fn(p)
+                    except Exception:
+                        telemetry = {"kind": "source_model"}
+            self._send_json({"ok": True, "model_id": model_id, "estimate": estimate, "telemetry": telemetry})
         elif sub == "multiview.png":
             base_thumb = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
             mv_path = base_thumb.parent / f"{base_thumb.stem}_mv.png"
@@ -602,6 +924,56 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 ids = body.get("model_ids", [])
                 res = self.server.db.quarantine_models(ids, self.server.data_dir / "quarantine")
                 self._send_json(res)
+            elif path == "/api/duplicates/auto-quarantine":
+                strategy = str(body.get("strategy") or "nas_first").strip()
+                summary = self.server.db.get_duplicates_summary(strategy=strategy)
+                ids = [int(i) for i in (summary.get("auto_quarantine_ids") or []) if str(i).isdigit()]
+                if not ids:
+                    self._send_json({"ok": True, "strategy": strategy, "quarantined": 0, "model_ids": []})
+                    return
+                res = self.server.db.quarantine_models(ids, self.server.data_dir / "quarantine")
+                self._send_json({"ok": True, "strategy": strategy, "model_ids": ids, **res})
+            elif path == "/api/duplicates/restore":
+                ids = [int(i) for i in body.get("model_ids", []) if str(i).isdigit()]
+                restore_fn = getattr(self.server.db, "restore_quarantined_models", None)
+                if callable(restore_fn):
+                    res = restore_fn(ids)
+                    self._send_json({"ok": True, **res})
+                else:
+                    self._send_json({"ok": False, "restored": 0, "items": []})
+            elif path == "/api/backups/create":
+                dest_dir = Path(str(body.get("dest_dir"))) if body.get("dest_dir") else (self.server.data_dir / "backups")
+                max_keep = max(1, min(50, int(body.get("max_keep") or 5)))
+                create_fn = _optional_attr("backend.backup_sync", "create_catalog_backup")
+                if callable(create_fn):
+                    res = create_fn(self.server.db.db_path, dest_dir, max_keep=max_keep)
+                else:
+                    res = _fallback_create_catalog_backup(self.server.db.db_path, dest_dir, max_keep=max_keep)
+                self._send_json(res)
+            elif path.startswith("/api/models/") and path.endswith("/visual-pack"):
+                model_id = int(path.split("/")[3])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                export_pack_fn = _optional_attr("backend.turntable_pack", "export_product_visual_pack")
+                if not callable(export_pack_fn):
+                    self._send_json({"error": "Module visual-pack indisponible"}, HTTPStatus.NOT_IMPLEMENTED)
+                    return
+                frames = max(4, min(60, int(body.get("frames") or 24)))
+                size = max(256, min(1280, int(body.get("size") or 640)))
+                out_dir = Path(str(body.get("output_dir"))) if body.get("output_dir") else (self.server.data_dir / "visual_packs" / f"model_{model_id}")
+                out_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    with materialize_model_path(m["path"]) as src:
+                        if not src.is_file():
+                            self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
+                            return
+                        parsed = parse_3d_file(src)
+                    res = export_pack_fn(parsed, m, out_dir, frames=frames, size=size)
+                    self._send_json(res)
+                except (OSError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/ai/config":
                 self._send_json(save_ai_config(self.server.data_dir / "ai_config.json", body))
             elif path == "/api/models/batch-ai-classify":
