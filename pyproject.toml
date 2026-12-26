@@ -1,6 +1,6 @@
 [project]
 name = "polyvault-3d"
-version = "1.0.0"
+version = "2.2.0"
 description = "Universal multi-drive 3D model library, automatic organizer & interactive WebGL2 Studio (EN/FR)"
 readme = "README.md"
 license = { text = "MIT" }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -12,9 +13,32 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from backend.archive_vfs import is_virtual_archive_path, split_archive_path
 from backend.classifier import BUILTIN_THEMES, THEME_MAP
 from backend.formats import FORMAT_REGISTRY
 from backend.printers import check_printer_compatibility
+
+
+def compute_geo_hash(dim_x: float, dim_y: float, dim_z: float) -> str | None:
+    """Compute orientation-invariant geometric bounding-box hash (0.1 mm resolution)."""
+    dims = sorted([float(dim_x or 0.0), float(dim_y or 0.0), float(dim_z or 0.0)])
+    if dims[2] < 0.5:
+        return None
+    return f"g:{round(dims[0], 1)}:{round(dims[1], 1)}:{round(dims[2], 1)}"
+
+
+def _sorted_dims(dim_x: float, dim_y: float, dim_z: float) -> tuple[float, float, float]:
+    d = sorted((float(dim_x or 0.0), float(dim_y or 0.0), float(dim_z or 0.0)))
+    return (d[0], d[1], d[2])
+
+
+def _build_fts5_match_expr(raw_query: str) -> str:
+    tokens: list[str] = []
+    for raw_tok in raw_query.split():
+        cleaned = re.sub(r'["*]+', " ", raw_tok).strip()
+        if cleaned and any(ch.isalnum() for ch in cleaned):
+            tokens.append(f'"{cleaned}"*')
+    return " AND ".join(tokens)
 
 
 class LibraryDatabase:
@@ -22,6 +46,9 @@ class LibraryDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._cache_version = 0
+        self._facets_cache: tuple[int, dict[str, Any]] | None = None
+        self._dashboard_cache: tuple[int, dict[str, Any]] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -29,6 +56,11 @@ class LibraryDatabase:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._init_schema()
+
+    def _invalidate_caches(self) -> None:
+        self._cache_version += 1
+        self._facets_cache = None
+        self._dashboard_cache = None
 
     def close(self) -> None:
         with self._lock:
@@ -66,6 +98,9 @@ class LibraryDatabase:
                 dim_x REAL NOT NULL DEFAULT 0.0,
                 dim_y REAL NOT NULL DEFAULT 0.0,
                 dim_z REAL NOT NULL DEFAULT 0.0,
+                dim_min REAL NOT NULL DEFAULT 0.0,
+                dim_mid REAL NOT NULL DEFAULT 0.0,
+                dim_max REAL NOT NULL DEFAULT 0.0,
                 volume_cm3 REAL NOT NULL DEFAULT 0.0,
                 area_cm2 REAL NOT NULL DEFAULT 0.0,
                 can_render_3d INTEGER NOT NULL DEFAULT 0,
@@ -135,13 +170,126 @@ class LibraryDatabase:
                 tier TEXT NOT NULL,
                 label TEXT NOT NULL DEFAULT ''
             );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS models_fts USING fts5(
+                filename,
+                project_name,
+                theme,
+                ext,
+                path,
+                notes,
+                tags_text
+            );
+
+            CREATE TABLE IF NOT EXISTS smart_views (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT '⚡',
+                filters_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL DEFAULT 0.0
+            );
+
+            CREATE TABLE IF NOT EXISTS watched_folders (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT UNIQUE NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_event_at REAL NOT NULL DEFAULT 0.0,
+                events_count INTEGER NOT NULL DEFAULT 0
+            );
             """
         )
-        # Safe schema migration for existing v1.0 databases
+        # Safe schema migrations for existing v1.0 / v1.1 databases
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(models)").fetchall()}
         if "storage_tier" not in cols:
             self._conn.execute("ALTER TABLE models ADD COLUMN storage_tier TEXT NOT NULL DEFAULT 'local'")
+        if "geo_hash" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN geo_hash TEXT")
+        if "is_offline" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN is_offline INTEGER NOT NULL DEFAULT 0")
+        if "dim_min" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_min REAL NOT NULL DEFAULT 0.0")
+        if "dim_mid" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_mid REAL NOT NULL DEFAULT 0.0")
+        if "dim_max" not in cols:
+            self._conn.execute("ALTER TABLE models ADD COLUMN dim_max REAL NOT NULL DEFAULT 0.0")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_geohash ON models(geo_hash)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_dims_sorted ON models(dim_max, dim_mid, dim_min)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_indexed_at ON models(indexed_at DESC, id DESC)")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_models_missing_indexed ON models(is_missing, indexed_at DESC, id DESC)")
+
+        # Single-SQL backfill for sorted dimensions on existing databases
+        self._conn.execute(
+            """
+            UPDATE models
+            SET dim_min = MIN(dim_x, dim_y, dim_z),
+                dim_max = MAX(dim_x, dim_y, dim_z),
+                dim_mid = (dim_x + dim_y + dim_z) - MIN(dim_x, dim_y, dim_z) - MAX(dim_x, dim_y, dim_z)
+            WHERE dim_max = 0 AND (dim_x > 0 OR dim_y > 0 OR dim_z > 0)
+            """
+        )
+
+        # Seed default Smart Views when table is empty
+        sv_cnt = int(self._conn.execute("SELECT COUNT(*) AS c FROM smart_views").fetchone()["c"])
+        if sv_cnt == 0:
+            now = time.time()
+            defaults = [
+                ("> 256 mm (H2D / Voron / RatRig)", "🖨️", {"min_max_dim_mm": 256.5}),
+                ("CAO & Paramétrique", "⚙️", {"family": "cad_brep"}),
+                ("Haute Densité (Polygones)", "💎", {"sort": "faces_desc"}),
+            ]
+            for sv_name, sv_icon, sv_filters in defaults:
+                self._conn.execute(
+                    "INSERT INTO smart_views (name, icon, filters_json, created_at) VALUES (?, ?, ?, ?)",
+                    (sv_name, sv_icon, json.dumps(sv_filters, ensure_ascii=False), now),
+                )
+
+        # Backfill geo_hash if missing on existing dimensional models
+        missing_geo = self._conn.execute(
+            "SELECT id, dim_x, dim_y, dim_z FROM models WHERE geo_hash IS NULL AND (dim_x > 0 OR dim_y > 0 OR dim_z > 0)"
+        ).fetchall()
+        for r in missing_geo:
+            gh = compute_geo_hash(r["dim_x"], r["dim_y"], r["dim_z"])
+            if gh is not None:
+                self._conn.execute("UPDATE models SET geo_hash = ? WHERE id = ?", (gh, int(r["id"])))
+
+        # Sync/backfill FTS5 virtual table if out of sync with active models
+        active_cnt = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0").fetchone()["c"])
+        fts_cnt = int(self._conn.execute("SELECT COUNT(*) AS c FROM models_fts").fetchone()["c"])
+        if fts_cnt != active_cnt:
+            self._conn.execute("DELETE FROM models_fts")
+            all_ids = [int(r["id"]) for r in self._conn.execute("SELECT id FROM models WHERE is_missing = 0").fetchall()]
+            for mid in all_ids:
+                self._sync_fts_row_unlocked(mid)
+
         self._conn.commit()
+
+    def _sync_fts_row_unlocked(self, model_id: int) -> None:
+        self._conn.execute("DELETE FROM models_fts WHERE rowid = ?", (int(model_id),))
+        row = self._conn.execute(
+            "SELECT id, filename, project_name, theme, ext, path, notes, is_missing FROM models WHERE id = ?",
+            (int(model_id),),
+        ).fetchone()
+        if not row or row["is_missing"]:
+            return
+        t_rows = self._conn.execute(
+            "SELECT t.name FROM model_tags mt JOIN tags t ON t.id = mt.tag_id WHERE mt.model_id = ?",
+            (int(model_id),),
+        ).fetchall()
+        tags_text = " ".join(r["name"] for r in t_rows)
+        self._conn.execute(
+            "INSERT INTO models_fts(rowid, filename, project_name, theme, ext, path, notes, tags_text) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                int(row["id"]),
+                row["filename"] or "",
+                row["project_name"] or "",
+                row["theme"] or "",
+                row["ext"] or "",
+                row["path"] or "",
+                row["notes"] or "",
+                tags_text,
+            ),
+        )
 
     def set_storage_override(self, prefix: str, tier: str, label: str = "") -> dict[str, str]:
         clean_prefix = prefix.strip()
@@ -157,6 +305,7 @@ class LibraryDatabase:
                 "UPDATE models SET storage_tier = ? WHERE LOWER(path) LIKE ?",
                 (clean_tier, f"{clean_prefix.lower()}%"),
             )
+            self._invalidate_caches()
             self._conn.commit()
         return {"prefix": clean_prefix, "tier": clean_tier, "label": label.strip()}
 
@@ -168,8 +317,21 @@ class LibraryDatabase:
     def get_existing_file_index(self) -> dict[str, tuple[int, int, int, str]]:
         """Return {path: (size_bytes, mtime_ns, id, thumb_path)} for incremental scanning."""
         with self._lock:
-            rows = self._conn.execute("SELECT id, path, size_bytes, mtime_ns, thumb_path FROM models").fetchall()
+            rows = self._conn.execute("SELECT id, path, size_bytes, mtime_ns, thumb_path FROM models WHERE is_missing = 0").fetchall()
             return {r["path"]: (r["size_bytes"], r["mtime_ns"], r["id"], r["thumb_path"]) for r in rows}
+
+    def get_missing_sizes(self) -> set[int]:
+        """Return distinct file sizes of missing models so moved files can be hashed and relinked."""
+        with self._lock:
+            rows = self._conn.execute("SELECT DISTINCT size_bytes FROM models WHERE is_missing = 1 AND size_bytes > 0").fetchall()
+            return {int(r["size_bytes"]) for r in rows}
+
+    def mark_missing_by_id(self, model_id: int) -> None:
+        with self._lock:
+            self._conn.execute("UPDATE models SET is_missing = 1, duplicate_group = NULL WHERE id = ?", (int(model_id),))
+            self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
+            self._conn.commit()
 
     def get_all_size_counts(self) -> Counter[int]:
         with self._lock:
@@ -190,16 +352,27 @@ class LibraryDatabase:
     def set_content_hash(self, model_id: int, content_hash: str) -> None:
         with self._lock:
             self._conn.execute("UPDATE models SET content_hash = ? WHERE id = ?", (content_hash, model_id))
+            self._invalidate_caches()
             self._conn.commit()
 
     def upsert_model(self, record: dict[str, Any], auto_tags: list[str] | None = None) -> int:
         now = time.time()
+        geo_hash = compute_geo_hash(record["dim_x"], record["dim_y"], record["dim_z"])
+        dim_min, dim_mid, dim_max = _sorted_dims(record["dim_x"], record["dim_y"], record["dim_z"])
         with self._lock:
             existing = self._conn.execute(
                 "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
                 "FROM models WHERE path = ?",
                 (record["path"],),
             ).fetchone()
+
+            # Moved-file BLAKE2b-256 auto-relinking: preserve ID, favorites, notes, locks, tags & collections
+            if existing is None and record.get("content_hash"):
+                existing = self._conn.execute(
+                    "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
+                    "FROM models WHERE is_missing = 1 AND size_bytes = ? AND content_hash = ? LIMIT 1",
+                    (int(record["size_bytes"]), str(record["content_hash"])),
+                ).fetchone()
 
             if existing:
                 model_id = int(existing["id"])
@@ -211,22 +384,24 @@ class LibraryDatabase:
                 self._conn.execute(
                     """
                     UPDATE models SET
-                        drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
-                        content_hash=COALESCE(?, content_hash),
+                        path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                        content_hash=COALESCE(?, content_hash), geo_hash=?,
                         theme=?, theme_color=?, project_name=?, project_root=?,
                         vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
-                        dim_x=?, dim_y=?, dim_z=?, volume_cm3=?, area_cm2=?,
+                        dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
                         can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
-                        indexed_at=?, is_missing=0
+                        indexed_at=?, is_missing=0, is_offline=0
                     WHERE id=?
                     """,
                     (
-                        record["drive"], record.get("storage_tier", "local"), record["filename"], record["ext"], record["family"],
-                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"),
+                        record["path"], record["drive"], record.get("storage_tier", "local"),
+                        record["filename"], record["ext"], record["family"],
+                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
                         theme, theme_color, project_name, project_root,
                         record["vertex_count"], record["face_count"], record["body_count"],
                         int(record["is_watertight"]), int(record["is_point_cloud"]),
                         record["dim_x"], record["dim_y"], record["dim_z"],
+                        dim_min, dim_mid, dim_max,
                         record["volume_cm3"], record["area_cm2"],
                         int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                         json.dumps(record.get("extra_meta", {}), ensure_ascii=False),
@@ -237,20 +412,22 @@ class LibraryDatabase:
                 cur = self._conn.execute(
                     """
                     INSERT INTO models (
-                        path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash,
+                        path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash, geo_hash,
                         theme, theme_color, project_name, project_root,
                         vertex_count, face_count, body_count, is_watertight, is_point_cloud,
-                        dim_x, dim_y, dim_z, volume_cm3, area_cm2,
-                        can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        dim_x, dim_y, dim_z, dim_min, dim_mid, dim_max, volume_cm3, area_cm2,
+                        can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at, is_missing, is_offline
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
                     """,
                     (
-                        record["path"], record["drive"], record.get("storage_tier", "local"), record["filename"], record["ext"], record["family"],
-                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"),
+                        record["path"], record["drive"], record.get("storage_tier", "local"),
+                        record["filename"], record["ext"], record["family"],
+                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
                         record["theme"], record["theme_color"], record["project_name"], record["project_root"],
                         record["vertex_count"], record["face_count"], record["body_count"],
                         int(record["is_watertight"]), int(record["is_point_cloud"]),
                         record["dim_x"], record["dim_y"], record["dim_z"],
+                        dim_min, dim_mid, dim_max,
                         record["volume_cm3"], record["area_cm2"],
                         int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                         json.dumps(record.get("extra_meta", {}), ensure_ascii=False), now,
@@ -263,8 +440,237 @@ class LibraryDatabase:
                 for tname in auto_tags:
                     self._attach_tag_unlocked(model_id, tname, is_auto=1)
 
+            self._sync_fts_row_unlocked(model_id)
+            self._invalidate_caches()
             self._conn.commit()
             return model_id
+
+    def update_model_geometry(
+        self,
+        model_id: int,
+        *,
+        vertex_count: int,
+        face_count: int,
+        body_count: int,
+        is_watertight: bool,
+        is_point_cloud: bool,
+        dim_x: float,
+        dim_y: float,
+        dim_z: float,
+        volume_cm3: float,
+        area_cm2: float,
+        can_render_3d: bool,
+        thumb_path: str,
+        preview_glb_path: str,
+        extra_meta: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        geo_hash = compute_geo_hash(dim_x, dim_y, dim_z)
+        dim_min, dim_mid, dim_max = _sorted_dims(dim_x, dim_y, dim_z)
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return None
+            self._conn.execute(
+                """
+                UPDATE models SET
+                    geo_hash=?, vertex_count=?, face_count=?, body_count=?,
+                    is_watertight=?, is_point_cloud=?,
+                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                    can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?
+                WHERE id=?
+                """,
+                (
+                    geo_hash,
+                    int(vertex_count),
+                    int(face_count),
+                    int(body_count),
+                    int(is_watertight),
+                    int(is_point_cloud),
+                    float(dim_x),
+                    float(dim_y),
+                    float(dim_z),
+                    dim_min,
+                    dim_mid,
+                    dim_max,
+                    float(volume_cm3),
+                    float(area_cm2),
+                    int(can_render_3d),
+                    thumb_path,
+                    preview_glb_path,
+                    json.dumps(extra_meta, ensure_ascii=False),
+                    int(model_id),
+                ),
+            )
+            self._invalidate_caches()
+            self._conn.commit()
+        return self.get_model(int(model_id))
+
+    def replace_model_with_draco(self, model_id: int, new_record: dict[str, Any]) -> dict[str, Any] | None:
+        """Replace a model's file in-place with its verified .drc version, preserving user metadata & links."""
+        now = time.time()
+        geo_hash = compute_geo_hash(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
+        dim_min, dim_mid, dim_max = _sorted_dims(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
+        with self._lock:
+            row = self._conn.execute("SELECT id, extra_meta_json FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return None
+            try:
+                existing_meta = json.loads(row["extra_meta_json"] or "{}")
+                if not isinstance(existing_meta, dict):
+                    existing_meta = {}
+            except Exception:
+                existing_meta = {}
+            merged_meta = {**existing_meta, **dict(new_record.get("extra_meta") or {})}
+            self._conn.execute(
+                """
+                UPDATE models SET
+                    path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                    content_hash=?, geo_hash=?,
+                    vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
+                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                    can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
+                    indexed_at=?, is_missing=0, is_offline=0
+                WHERE id=?
+                """,
+                (
+                    new_record["path"], new_record["drive"], new_record.get("storage_tier", "local"),
+                    new_record["filename"], new_record["ext"], new_record["family"],
+                    int(new_record["size_bytes"]), int(new_record["mtime_ns"]),
+                    new_record.get("content_hash"), geo_hash,
+                    int(new_record["vertex_count"]), int(new_record["face_count"]), int(new_record["body_count"]),
+                    int(new_record["is_watertight"]), int(new_record["is_point_cloud"]),
+                    float(new_record["dim_x"]), float(new_record["dim_y"]), float(new_record["dim_z"]),
+                    dim_min, dim_mid, dim_max,
+                    float(new_record["volume_cm3"]), float(new_record["area_cm2"]),
+                    int(new_record["can_render_3d"]), new_record["thumb_path"], new_record["preview_glb_path"],
+                    json.dumps(merged_meta, ensure_ascii=False), now, int(model_id),
+                ),
+            )
+            self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
+            self._conn.commit()
+        return self.get_model(int(model_id))
+
+    def patch_model_extra_meta(self, model_id: int, patch: dict[str, Any]) -> None:
+        with self._lock:
+            row = self._conn.execute("SELECT extra_meta_json FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return
+            try:
+                meta = json.loads(row["extra_meta_json"] or "{}")
+                if not isinstance(meta, dict):
+                    meta = {}
+            except Exception:
+                meta = {}
+            meta.update(patch)
+            self._conn.execute(
+                "UPDATE models SET extra_meta_json = ? WHERE id = ?",
+                (json.dumps(meta, ensure_ascii=False), int(model_id)),
+            )
+            self._invalidate_caches()
+            self._conn.commit()
+
+    def get_model_by_path(self, path_str: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM models WHERE path = ?", (str(path_str),)).fetchone()
+            if not row:
+                row = self._conn.execute("SELECT id FROM models WHERE LOWER(path) = LOWER(?)", (str(path_str),)).fetchone()
+        if not row:
+            return None
+        return self.get_model(int(row["id"]))
+
+    def relocate_model_filepath(self, model_id: int, new_filepath: str) -> dict[str, Any] | None:
+        """Update a model's physical path in-place, preserving id, notes, tags, favorites, and collections."""
+        new_p = Path(new_filepath)
+        drive = new_p.drive.upper() if new_p.drive else (
+            f"\\\\{new_p.parts[0].lstrip(chr(92))}" if str(new_p).startswith("\\\\") and new_p.parts else "LOCAL"
+        )
+        with self._lock:
+            row = self._conn.execute("SELECT id FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            if not row:
+                return None
+            self._conn.execute(
+                """
+                UPDATE models SET
+                    path=?, drive=?, filename=?, ext=?, is_missing=0, is_offline=0
+                WHERE id=?
+                """,
+                (str(new_p), drive, new_p.name, new_p.suffix.lower(), int(model_id)),
+            )
+            self._sync_fts_row_unlocked(int(model_id))
+            self._invalidate_caches()
+            self._conn.commit()
+        return self.get_model(int(model_id))
+
+    def get_models_for_ai_batch(
+        self,
+        scope: str = "unclassified",
+        model_ids: list[int] | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(500, int(limit or 200)))
+        with self._lock:
+            if scope == "selection":
+                ids = [int(i) for i in (model_ids or [])][:lim]
+                if not ids:
+                    return []
+                ph = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    f"SELECT id FROM models WHERE id IN ({ph}) AND is_missing = 0 AND is_offline = 0 AND theme_locked = 0",
+                    ids,
+                ).fetchall()
+            elif scope == "all_unlocked":
+                rows = self._conn.execute(
+                    "SELECT id FROM models WHERE is_missing = 0 AND is_offline = 0 AND theme_locked = 0 ORDER BY id DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT id FROM models
+                    WHERE is_missing = 0 AND is_offline = 0 AND theme_locked = 0
+                      AND (theme IN ('general', 'other', '') OR extra_meta_json NOT LIKE '%"ai_vision"%')
+                    ORDER BY id DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            m = self.get_model(int(r["id"]))
+            if m is not None:
+                out.append(m)
+        return out
+
+    def get_models_for_draco_scope(
+        self,
+        scope: str,
+        model_ids: list[int] | None = None,
+        drive: str = "",
+    ) -> list[dict[str, Any]]:
+        cols = (
+            "id, path, drive, storage_tier, filename, ext, family, size_bytes, "
+            "dim_x, dim_y, dim_z, theme, theme_color, project_name, project_root, is_offline"
+        )
+        with self._lock:
+            if scope == "selection":
+                ids = [int(i) for i in (model_ids or [])]
+                if not ids:
+                    return []
+                ph = ",".join("?" for _ in ids)
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 AND id IN ({ph}) ORDER BY size_bytes DESC",
+                    tuple(ids),
+                ).fetchall()
+            elif scope == "drive" and drive.strip():
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 AND UPPER(drive) = UPPER(?) ORDER BY size_bytes DESC",
+                    (drive.strip(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT {cols} FROM models WHERE is_missing = 0 ORDER BY size_bytes DESC"
+                ).fetchall()
+        return [dict(r) for r in rows]
 
     def _attach_tag_unlocked(self, model_id: int, tag_name: str, is_auto: int) -> None:
         clean = tag_name.strip()
@@ -284,17 +690,19 @@ class LibraryDatabase:
                 """
                 UPDATE models
                 SET duplicate_group = content_hash
-                WHERE content_hash IS NOT NULL
+                WHERE is_missing = 0
+                  AND content_hash IS NOT NULL
                   AND content_hash IN (
                       SELECT content_hash FROM models
-                      WHERE content_hash IS NOT NULL
+                      WHERE is_missing = 0 AND content_hash IS NOT NULL
                       GROUP BY content_hash
                       HAVING COUNT(*) > 1
                   )
                 """
             )
+            self._invalidate_caches()
             self._conn.commit()
-            row = self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE duplicate_group IS NOT NULL").fetchone()
+            row = self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL").fetchone()
             return int(row["c"])
 
     def _hydrate_row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -306,6 +714,9 @@ class LibraryDatabase:
         d["is_watertight"] = bool(d["is_watertight"])
         d["is_point_cloud"] = bool(d["is_point_cloud"])
         d["can_render_3d"] = bool(d["can_render_3d"])
+        d["is_offline"] = bool(d.get("is_offline", 0))
+        d["is_archive_entry"] = "::" in str(d.get("path", ""))
+        d["is_parametric"] = str(d.get("ext", "")).lower() in (".scad", ".pycad")
         d["favorite"] = int(d["favorite"])
         d["theme_locked"] = int(d["theme_locked"])
         d["project_locked"] = int(d["project_locked"])
@@ -387,6 +798,20 @@ class LibraryDatabase:
             where.append("m.duplicate_group IS NOT NULL")
         if filters.get("watertight_only"):
             where.append("m.is_watertight = 1")
+        if filters.get("offline_only"):
+            where.append("m.is_offline = 1")
+        if filters.get("min_max_dim_mm") is not None and str(filters.get("min_max_dim_mm")) != "":
+            where.append("m.dim_max >= ?")
+            params.append(float(filters["min_max_dim_mm"]))
+        max_dim = filters.get("max_dim_mm")
+        if max_dim and len(max_dim) == 3:
+            plate = sorted([float(max_dim[0]), float(max_dim[1]), float(max_dim[2])])
+            where.append("m.dim_max > 0 AND m.dim_min <= ? AND m.dim_mid <= ? AND m.dim_max <= ?")
+            params.extend([plate[0], plate[1], plate[2]])
+        if filters.get("recent_days") is not None and str(filters.get("recent_days")) != "":
+            cutoff = time.time() - (float(filters["recent_days"]) * 86400.0)
+            where.append("m.indexed_at >= ?")
+            params.append(cutoff)
         if filters.get("collection_id"):
             where.append("EXISTS (SELECT 1 FROM collection_items ci WHERE ci.model_id = m.id AND ci.collection_id = ?)")
             params.append(int(filters["collection_id"]))
@@ -397,18 +822,6 @@ class LibraryDatabase:
             )
             params.append(str(filters["tag"]))
 
-        q = str(filters.get("q") or "").strip()
-        if q:
-            for token in q.split():
-                like = f"%{token.lower()}%"
-                where.append(
-                    "(LOWER(m.filename) LIKE ? OR LOWER(m.project_name) LIKE ? OR LOWER(m.theme) LIKE ? "
-                    "OR LOWER(m.ext) LIKE ? OR LOWER(m.path) LIKE ? OR LOWER(m.notes) LIKE ? "
-                    "OR EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id = mt.tag_id "
-                    "WHERE mt.model_id = m.id AND LOWER(t.name) LIKE ?))"
-                )
-                params.extend([like, like, like, like, like, like, like])
-
         sort_key = str(filters.get("sort") or "recent")
         order_map = {
             "recent": "m.indexed_at DESC, m.id DESC",
@@ -418,28 +831,74 @@ class LibraryDatabase:
             "volume_desc": "m.volume_cm3 DESC",
         }
         order_sql = order_map.get(sort_key, order_map["recent"])
-        where_sql = " AND ".join(where)
-
-        with self._lock:
-            rows = self._conn.execute(f"SELECT m.* FROM models m WHERE {where_sql} ORDER BY {order_sql}", tuple(params)).fetchall()
-
-        hydrated = [self._hydrate_row(r) for r in rows]
-
-        # Build-plate sorted-dimension filter (handles rotated parts accurately)
-        max_dim = filters.get("max_dim_mm")
-        if max_dim and len(max_dim) == 3:
-            plate = sorted([float(max_dim[0]), float(max_dim[1]), float(max_dim[2])])
-            filtered_plate = []
-            for it in hydrated:
-                dims = sorted([float(it["dim_x"]), float(it["dim_y"]), float(it["dim_z"])])
-                if dims[2] > 0 and dims[0] <= plate[0] and dims[1] <= plate[1] and dims[2] <= plate[2]:
-                    filtered_plate.append(it)
-            hydrated = filtered_plate
-
-        total = len(hydrated)
         offset = max(0, int(filters.get("offset") or 0))
-        limit = max(1, min(500, int(filters.get("limit") or 120)))
-        page_items = self._attach_tags_and_collections(hydrated[offset : offset + limit])
+        limit = max(1, min(1000, int(filters.get("limit") or 120)))
+
+        q = str(filters.get("q") or "").strip()
+        rows: list[sqlite3.Row] = []
+        total = 0
+        if q:
+            fts_expr = _build_fts5_match_expr(q)
+            used_fts = False
+            if fts_expr:
+                fts_where = [*where, "m.id IN (SELECT rowid FROM models_fts WHERE models_fts MATCH ?)"]
+                fts_params = [*params, fts_expr]
+                fts_where_sql = " AND ".join(fts_where)
+                try:
+                    with self._lock:
+                        total = int(
+                            self._conn.execute(
+                                f"SELECT COUNT(*) AS c FROM models m WHERE {fts_where_sql}",
+                                tuple(fts_params),
+                            ).fetchone()["c"]
+                        )
+                        rows = self._conn.execute(
+                            f"SELECT m.* FROM models m WHERE {fts_where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                            (*fts_params, limit, offset),
+                        ).fetchall()
+                    used_fts = True
+                except sqlite3.OperationalError:
+                    used_fts = False
+
+            if not used_fts:
+                like_where = list(where)
+                like_params = list(params)
+                for token in q.split():
+                    like = f"%{token.lower()}%"
+                    like_where.append(
+                        "(LOWER(m.filename) LIKE ? OR LOWER(m.project_name) LIKE ? OR LOWER(m.theme) LIKE ? "
+                        "OR LOWER(m.ext) LIKE ? OR LOWER(m.path) LIKE ? OR LOWER(m.notes) LIKE ? "
+                        "OR EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id = mt.tag_id "
+                        "WHERE mt.model_id = m.id AND LOWER(t.name) LIKE ?))"
+                    )
+                    like_params.extend([like, like, like, like, like, like, like])
+                like_where_sql = " AND ".join(like_where)
+                with self._lock:
+                    total = int(
+                        self._conn.execute(
+                            f"SELECT COUNT(*) AS c FROM models m WHERE {like_where_sql}",
+                            tuple(like_params),
+                        ).fetchone()["c"]
+                    )
+                    rows = self._conn.execute(
+                        f"SELECT m.* FROM models m WHERE {like_where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                        (*like_params, limit, offset),
+                    ).fetchall()
+        else:
+            where_sql = " AND ".join(where)
+            with self._lock:
+                total = int(
+                    self._conn.execute(
+                        f"SELECT COUNT(*) AS c FROM models m WHERE {where_sql}",
+                        tuple(params),
+                    ).fetchone()["c"]
+                )
+                rows = self._conn.execute(
+                    f"SELECT m.* FROM models m WHERE {where_sql} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
+                ).fetchall()
+
+        page_items = self._attach_tags_and_collections([self._hydrate_row(r) for r in rows])
 
         return {
             "items": page_items,
@@ -451,6 +910,9 @@ class LibraryDatabase:
 
     def get_sidebar_facets(self) -> dict[str, Any]:
         with self._lock:
+            if self._facets_cache is not None and self._facets_cache[0] == self._cache_version:
+                return dict(self._facets_cache[1])
+            ver = self._cache_version
             total = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0").fetchone()["c"])
             favs = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND favorite = 1").fetchone()["c"])
             dups = int(self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL").fetchone()["c"])
@@ -469,28 +931,33 @@ class LibraryDatabase:
                 "FROM collections c LEFT JOIN collection_items ci ON ci.collection_id = c.id "
                 "GROUP BY c.id ORDER BY c.name ASC"
             ).fetchall()
+            smart_views = self.list_smart_views()
 
-        formats = []
-        for r in f_rows:
-            spec = FORMAT_REGISTRY.get(r["ext"].lower())
-            formats.append({
-                "ext": r["ext"],
-                "label": spec.label if spec else r["ext"].lstrip(".").upper(),
-                "family": r["family"],
-                "badge_color": spec.badge_color if spec else "#64748b",
-                "count": int(r["count"]),
-            })
+            formats = []
+            for r in f_rows:
+                spec = FORMAT_REGISTRY.get(r["ext"].lower())
+                formats.append({
+                    "ext": r["ext"],
+                    "label": spec.label if spec else r["ext"].lstrip(".").upper(),
+                    "family": r["family"],
+                    "badge_color": spec.badge_color if spec else "#64748b",
+                    "count": int(r["count"]),
+                })
 
-        return {
-            "total_models": total,
-            "favorites_count": favs,
-            "duplicates_count": dups,
-            "projects_count": projs,
-            "themes": [{"theme": r["theme"], "color": r["theme_color"], "count": int(r["count"])} for r in t_rows],
-            "formats": formats,
-            "drives": [{"drive": r["drive"], "count": int(r["count"]), "size_bytes": int(r["bytes"] or 0)} for r in d_rows],
-            "collections": [dict(r) for r in c_rows],
-        }
+            result = {
+                "total_models": total,
+                "favorites_count": favs,
+                "duplicates_count": dups,
+                "projects_count": projs,
+                "themes": [{"theme": r["theme"], "color": r["theme_color"], "count": int(r["count"])} for r in t_rows],
+                "formats": formats,
+                "drives": [{"drive": r["drive"], "count": int(r["count"]), "size_bytes": int(r["bytes"] or 0)} for r in d_rows],
+                "collections": [dict(r) for r in c_rows],
+                "smart_views": smart_views,
+            }
+            if self._cache_version == ver:
+                self._facets_cache = (ver, result)
+            return dict(result)
 
     def update_model_user_fields(
         self,
@@ -540,6 +1007,8 @@ class LibraryDatabase:
                         "DELETE FROM model_tags WHERE model_id = ? AND tag_id IN (SELECT id FROM tags WHERE LOWER(name) = LOWER(?))",
                         (model_id, t.strip()),
                     )
+            self._sync_fts_row_unlocked(model_id)
+            self._invalidate_caches()
             self._conn.commit()
         return self.get_model(model_id)
 
@@ -625,6 +1094,20 @@ class LibraryDatabase:
             rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL ORDER BY size_bytes DESC, duplicate_group ASC"
             ).fetchall()
+            geo_rows = self._conn.execute(
+                """
+                SELECT * FROM models
+                WHERE is_missing = 0
+                  AND geo_hash IS NOT NULL
+                  AND geo_hash IN (
+                      SELECT geo_hash FROM models
+                      WHERE is_missing = 0 AND geo_hash IS NOT NULL
+                      GROUP BY geo_hash
+                      HAVING COUNT(*) > 1
+                  )
+                ORDER BY geo_hash ASC, size_bytes DESC, id ASC
+                """
+            ).fetchall()
 
         groups_map: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -681,10 +1164,35 @@ class LibraryDatabase:
                 "has_cloud_copy": has_cloud,
                 "items": [pair[1] for pair in scored],
             })
+
+        geo_map: dict[str, list[dict[str, Any]]] = {}
+        for r in geo_rows:
+            gh_item = self._hydrate_row(r)
+            geo_map.setdefault(str(gh_item["geo_hash"]), []).append(gh_item)
+
+        geometric_groups: list[dict[str, Any]] = []
+        for ghash, gitems in geo_map.items():
+            if len(gitems) < 2:
+                continue
+            chashes = [it.get("content_hash") for it in gitems]
+            if all(ch is not None for ch in chashes) and len(set(chashes)) == 1:
+                continue
+            d0, d1, d2 = sorted([float(gitems[0]["dim_x"]), float(gitems[0]["dim_y"]), float(gitems[0]["dim_z"])])
+            formats = sorted({str(it.get("format_label") or it["ext"].lstrip(".").upper()) for it in gitems})
+            geometric_groups.append({
+                "geo_hash": ghash,
+                "count": len(gitems),
+                "formats": formats,
+                "dims_mm": f"{round(d0)}×{round(d1)}×{round(d2)} mm",
+                "items": gitems,
+            })
+
         return {
             "groups": groups,
             "total_groups": len(groups),
             "total_wasted_bytes": total_wasted,
+            "geometric_groups": geometric_groups,
+            "total_geometric_groups": len(geometric_groups),
             "strategy": strategy,
         }
 
@@ -710,6 +1218,8 @@ class LibraryDatabase:
                     "UPDATE models SET is_missing = 1, duplicate_group = NULL, extra_meta_json = ? WHERE id = ?",
                     (json.dumps(meta, ensure_ascii=False), int(mid)),
                 )
+                self._sync_fts_row_unlocked(int(mid))
+                self._invalidate_caches()
                 self._conn.commit()
             moved += 1
             items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
@@ -730,6 +1240,7 @@ class LibraryDatabase:
                 "UPDATE models SET extra_meta_json = ? WHERE id = ?",
                 (json.dumps(meta, ensure_ascii=False), model_id),
             )
+            self._invalidate_caches()
             self._conn.commit()
         if apply_theme:
             return self.update_model_user_fields(
@@ -740,50 +1251,122 @@ class LibraryDatabase:
         return self.get_model(model_id)
 
     def get_dashboard_summary(self) -> dict[str, Any]:
-        facets = self.get_sidebar_facets()
-        dups = self.get_duplicates_summary()
-        projects = self.get_projects_summary()
         with self._lock:
-            total_bytes = int(self._conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS s FROM models WHERE is_missing = 0").fetchone()["s"])
-            total_faces = int(self._conn.execute("SELECT COALESCE(SUM(face_count), 0) AS s FROM models WHERE is_missing = 0").fetchone()["s"])
+            if self._dashboard_cache is not None and self._dashboard_cache[0] == self._cache_version:
+                return dict(self._dashboard_cache[1])
+            ver = self._cache_version
+            facets = self.get_sidebar_facets()
+            totals_row = self._conn.execute(
+                "SELECT COALESCE(SUM(size_bytes), 0) AS s, COALESCE(SUM(face_count), 0) AS f FROM models WHERE is_missing = 0"
+            ).fetchone()
+            total_bytes = int(totals_row["s"])
+            total_faces = int(totals_row["f"])
+
+            wasted_row = self._conn.execute(
+                """
+                SELECT COALESCE(SUM(size_bytes * (cnt - 1)), 0) AS wasted
+                FROM (
+                    SELECT duplicate_group, MIN(size_bytes) AS size_bytes, COUNT(*) AS cnt
+                    FROM models
+                    WHERE is_missing = 0 AND duplicate_group IS NOT NULL
+                    GROUP BY duplicate_group
+                    HAVING COUNT(*) > 1
+                )
+                """
+            ).fetchone()
+            wasted_bytes = int(wasted_row["wasted"]) if wasted_row else 0
+
+            proj_rows = self._conn.execute(
+                """
+                SELECT project_name, MIN(project_root) AS project_root, MIN(drive) AS drive,
+                       COUNT(*) AS model_count, COALESCE(SUM(size_bytes), 0) AS total_size_bytes
+                FROM models
+                WHERE is_missing = 0
+                GROUP BY project_name
+                ORDER BY model_count DESC, LOWER(project_name) ASC
+                LIMIT 6
+                """
+            ).fetchall()
+
+            top_projects: list[dict[str, Any]] = []
+            for pr in proj_rows:
+                pname = pr["project_name"]
+                dom_row = self._conn.execute(
+                    """
+                    SELECT theme, theme_color, COUNT(*) AS c
+                    FROM models
+                    WHERE is_missing = 0 AND project_name = ?
+                    GROUP BY theme
+                    ORDER BY c DESC, theme ASC
+                    LIMIT 1
+                    """,
+                    (pname,),
+                ).fetchone()
+                ext_rows = self._conn.execute(
+                    "SELECT DISTINCT ext FROM models WHERE is_missing = 0 AND project_name = ?",
+                    (pname,),
+                ).fetchall()
+                prev_rows = self._conn.execute(
+                    "SELECT id FROM models WHERE is_missing = 0 AND project_name = ? ORDER BY id ASC LIMIT 4",
+                    (pname,),
+                ).fetchall()
+                fmts = sorted({
+                    (FORMAT_REGISTRY.get(er["ext"].lower()).label if FORMAT_REGISTRY.get(er["ext"].lower()) else er["ext"].lstrip(".").upper())
+                    for er in ext_rows
+                })
+                top_projects.append({
+                    "project_name": pname,
+                    "project_root": pr["project_root"],
+                    "drive": pr["drive"],
+                    "model_count": int(pr["model_count"]),
+                    "total_size_bytes": int(pr["total_size_bytes"]),
+                    "formats": fmts,
+                    "dominant_theme": dom_row["theme"] if dom_row else "À classer / Divers",
+                    "theme_color": dom_row["theme_color"] if dom_row else "#6366f1",
+                    "preview_model_ids": [int(r["id"]) for r in prev_rows],
+                })
+
             recent_rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 ORDER BY indexed_at DESC, id DESC LIMIT 8"
             ).fetchall()
             last_scan_row = self._conn.execute(
                 "SELECT * FROM scan_history ORDER BY id DESC LIMIT 1"
             ).fetchone()
-        recent = self._attach_tags_and_collections([self._hydrate_row(r) for r in recent_rows])
-        last_scan = None
-        if last_scan_row:
-            st_ts = float(last_scan_row["started_at"])
-            fin_ts = float(last_scan_row["finished_at"])
-            last_scan = {
-                "roots": json.loads(last_scan_row["roots_json"] or "[]"),
-                "started_at_iso": datetime.datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
-                "finished_at_iso": datetime.datetime.fromtimestamp(fin_ts).strftime("%Y-%m-%d %H:%M:%S") if fin_ts > 0 else "",
-                "elapsed_sec": round(max(0.0, fin_ts - st_ts), 2),
-                "matched_3d": int(last_scan_row["matched_3d"]),
-                "status": last_scan_row["status"],
+            recent = self._attach_tags_and_collections([self._hydrate_row(r) for r in recent_rows])
+            last_scan = None
+            if last_scan_row:
+                st_ts = float(last_scan_row["started_at"])
+                fin_ts = float(last_scan_row["finished_at"])
+                last_scan = {
+                    "roots": json.loads(last_scan_row["roots_json"] or "[]"),
+                    "started_at_iso": datetime.datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M:%S") if st_ts > 0 else "",
+                    "finished_at_iso": datetime.datetime.fromtimestamp(fin_ts).strftime("%Y-%m-%d %H:%M:%S") if fin_ts > 0 else "",
+                    "elapsed_sec": round(max(0.0, fin_ts - st_ts), 2),
+                    "matched_3d": int(last_scan_row["matched_3d"]),
+                    "status": last_scan_row["status"],
+                }
+            result = {
+                "total_models": facets["total_models"],
+                "total_size_bytes": total_bytes,
+                "total_faces": total_faces,
+                "projects_count": facets["projects_count"],
+                "favorites_count": facets["favorites_count"],
+                "duplicates_count": facets["duplicates_count"],
+                "wasted_bytes": wasted_bytes,
+                "themes": facets["themes"],
+                "formats": facets["formats"],
+                "drives": facets["drives"],
+                "top_projects": top_projects,
+                "recent_models": recent,
+                "last_scan": last_scan,
+                "builtin_themes": [
+                    {"label": t.label_fr, "label_en": t.label_en, "color": t.color, "icon": t.icon}
+                    for t in BUILTIN_THEMES
+                ],
             }
-        return {
-            "total_models": facets["total_models"],
-            "total_size_bytes": total_bytes,
-            "total_faces": total_faces,
-            "projects_count": facets["projects_count"],
-            "favorites_count": facets["favorites_count"],
-            "duplicates_count": facets["duplicates_count"],
-            "wasted_bytes": dups["total_wasted_bytes"],
-            "themes": facets["themes"],
-            "formats": facets["formats"],
-            "drives": facets["drives"],
-            "top_projects": projects[:6],
-            "recent_models": recent,
-            "last_scan": last_scan,
-            "builtin_themes": [
-                {"label": t.label_fr, "label_en": t.label_en, "color": t.color, "icon": t.icon}
-                for t in BUILTIN_THEMES
-            ],
-        }
+            if self._cache_version == ver:
+                self._dashboard_cache = (ver, result)
+            return dict(result)
 
     # Collections CRUD
     def list_collections(self) -> list[dict[str, Any]]:
@@ -795,6 +1378,7 @@ class LibraryDatabase:
                 "INSERT INTO collections (name, color, description, created_at) VALUES (?, ?, ?, ?)",
                 (name.strip(), color, description.strip(), time.time()),
             )
+            self._invalidate_caches()
             self._conn.commit()
             cid = int(cur.lastrowid)
         return {"id": cid, "name": name.strip(), "color": color, "description": description.strip(), "count": 0}
@@ -802,6 +1386,7 @@ class LibraryDatabase:
     def delete_collection(self, collection_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
+            self._invalidate_caches()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -815,6 +1400,7 @@ class LibraryDatabase:
                     (collection_id, int(mid), now),
                 )
                 added += cur.rowcount
+            self._invalidate_caches()
             self._conn.commit()
         return added
 
@@ -830,6 +1416,7 @@ class LibraryDatabase:
                 "INSERT INTO theme_rules (pattern_type, pattern, target_theme, priority, created_at) VALUES (?, ?, ?, ?, ?)",
                 (pattern_type, pattern.strip(), target_theme.strip(), int(priority), time.time()),
             )
+            self._invalidate_caches()
             self._conn.commit()
             rid = int(cur.lastrowid)
             row = self._conn.execute("SELECT * FROM theme_rules WHERE id = ?", (rid,)).fetchone()
@@ -838,6 +1425,7 @@ class LibraryDatabase:
     def delete_rule(self, rule_id: int) -> bool:
         with self._lock:
             cur = self._conn.execute("DELETE FROM theme_rules WHERE id = ?", (rule_id,))
+            self._invalidate_caches()
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -853,9 +1441,276 @@ class LibraryDatabase:
                     "UPDATE models SET theme = ?, theme_color = ? WHERE id = ?",
                     (res.theme, res.theme_color, d["id"]),
                 )
+                self._sync_fts_row_unlocked(int(d["id"]))
                 updated += 1
+            self._invalidate_caches()
             self._conn.commit()
         return updated
+
+    def get_folder_tree(self, drive: str = "", prefix: str = "") -> dict[str, Any]:
+        """Build hierarchical folder explorer breadcrumbs and immediate child directory counts."""
+        clean_drive = str(drive or "").strip()
+        raw_prefix = str(prefix or "").strip()
+
+        with self._lock:
+            rows = self._conn.execute("SELECT drive, path FROM models WHERE is_missing = 0").fetchall()
+
+        dir_parts_list: list[tuple[str, ...]] = []
+        for r in rows:
+            if clean_drive and str(r["drive"]).upper() != clean_drive.upper():
+                continue
+            raw_p = str(r["path"])
+            disk_p = split_archive_path(raw_p)[0] if is_virtual_archive_path(raw_p) else Path(raw_p)
+            parts = disk_p.parent.parts
+            if parts:
+                dir_parts_list.append(parts)
+
+        if not dir_parts_list:
+            return {"drive": clean_drive, "prefix": raw_prefix, "breadcrumbs": [], "folders": []}
+
+        if raw_prefix:
+            p_parts = Path(raw_prefix).parts
+            p_low = tuple(seg.lower() for seg in p_parts)
+            matching = [
+                mp for mp in dir_parts_list
+                if len(mp) >= len(p_low) and tuple(s.lower() for s in mp[: len(p_low)]) == p_low
+            ]
+        else:
+            p_parts = ()
+            matching = list(dir_parts_list)
+            # Auto-collapse single-root ancestor chains when no explicit prefix was requested
+            while matching:
+                depth = len(p_parts)
+                direct_here = sum(1 for mp in matching if len(mp) == depth)
+                children = {mp[depth].lower(): mp[depth] for mp in matching if len(mp) > depth}
+                if direct_here == 0 and len(children) == 1:
+                    only_child_low, only_child_orig = next(iter(children.items()))
+                    deeper_grandchildren = any(len(mp) > depth + 1 for mp in matching if len(mp) > depth and mp[depth].lower() == only_child_low)
+                    if deeper_grandchildren:
+                        p_parts = (*p_parts, only_child_orig)
+                        continue
+                break
+
+        depth = len(p_parts)
+        child_counts: Counter[str] = Counter()
+        child_display: dict[str, str] = {}
+        for mp in matching:
+            if len(mp) > depth:
+                seg = mp[depth]
+                key = seg.lower()
+                child_counts[key] += 1
+                if key not in child_display:
+                    child_display[key] = seg
+
+        breadcrumbs: list[dict[str, str]] = []
+        for idx in range(len(p_parts)):
+            crumb_prefix = str(Path(*p_parts[: idx + 1]))
+            crumb_name = p_parts[idx].rstrip("\\/") or p_parts[idx]
+            breadcrumbs.append({"name": crumb_name, "prefix": crumb_prefix})
+
+        folders: list[dict[str, Any]] = []
+        for key, disp in sorted(child_display.items(), key=lambda kv: kv[1].lower()):
+            child_prefix = str(Path(*p_parts, disp)) if p_parts else str(Path(disp))
+            disp_name = disp.rstrip("\\/") or disp
+            folders.append({
+                "name": disp_name,
+                "prefix": child_prefix,
+                "count": int(child_counts[key]),
+            })
+
+        resolved_prefix = str(Path(*p_parts)) if p_parts else ""
+        return {
+            "drive": clean_drive,
+            "prefix": resolved_prefix,
+            "breadcrumbs": breadcrumbs,
+            "folders": folders,
+        }
+
+    def reconcile_library_paths(self) -> dict[str, int]:
+        """Reconcile active library models against disk & NAS/removable root reachability."""
+        overrides = self.list_storage_overrides()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, path, drive, storage_tier, is_offline FROM models WHERE is_missing = 0"
+            ).fetchall()
+
+        root_cache: dict[str, bool] = {}
+
+        def _is_root_reachable(root_str: str) -> bool:
+            key = root_str.lower()
+            if key not in root_cache:
+                try:
+                    root_cache[key] = Path(root_str).exists()
+                except OSError:
+                    root_cache[key] = False
+            return root_cache[key]
+
+        checked = 0
+        online = 0
+        offline = 0
+        missing = 0
+        updates: list[tuple[int, int, int]] = []
+
+        for r in rows:
+            checked += 1
+            mid = int(r["id"])
+            raw_path = str(r["path"])
+            tier = str(r["storage_tier"] or "local").lower()
+            disk_file = split_archive_path(raw_path)[0] if is_virtual_archive_path(raw_path) else Path(raw_path)
+
+            # Resolve effective storage root (honoring custom storage_locations prefixes first)
+            root_str = ""
+            low_raw = raw_path.lower()
+            for ov in overrides:
+                pref = str(ov.get("prefix") or "").strip()
+                if pref and low_raw.startswith(pref.lower()):
+                    root_str = pref
+                    tier = str(ov.get("tier") or tier).lower()
+                    break
+            if not root_str:
+                if disk_file.anchor:
+                    root_str = disk_file.anchor
+                elif r["drive"]:
+                    drv = str(r["drive"])
+                    root_str = f"{drv}\\" if len(drv) == 2 and drv[1] == ":" else drv
+
+            root_ok = _is_root_reachable(root_str) if root_str else True
+            if not root_ok and tier in ("nas", "removable"):
+                offline += 1
+                updates.append((1, 0, mid))  # is_offline=1, is_missing=0
+            else:
+                try:
+                    exists_ok = disk_file.is_file()
+                except OSError:
+                    exists_ok = False
+                if exists_ok:
+                    online += 1
+                    updates.append((0, 0, mid))
+                else:
+                    missing += 1
+                    updates.append((0, 1, mid))
+
+        if updates:
+            with self._lock:
+                for is_off, is_miss, mid in updates:
+                    self._conn.execute(
+                        "UPDATE models SET is_offline = ?, is_missing = ? WHERE id = ?",
+                        (is_off, is_miss, mid),
+                    )
+                    if is_miss:
+                        self._sync_fts_row_unlocked(mid)
+                self._invalidate_caches()
+                self._conn.commit()
+            if missing > 0:
+                self.recompute_duplicates()
+
+        return {
+            "checked": checked,
+            "online": online,
+            "offline": offline,
+            "missing": missing,
+        }
+
+    # Smart Views CRUD
+    def list_smart_views(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM smart_views ORDER BY id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                filt = json.loads(r["filters_json"] or "{}")
+            except Exception:
+                filt = {}
+            out.append({
+                "id": int(r["id"]),
+                "name": r["name"],
+                "icon": r["icon"],
+                "filters": filt if isinstance(filt, dict) else {},
+                "created_at": float(r["created_at"]),
+            })
+        return out
+
+    def create_smart_view(self, name: str, icon: str = "⚡", filters: dict[str, Any] | None = None) -> dict[str, Any]:
+        clean_name = name.strip()
+        clean_icon = (icon or "⚡").strip() or "⚡"
+        clean_filters = dict(filters or {})
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO smart_views (name, icon, filters_json, created_at) VALUES (?, ?, ?, ?)",
+                (clean_name, clean_icon, json.dumps(clean_filters, ensure_ascii=False), now),
+            )
+            self._invalidate_caches()
+            self._conn.commit()
+            vid = int(cur.lastrowid)
+        return {
+            "id": vid,
+            "name": clean_name,
+            "icon": clean_icon,
+            "filters": clean_filters,
+            "created_at": now,
+        }
+
+    def delete_smart_view(self, view_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM smart_views WHERE id = ?", (int(view_id),))
+            self._invalidate_caches()
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # Watched Folders CRUD
+    def list_watched_folders(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM watched_folders ORDER BY id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ts = float(r["last_event_at"] or 0.0)
+            out.append({
+                "id": int(r["id"]),
+                "path": r["path"],
+                "enabled": bool(r["enabled"]),
+                "last_event_at": ts,
+                "last_event_iso": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts > 0 else "",
+                "events_count": int(r["events_count"] or 0),
+            })
+        return out
+
+    def add_watched_folder(self, folder_path: str, enabled: bool = True) -> dict[str, Any]:
+        clean_path = str(Path(folder_path.strip()))
+        en_int = 1 if enabled else 0
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO watched_folders (path, enabled, last_event_at, events_count) VALUES (?, ?, 0.0, 0) "
+                "ON CONFLICT(path) DO UPDATE SET enabled = excluded.enabled",
+                (clean_path, en_int),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM watched_folders WHERE path = ?", (clean_path,)).fetchone()
+        ts = float(row["last_event_at"] or 0.0)
+        return {
+            "id": int(row["id"]),
+            "path": row["path"],
+            "enabled": bool(row["enabled"]),
+            "last_event_at": ts,
+            "last_event_iso": datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts > 0 else "",
+            "events_count": int(row["events_count"] or 0),
+        }
+
+    def delete_watched_folder(self, folder_id: int) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM watched_folders WHERE id = ?", (int(folder_id),))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def record_watch_event(self, folder_path: str) -> None:
+        clean_path = str(Path(folder_path.strip()))
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE watched_folders SET last_event_at = ?, events_count = events_count + 1 WHERE LOWER(path) = LOWER(?)",
+                (now, clean_path),
+            )
+            self._conn.commit()
 
     def record_scan_history(self, roots: list[str], started_at: float, finished_at: float, matched: int, indexed_new: int, skipped: int, status: str) -> None:
         with self._lock:
@@ -864,4 +1719,5 @@ class LibraryDatabase:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (json.dumps(roots), started_at, finished_at, matched, indexed_new, skipped, status),
             )
+            self._invalidate_caches()
             self._conn.commit()

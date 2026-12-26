@@ -80,7 +80,8 @@ _SPECS: list[FormatSpec] = [
     _spec(".brep", "BREP", "cad_brep", True, "#d97706", "OpenCASCADE B-Rep natif", "Native OpenCASCADE B-Rep"),
     _spec(".brp", "BRP", "cad_brep", True, "#d97706", "OpenCASCADE B-Rep natif", "Native OpenCASCADE B-Rep"),
     _spec(".fcstd", "FCSTD", "cad_brep", True, "#ef4444", "Projet FreeCAD (B-Rep + miniature)", "FreeCAD project (B-Rep + thumbnail)"),
-    _spec(".scad", "SCAD", "cad_brep", False, "#facc15", "Script paramétrique OpenSCAD", "Parametric OpenSCAD script"),
+    _spec(".scad", "SCAD", "cad_brep", True, "#facc15", "Script paramétrique OpenSCAD", "Parametric OpenSCAD script"),
+    _spec(".pycad", "PYCAD", "cad_brep", True, "#f59e0b", "Script Python CAO OpenCASCADE", "OpenCASCADE Python CAD script"),
     _spec(".sldprt", "SLDPRT", "cad_brep", False, "#dc2626", "Pièce SolidWorks", "SolidWorks part"),
     _spec(".sldasm", "SLDASM", "cad_brep", False, "#b91c1c", "Assemblage SolidWorks", "SolidWorks assembly"),
     _spec(".ipt", "IPT", "cad_brep", False, "#ea580c", "Pièce Autodesk Inventor", "Autodesk Inventor part"),
@@ -114,6 +115,18 @@ _SPECS: list[FormatSpec] = [
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.ext: spec for spec in _SPECS}
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(FORMAT_REGISTRY.keys())
+_PYCAD_COMPOUND_SUFFIXES: tuple[str, ...] = (".cad.py", ".ocp.py", ".cq.py", ".b123d.py")
+
+
+def resolve_3d_extension(filename: str) -> str:
+    """Resolve canonical 3D extension (including compound *.cad.py / *.ocp.py -> '.pycad')."""
+    low = str(filename or "").strip().lower()
+    if not low:
+        return ""
+    if low.endswith(_PYCAD_COMPOUND_SUFFIXES):
+        return ".pycad"
+    ext = Path(low).suffix.lower()
+    return ext if ext in SUPPORTED_EXTENSIONS else ""
 
 
 def get_format_spec(ext: str) -> FormatSpec | None:
@@ -209,8 +222,8 @@ def is_valid_3d_file(path: Path) -> bool:
     name = path.name
     if not name or name.startswith("._"):
         return False
-    ext = path.suffix.lower()
-    if ext not in FORMAT_REGISTRY:
+    ext = resolve_3d_extension(name)
+    if not ext or ext not in FORMAT_REGISTRY:
         return False
     try:
         st = path.stat()

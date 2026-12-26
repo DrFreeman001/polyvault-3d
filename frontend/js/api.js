@@ -1,9 +1,19 @@
 /** PolyVault 3D REST API client */
 
+function getApiToken() {
+  return document.querySelector('meta[name="polyvault-token"]')?.content || "";
+}
+
 async function requestJSON(url, options = {}) {
+  const token = getApiToken();
+  const headers = {
+    "Content-Type": "application/json",
+    ...(token ? { "X-PolyVault-Token": token } : {}),
+    ...(options.headers || {}),
+  };
   const resp = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const text = await resp.text();
   let data = {};
@@ -35,11 +45,68 @@ export const api = {
   getScanStatus: () => requestJSON("/api/scan/status"),
   cancelScan: () => requestJSON("/api/scan/cancel", { method: "POST" }),
 
+  getFolders: (drive = "", prefix = "") => {
+    const qs = new URLSearchParams();
+    if (drive) qs.set("drive", drive);
+    if (prefix) qs.set("prefix", prefix);
+    const q = qs.toString();
+    return requestJSON(q ? `/api/folders?${q}` : "/api/folders");
+  },
+
+  getSmartViews: () => requestJSON("/api/smart-views"),
+  createSmartView: (payload) =>
+    requestJSON("/api/smart-views", { method: "POST", body: JSON.stringify(payload) }),
+  deleteSmartView: (id) => requestJSON("/api/smart-views/" + id, { method: "DELETE" }),
+
+  getWatcher: () => requestJSON("/api/watcher"),
+  addWatchedFolder: (path) =>
+    requestJSON("/api/watcher", { method: "POST", body: JSON.stringify({ path }) }),
+  deleteWatchedFolder: (id) => requestJSON("/api/watcher/" + id, { method: "DELETE" }),
+  reconcileLibrary: () =>
+    requestJSON("/api/library/reconcile", { method: "POST", body: JSON.stringify({}) }),
+
+  getIntegrations: () => requestJSON("/api/integrations"),
+  openInExternalApp: (appId, modelIds) =>
+    requestJSON("/api/integrations/open", {
+      method: "POST",
+      body: JSON.stringify({ app_id: appId, model_ids: modelIds }),
+    }),
+
+  rebuildParametric: (id, parameters, confirmExecute = false) =>
+    requestJSON("/api/models/" + id + "/parametric", {
+      method: "POST",
+      body: JSON.stringify({ parameters, confirm_execute: Boolean(confirmExecute) }),
+    }),
+  getConvertUrl: (id, target) =>
+    "/api/models/" + id + "/convert?target=" + encodeURIComponent(target),
+
   queryModels: (params = {}) => {
     const qs = new URLSearchParams();
+    const allowedKeys = [
+      "q",
+      "theme",
+      "project",
+      "drive",
+      "folder_prefix",
+      "ext",
+      "family",
+      "tag",
+      "collection_id",
+      "plate_mm",
+      "min_max_dim_mm",
+      "recent_days",
+      "offline_only",
+      "favorites_only",
+      "duplicates_only",
+      "watertight_only",
+      "sort",
+      "limit",
+      "offset",
+    ];
     for (const [k, v] of Object.entries(params)) {
-      if (v !== undefined && v !== null && v !== "" && v !== false) {
-        qs.set(k, String(v));
+      if (v === undefined || v === null || v === "" || v === false) continue;
+      if (allowedKeys.includes(k) || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        qs.set(k, v === true ? "true" : String(v));
       }
     }
     return requestJSON(`/api/models?${qs.toString()}`);
@@ -59,7 +126,8 @@ export const api = {
   revealModel: (id) => requestJSON(`/api/models/${id}/reveal`, { method: "POST", body: JSON.stringify({}) }),
 
   getProjects: () => requestJSON("/api/projects"),
-  getDuplicates: (strategy = "nas_first") => requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}`),
+  getDuplicates: (strategy = "nas_first") =>
+    requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}&include_near=1`),
   quarantineDuplicates: (modelIds) =>
     requestJSON("/api/duplicates/quarantine", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
 
@@ -75,4 +143,68 @@ export const api = {
   reclassifyAll: () => requestJSON("/api/rules/reclassify", { method: "POST", body: JSON.stringify({}) }),
 
   organizeExport: (payload) => requestJSON("/api/organize/export", { method: "POST", body: JSON.stringify(payload) }),
+
+  dracoEstimate: (payload) => requestJSON("/api/draco/estimate", { method: "POST", body: JSON.stringify(payload) }),
+  dracoCompress: (payload) => requestJSON("/api/draco/compress", { method: "POST", body: JSON.stringify(payload) }),
+  dracoStatus: () => requestJSON("/api/draco/status"),
+  dracoCancel: () => requestJSON("/api/draco/cancel", { method: "POST", body: JSON.stringify({}) }),
+  getContextMenuStatus: () => requestJSON("/api/integrations/context-menu"),
+  setContextMenu: (action, lang) =>
+    requestJSON("/api/integrations/context-menu", { method: "POST", body: JSON.stringify({ action, lang }) }),
+
+  getExplorerThumbsStatus: () => requestJSON("/api/integrations/explorer-thumbnails"),
+  setExplorerThumbs: (action) =>
+    requestJSON("/api/integrations/explorer-thumbnails", { method: "POST", body: JSON.stringify({ action }) }),
+
+  getPrintAudit: (id) => requestJSON(`/api/models/${id}/print-audit`),
+  repairModelMesh: (id, targetExt = ".stl") =>
+    requestJSON(`/api/models/${id}/repair`, { method: "POST", body: JSON.stringify({ target_ext: targetExt }) }),
+
+  getNetworkPrinters: () => requestJSON("/api/printers/network"),
+  saveNetworkPrinter: (payload) =>
+    requestJSON("/api/printers/network", { method: "POST", body: JSON.stringify(payload) }),
+  deleteNetworkPrinter: (id) => requestJSON(`/api/printers/network/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  probeNetworkPrinter: (id) =>
+    requestJSON(`/api/printers/network/${encodeURIComponent(id)}/probe`, { method: "POST", body: JSON.stringify({}) }),
+  uploadToMoonraker: (printerId, modelId, startPrint = false) =>
+    requestJSON(`/api/printers/network/${encodeURIComponent(printerId)}/upload`, {
+      method: "POST",
+      body: JSON.stringify({ model_id: modelId, start_print: Boolean(startPrint) }),
+    }),
+
+  organizerPreview: (payload) =>
+    requestJSON("/api/organizer/preview", { method: "POST", body: JSON.stringify(payload) }),
+  organizerExecute: (payload) =>
+    requestJSON("/api/organizer/execute", { method: "POST", body: JSON.stringify(payload) }),
+  organizerHistory: () => requestJSON("/api/organizer/history"),
+  organizerUndo: (batchId) =>
+    requestJSON("/api/organizer/undo", { method: "POST", body: JSON.stringify({ batch_id: batchId }) }),
+
+  aiBatchStart: (payload) => requestJSON("/api/ai/batch/start", { method: "POST", body: JSON.stringify(payload) }),
+  aiBatchStatus: () => requestJSON("/api/ai/batch/status"),
+  aiBatchCancel: () => requestJSON("/api/ai/batch/cancel", { method: "POST", body: JSON.stringify({}) }),
+
+  lifecycleHeartbeat: (tabId, autoExit) =>
+    requestJSON("/api/lifecycle/heartbeat", {
+      method: "POST",
+      body: JSON.stringify(autoExit === undefined ? { tab_id: tabId } : { tab_id: tabId, auto_exit_on_close: Boolean(autoExit) }),
+    }),
+  lifecycleShutdown: () =>
+    requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
+  lifecycleClientCloseKeepalive: (tabId) => {
+    const token = getApiToken();
+    try {
+      fetch("/api/lifecycle/client-close", {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "X-PolyVault-Token": token } : {}),
+        },
+        body: JSON.stringify({ tab_id: tabId }),
+      });
+    } catch {
+      // ignore during page teardown
+    }
+  },
 };

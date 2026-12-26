@@ -32,6 +32,30 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.2
+- **Studio de Compression Draco (Moteur `DracoConv`)** : compression par lots `.drc` vérifiée (bit-exacte ou tolérance mm), protection de topologie slicer (`keep_topology`), remplacement SQLite en place préservant favoris/notes/tags/collections et **Comparaison 3D Avant/Après** en 1 clic.
+- **Intégration Desktop Windows Native & Installeur Autonome** : icône System Tray Win32 native (*Ouvrir / Scanner / Quitter*), arrêt propre du serveur, menu clic droit Explorateur Windows (`HKCU`), **DLL C++ x64 native `IThumbnailProvider`** pour les miniatures 3D dans l'Explorateur Windows, et installeur Windows autonome `PyInstaller` + `Inno Setup 6` (`tools/build_installer.ps1`).
+- **Surveillance Temps Réel en Profondeur** : détection récursive jusqu'à 16 niveaux avec notifications Win32 et rescan ciblé du sous-dossier modifié (idéal NAS).
+- **Archives Virtuelles `.zip`, `.7z` et `.rar` sans extraction** : indexation et aperçu 3D directs dans les packs `.zip`, `.7z` et `.rar` (`pack.7z::piece.stl`) avec protection stricte contre la traversée de chemins.
+- **Diagnostic « Prêt à imprimer » & Réparation 1-clic** : contrôle d'étanchéité manifold, arêtes ouvertes/non-manifold, ratio de surplombs > 45° et réparation géométrique (`trimesh` + `manifold3d`) créant une copie réparée indexée + comparaison 3D.
+- **Pont Direct Klipper / Moonraker** : supervision temps réel (températures buse/plateau, état Klipper) et envoi `.gcode`/`.bgcode` vers vos Voron 2.4 R2, RatRig V-Core 4.1 et machines Klipper.
+- **Rangement Physique Assisté avec Annulation (Rollback)** : déplacement physique sur disque/NAS par modèle d'arborescence (`{Projet}/{Thème}/{Fichier}`), **Aperçu `Dry-Run` obligatoire**, mise à jour SQLite en place et **journal d'annulation en 1 clic**.
+- **File d'attente IA Vision en Arrière-Plan** : enrichissement automatique par lots avec cadence réglable et annulation instantanée, sans jamais écraser les thèmes verrouillés.
+- **Sécurité Locale & Scalabilité 50 000+ Modèles** : protection DNS-rebinding/CSRF par jeton de session, zéro exécution de script au scan, et pagination SQLite indexée `O(page_size)`.
+
+### Nouveautés v2.0
+- **CAO Paramétrique & Personnalisation en direct (T1)** : rendu 3D B-Rep OpenCASCADE réel et édition de paramètres en direct pour `.scad` (OpenSCAD) et scripts Python OpenCASCADE `.pycad` / `*.cad.py` / `*.ocp.py` avec export `.step`/`.stl`.
+- **Archives sans extraction & `.3mf` Slicer (T2)** : indexation `.zip` sans extraction (`archive.zip::part.stl`) et métadonnées `.3mf` multi-plateaux & couleurs de filaments AMS (Bambu Studio, OrcaSlicer, PrusaSlicer).
+- **Moteur parallèle, FTS5 & Déduplication géométrique (T3)** : parsing/miniatures 3D multi-cœurs en parallèle, recherche instantanée SQLite `FTS5` et détection de quasi-doublons géométriques 3D invariants par rotation multi-formats.
+- **Surveillance en direct, NAS hors-ligne & Réassociation (T4)** : surveillance de dossiers en arrière-plan, préservation intelligente des NAS hors-ligne (badge `Offline NAS`) et réassociation automatique des fichiers déplacés via `BLAKE2b-256`.
+- **Passerelle Slicer/CAO & Convertisseur universel (T5)** : ouverture en 1 clic vers Bambu Studio, OrcaSlicer, PrusaSlicer, Cura, FreeCAD, Blender ou OpenSCAD, plus convertisseur 3D universel intégré (`STL`, `3MF`, `GLB`, `OBJ`, `PLY`, `STEP`).
+- **Studio Pro & Ergonomie (U1–U5)** :
+  - **U1** : Cage de volume d'impression 1:1 (X1C, H2D/X2D, Voron 350, RatRig 500), mise à plat sur face cliquée (*Lay-Flat*) et pied à coulisse 3D point-à-point (`mm`).
+  - **U2** : Galerie à défilement infini, fil d'Ariane arborescent et survol 4 angles.
+  - **U3** : Arbre d'assemblage multi-corps et curseur de vue éclatée (*Exploded View*).
+  - **U4** : Comparaison 3D côte à côte synchronisée et superposition Fantôme A/B.
+  - **U5** : Vues intelligentes, sélection multiple `Shift+Click`, glisser-déposer et palette de commandes `Ctrl+P`.
+
 ---
 
 ## Démarrage rapide
@@ -53,10 +77,9 @@ python polyvault.py
 
 ---
 
-## Feuille de route (Versions futures)
+## Feuille de route
 
-Prévu pour les prochaines versions — voir [docs/ROADMAP.fr.md](docs/ROADMAP.fr.md) ([English version](docs/ROADMAP.md)) :
-- **Scripts CAO paramétriques OpenCASCADE (`OCP`, `CadQuery`, `Build123d`) & OpenSCAD (`.scad`)** : visualiser ce que fait le script et l'évaluer dans un worker isolé afin d'afficher le **vrai modèle 3D généré** directement dans le Studio WebGL2.
+Consultez [docs/ROADMAP.fr.md](docs/ROADMAP.fr.md) ([English version](docs/ROADMAP.md)) pour l'historique complet des versions et les évolutions en cours (dont la branche dédiée `radiology-dicom`).
 
 ---
 

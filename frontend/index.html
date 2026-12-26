@@ -61,6 +61,13 @@
 
         <div class="nav-section">
           <div class="nav-section-head">
+            <span class="nav-label" data-i18n="nav_smart_views">Vues intelligentes</span>
+          </div>
+          <div id="sidebar-smart-views" class="nav-list"></div>
+        </div>
+
+        <div class="nav-section">
+          <div class="nav-section-head">
             <span class="nav-label" data-i18n="nav_collections">Collections</span>
             <button id="btn-new-collection" class="mini-btn" data-i18n="nav_new_col">+ Nouvelle</button>
           </div>
@@ -127,13 +134,23 @@
           <button id="btn-toggle-layout" class="icon-btn" aria-label="Grid or List">▤</button>
           <button id="btn-toggle-ui-theme" class="icon-btn" aria-label="Theme">◐</button>
           <button id="btn-toggle-lang" class="icon-btn lang-btn" aria-label="Switch language">EN</button>
+          <button id="btn-open-cmd" class="icon-btn" aria-label="Command palette" title="Ctrl+P">⌘</button>
+          <button id="btn-open-printers" class="icon-btn" aria-label="Network printers" title="Klipper / Moonraker">🖨️</button>
+          <button id="btn-open-draco" class="btn-secondary" data-i18n="btn_open_draco">🗜️ Draco</button>
           <button id="btn-open-ai" class="btn-secondary" data-i18n="btn_open_ai">✨ IA Vision</button>
           <button id="btn-open-scan" class="btn-primary">
             <span data-i18n="btn_scan_drives">⌕ Scanner les disques</span>
           </button>
+          <button id="btn-quit-app" class="icon-btn" aria-label="Quit PolyVault 3D" title="Quitter PolyVault 3D">⏻</button>
         </div>
       </header>
-      <div id="live-scan-banner" class="live-scan-banner" hidden></div>
+      <div id="live-scan-banner" class="live-scan-banner" hidden>
+        <span id="live-scan-banner-text"></span>
+        <div class="live-scan-banner-actions">
+          <button id="btn-banner-scan-details" class="btn-secondary" data-i18n="scan_banner_details">Détails</button>
+          <button id="btn-banner-scan-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+        </div>
+      </div>
 
       <div id="active-filters-bar" class="filters-bar" hidden></div>
       <main id="main-gallery" class="main-gallery" data-zone="main-gallery"></main>
@@ -144,6 +161,8 @@
           <button id="btn-batch-clear" class="link-btn" data-i18n="batch_clear">Tout désélectionner</button>
         </div>
         <div class="batch-actions">
+          <button id="btn-batch-compare" class="btn-secondary" disabled data-i18n="batch_compare_3d">⚖️ Comparer 3D</button>
+          <button id="btn-batch-draco" class="btn-secondary" data-i18n="btn_batch_draco">🗜️ Compresser Draco</button>
           <select id="batch-theme-select" class="select-ctrl" aria-label="Batch theme"></select>
           <button id="btn-batch-apply-theme" class="btn-secondary" data-i18n="batch_apply_theme">Appliquer thème</button>
           <select id="batch-collection-select" class="select-ctrl" aria-label="Batch collection"></select>
@@ -166,7 +185,22 @@
             <div id="viewer-subtitle" class="viewer-subtitle"></div>
           </div>
         </div>
-        <div class="viewer-header-actions">
+        <div id="viewer-header-actions" class="viewer-header-actions">
+          <select id="viewer-convert-select" class="select-ctrl" aria-label="Convert format">
+            <option value="" data-i18n="viewer_convert_ph">⇄ Convertir…</option>
+            <option value="stl">STL</option>
+            <option value="3mf">3MF</option>
+            <option value="glb">GLB</option>
+            <option value="obj">OBJ</option>
+            <option value="ply">PLY</option>
+            <option value="step">STEP</option>
+            <option value="drc">DRC (Draco)</option>
+          </select>
+          <div class="slicer-launch-group">
+            <select id="viewer-slicer-select" class="select-ctrl" aria-label="External Slicer or CAD"></select>
+            <button id="btn-viewer-open-slicer" class="btn-secondary" data-i18n="viewer_open_slicer">🚀 Ouvrir</button>
+            <button id="btn-viewer-moonraker" class="btn-secondary" data-i18n="viewer_send_moonraker">📡 Moonraker</button>
+          </div>
           <button id="btn-viewer-fav" class="icon-btn" aria-label="Favorite">☆</button>
           <button id="btn-viewer-capture" class="btn-secondary" data-i18n="viewer_capture">📷 Capturer la miniature</button>
           <button id="btn-viewer-reveal" class="btn-secondary" data-i18n="viewer_reveal">📂 Ouvrir dans l'Explorateur</button>
@@ -180,7 +214,7 @@
           <div id="viewer-loading" class="viewer-overlay-msg" hidden data-i18n="viewer_loading">Chargement de la géométrie 3D…</div>
           <div id="viewer-fallback" class="viewer-overlay-msg" hidden></div>
 
-          <div class="viewer-hud-top">
+          <div id="viewer-hud-top" class="viewer-hud-top">
             <div class="hud-group" role="group" aria-label="Camera views">
               <button class="hud-btn" data-cam="iso" data-i18n="viewer_cam_iso">Iso</button>
               <button class="hud-btn" data-cam="front" data-i18n="viewer_cam_front">Face</button>
@@ -188,15 +222,24 @@
               <button class="hud-btn" data-cam="right" data-i18n="viewer_cam_right">Droite</button>
               <button class="hud-btn" data-cam="fit" data-i18n="viewer_cam_fit">Recadrer</button>
             </div>
-            <div class="hud-group" role="group" aria-label="Display">
+            <div class="hud-group" role="group" aria-label="Display and printability">
               <button id="btn-3d-wireframe" class="hud-btn" aria-pressed="false" data-i18n="viewer_wireframe">Filaire</button>
               <button id="btn-3d-xray" class="hud-btn" aria-pressed="false" data-i18n="viewer_xray">Rayons X</button>
               <button id="btn-3d-grid" class="hud-btn active" aria-pressed="true" data-i18n="viewer_grid">Grille &amp; Cotes</button>
               <button id="btn-3d-turntable" class="hud-btn" aria-pressed="false" data-i18n="viewer_turntable">Rotation</button>
+              <button id="btn-3d-layflat" class="hud-btn" aria-pressed="false" data-i18n="viewer_layflat">⏓ Poser à plat</button>
+              <button id="btn-3d-measure" class="hud-btn" aria-pressed="false" data-i18n="viewer_measure">📏 Mesurer</button>
+              <select id="viewer-printer-bed" class="hud-select" aria-label="1:1 Printer Bed">
+                <option value="" data-i18n="viewer_bed_off">Plateau 1:1 : Aucun</option>
+              </select>
+            </div>
+            <div class="hud-pills-row">
+              <span id="viewer-bed-fit-pill" class="fit-pill" hidden></span>
+              <span id="viewer-measure-pill" class="dim-pill" hidden></span>
             </div>
           </div>
 
-          <div class="viewer-hud-bottom">
+          <div id="viewer-hud-bottom" class="viewer-hud-bottom">
             <div class="hud-group">
               <label for="viewer-material" class="hud-label" data-i18n="viewer_material">Matériau</label>
               <select id="viewer-material" class="hud-select" aria-label="Material">
@@ -217,11 +260,15 @@
               </select>
               <input id="section-slider" type="range" min="-50" max="50" value="50" aria-label="Section position" disabled />
             </div>
+            <div class="hud-group explode-group">
+              <label for="explode-slider" class="hud-label" data-i18n="viewer_explode">Éclater</label>
+              <input id="explode-slider" type="range" min="0" max="100" value="0" aria-label="Exploded view" />
+            </div>
             <div id="viewer-dim-pill" class="dim-pill">—</div>
           </div>
         </div>
 
-        <aside class="viewer-inspector">
+        <aside id="viewer-inspector" class="viewer-inspector">
           <div class="inspector-section">
             <h3 data-i18n="insp_metrics">Métriques géométriques</h3>
             <div id="inspector-metrics" class="metrics-grid"></div>
@@ -232,20 +279,45 @@
             <div id="inspector-printers" class="tags-wrap"></div>
           </div>
 
+          <div id="inspector-print-doctor-section" class="inspector-section">
+            <h3 data-i18n="doctor_title">Diagnostic Impression 3D &amp; Réparation</h3>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="btn-insp-print-audit" class="btn-secondary" data-i18n="doctor_audit_btn">🩺 Analyser le maillage</button>
+              <button id="btn-insp-mesh-repair" class="btn-secondary" data-i18n="doctor_repair_btn">🔧 Réparer en 1 clic</button>
+            </div>
+            <div id="inspector-print-audit-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
+          </div>
+
+          <div id="inspector-parts-section" class="inspector-section" hidden>
+            <h3 data-i18n="insp_parts_title">Pièces de l'assemblage</h3>
+            <div id="inspector-parts-list" class="parts-list"></div>
+          </div>
+
+          <div id="inspector-parametric-section" class="inspector-section" hidden>
+            <h3 data-i18n="insp_parametric_title">CAO Paramétrique</h3>
+            <div id="inspector-parametric-inputs" class="parametric-inputs-grid"></div>
+            <button id="btn-insp-rebuild-param" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_rebuild_param">⚡ Régénérer 3D</button>
+          </div>
+
+          <div id="inspector-3mf-section" class="inspector-section" hidden>
+            <h3 data-i18n="insp_3mf_title">Projet Slicer 3MF &amp; Filaments AMS</h3>
+            <div id="inspector-3mf-content" class="slicer-3mf-box"></div>
+          </div>
+
           <div class="inspector-section">
             <h3 data-i18n="insp_org">Classement &amp; Organisation</h3>
             <button id="btn-insp-ai" class="btn-secondary full-width" style="margin-bottom:8px;" data-i18n="btn_ai_classify_one">✨ Reconnaître la forme (IA)</button>
             <div id="inspector-ai-summary" class="ai-summary-box" hidden></div>
             <label class="field-label" for="insp-theme" data-i18n="insp_theme_label">Thème (verrouillé après modification)</label>
-            <select id="insp-theme" class="input-ctrl"></select>
+            <select id="insp-theme" class="input-ctrl full-width"></select>
 
             <label class="field-label" for="insp-project" data-i18n="insp_project_label">Projet</label>
-            <input id="insp-project" type="text" class="input-ctrl" />
+            <input id="insp-project" type="text" class="input-ctrl full-width" />
 
             <label class="field-label" for="insp-notes" data-i18n="insp_notes_label">Notes personnelles</label>
-            <textarea id="insp-notes" class="input-ctrl" rows="2" data-i18n-placeholder="insp_notes_ph" placeholder="Paramètres d'impression, révision, tolérances..."></textarea>
+            <textarea id="insp-notes" class="input-ctrl full-width" rows="2" data-i18n-placeholder="insp_notes_ph" placeholder="Paramètres d'impression, révision, tolérances..."></textarea>
 
-            <button id="btn-insp-save" class="btn-primary full-width" data-i18n="insp_save">Enregistrer les modifications</button>
+            <button id="btn-insp-save" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_save">Enregistrer les modifications</button>
           </div>
 
           <div class="inspector-section">
@@ -263,6 +335,50 @@
           </div>
         </aside>
       </div>
+    </div>
+  </div>
+
+  <!-- Side-by-Side 3D Comparison Modal -->
+  <div id="compare-modal" class="modal-overlay" data-zone="compare-modal" hidden role="dialog" aria-modal="true" aria-label="Compare 3D">
+    <div class="compare-dialog">
+      <div class="viewer-header">
+        <div class="viewer-title-group">
+          <h2 data-i18n="compare_modal_title">Comparaison 3D Côte-à-Côte</h2>
+        </div>
+        <div class="viewer-header-actions">
+          <label class="check-inline">
+            <input type="checkbox" id="chk-compare-sync" checked />
+            <span data-i18n="compare_sync_cams">🔗 Caméras liées</span>
+          </label>
+          <button id="btn-compare-ghost" class="btn-secondary" aria-pressed="false" data-i18n="compare_ghost_btn">👻 Superposer A/B</button>
+          <button id="btn-compare-close" class="icon-btn" aria-label="Close compare">✕</button>
+        </div>
+      </div>
+
+      <div class="compare-canvases">
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <span class="compare-tag">A</span>
+            <strong id="compare-title-a">—</strong>
+            <span id="compare-sub-a" class="muted" style="margin:0;font-size:11.5px;"></span>
+          </div>
+          <div class="compare-canvas-wrap">
+            <canvas id="compare-canvas-a" class="studio-canvas"></canvas>
+          </div>
+        </div>
+        <div class="compare-pane">
+          <div class="compare-pane-head">
+            <span class="compare-tag compare-tag-b">B</span>
+            <strong id="compare-title-b">—</strong>
+            <span id="compare-sub-b" class="muted" style="margin:0;font-size:11.5px;"></span>
+          </div>
+          <div class="compare-canvas-wrap">
+            <canvas id="compare-canvas-b" class="studio-canvas"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div id="compare-diff-strip" class="compare-diff-strip"></div>
     </div>
   </div>
 
@@ -301,6 +417,16 @@
             <button id="btn-scan-selected" class="btn-primary" data-i18n="scan_start">Lancer le scan</button>
           </div>
           <div id="folder-browser-list" class="folder-list"></div>
+        </div>
+
+        <h3 class="sub-heading" data-i18n="watcher_heading">Dossiers surveillés (Auto-Scan) &amp; Réconciliation NAS</h3>
+        <div class="watcher-bar">
+          <div class="folder-browser-bar">
+            <input id="watcher-folder-input" type="text" class="input-ctrl" data-i18n-placeholder="watcher_input_ph" placeholder="Chemin du dossier à surveiller (ex: Z:\Projets_3D)" aria-label="Watched folder path" />
+            <button id="btn-watcher-add" class="btn-secondary" data-i18n="watcher_add_btn">+ Surveiller</button>
+            <button id="btn-reconcile-nas" class="btn-secondary" data-i18n="watcher_reconcile_btn">🔄 Réconcilier NAS</button>
+          </div>
+          <div id="watcher-folders-list" class="watcher-folders-list"></div>
         </div>
 
         <div id="scan-progress-box" class="scan-progress-box" hidden>
@@ -355,6 +481,24 @@
         <button id="btn-organize-close" class="icon-btn" aria-label="Close organizer">✕</button>
       </div>
       <div class="dialog-body">
+        <div class="draco-grid-2" style="margin-bottom:10px;">
+          <div>
+            <label class="field-label" for="org-mode-select" data-i18n="org_mode_label">Mode d'organisation</label>
+            <select id="org-mode-select" class="input-ctrl full-width">
+              <option value="copy" data-i18n="org_mode_copy">Copie sécurisée (originaux intacts)</option>
+              <option value="move" data-i18n="org_mode_move">Déplacement physique assisté (avec Dry-Run &amp; Annulation)</option>
+            </select>
+          </div>
+          <div id="org-pattern-wrap" hidden>
+            <label class="field-label" for="org-pattern-select" data-i18n="org_pattern_label">Modèle d'arborescence</label>
+            <select id="org-pattern-select" class="input-ctrl full-width">
+              <option value="{project}/{theme}/{filename}">{Projet}/{Thème}/{Fichier}</option>
+              <option value="{theme}/{project}/{filename}">{Thème}/{Projet}/{Fichier}</option>
+              <option value="{theme}/{filename}">{Thème}/{Fichier}</option>
+              <option value="{family}/{theme}/{filename}">{Famille}/{Thème}/{Fichier}</option>
+            </select>
+          </div>
+        </div>
         <label class="field-label" for="org-target-path" data-i18n="org_target_label">Dossier de destination</label>
         <div class="inline-form">
           <input id="org-target-path" type="text" class="input-ctrl" data-i18n-placeholder="org_target_ph" placeholder="C:\Bibliotheque_3D_Rangee" />
@@ -362,6 +506,10 @@
           <button id="btn-org-execute" class="btn-primary" disabled data-i18n="org_execute">Copier les fichiers</button>
         </div>
         <div id="org-preview-list" class="org-preview-list"></div>
+        <div id="org-history-wrap" style="margin-top:12px;" hidden>
+          <h3 class="sub-heading" data-i18n="org_history_title">Historique des rangements physiques (Annulation 1-clic)</h3>
+          <div id="org-history-list" class="rules-list"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -375,11 +523,131 @@
       </div>
       <div class="dialog-body">
         <label class="field-label" for="col-name-input" data-i18n="col_name_label">Nom de la collection</label>
-        <input id="col-name-input" type="text" class="input-ctrl" data-i18n-placeholder="col_name_ph" placeholder="Ex: Impression Prioritaire" />
+        <input id="col-name-input" type="text" class="input-ctrl full-width" data-i18n-placeholder="col_name_ph" placeholder="Ex: Impression Prioritaire" />
         <label class="field-label" for="col-color-input" data-i18n="col_color_label">Couleur</label>
         <input id="col-color-input" type="color" class="color-input" value="#10b981" />
         <div class="dialog-footer-bar">
           <button id="btn-col-save" class="btn-primary full-width" data-i18n="col_create">Créer la collection</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pin Smart View Modal -->
+  <div id="smart-view-modal" class="modal-overlay" data-zone="smart-view-modal" hidden role="dialog" aria-modal="true" aria-label="Pin Smart View">
+    <div class="dialog-card dialog-sm">
+      <div class="dialog-header">
+        <h2 data-i18n="smart_view_modal_title">Épingler une vue intelligente</h2>
+        <button id="btn-smart-view-close" class="icon-btn" aria-label="Close">✕</button>
+      </div>
+      <div class="dialog-body">
+        <label class="field-label" for="smart-view-name-input" data-i18n="smart_view_name_label">Nom de la vue</label>
+        <input id="smart-view-name-input" type="text" class="input-ctrl full-width" data-i18n-placeholder="smart_view_name_ph" placeholder="Ex: Pièces STEP Grand Format" />
+        <label class="field-label" for="smart-view-color-input" data-i18n="col_color_label">Couleur</label>
+        <input id="smart-view-color-input" type="color" class="color-input" value="#38bdf8" />
+        <div class="dialog-footer-bar">
+          <button id="btn-smart-view-save" class="btn-primary full-width" data-i18n="smart_view_save">Épingler dans la barre latérale</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette Modal (Ctrl+P) -->
+  <div id="cmd-palette-modal" class="modal-overlay cmd-palette-overlay" data-zone="cmd-palette-modal" hidden role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="cmd-palette-card">
+      <div class="cmd-palette-head">
+        <span class="cmd-palette-icon" aria-hidden="true">⌘</span>
+        <input id="cmd-palette-input" type="search" autocomplete="off" data-i18n-placeholder="cmd_palette_ph" placeholder="Tapez une commande, vue, plateau, action… (↑/↓/Entrée)" aria-label="Command palette search" />
+        <button id="btn-cmd-close" class="icon-btn" aria-label="Close palette">✕</button>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+    </div>
+  </div>
+
+  <!-- Draco Batch Compression & Storage Gain Studio Modal -->
+  <div id="draco-modal" class="modal-overlay" data-zone="draco-modal" hidden role="dialog" aria-modal="true" aria-label="Draco Studio">
+    <div class="dialog-card dialog-lg">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="draco_modal_title">Studio de Compression Draco (.drc) — Moteur DracoConv</h2>
+          <p class="muted" data-i18n="draco_modal_sub">Compression vérifiée bit-exacte ou par tolérance mm, topologie OrcaSlicer/Bambu préservée et comparaison 3D Avant/Après.</p>
+        </div>
+        <button id="btn-draco-close" class="icon-btn" aria-label="Close Draco">✕</button>
+      </div>
+      <div class="dialog-body">
+        <div class="draco-grid-2">
+          <div>
+            <label class="field-label" for="draco-scope" data-i18n="draco_scope_label">Périmètre</label>
+            <select id="draco-scope" class="input-ctrl full-width">
+              <option value="selection" data-i18n="draco_scope_selection">Sélection actuelle</option>
+              <option value="all" data-i18n="draco_scope_all">Toute la bibliothèque</option>
+              <option value="drive" data-i18n="draco_scope_drive">Un disque / NAS spécifique</option>
+            </select>
+          </div>
+          <div id="draco-drive-wrap" hidden>
+            <label class="field-label" for="draco-drive-select" data-i18n="draco_drive_label">Disque / NAS cible</label>
+            <select id="draco-drive-select" class="input-ctrl full-width"></select>
+          </div>
+        </div>
+
+        <div class="draco-grid-2" style="margin-top:10px;">
+          <div>
+            <label class="field-label" for="draco-profile" data-i18n="draco_profile_label">Profil de qualité</label>
+            <select id="draco-profile" class="input-ctrl full-width">
+              <option value="lossless" data-i18n="draco_profile_lossless">Sans quantification (Bit-exact, 0 bit)</option>
+              <option value="orca" data-i18n="draco_profile_orca">Identique à OrcaSlicer / Bambu</option>
+              <option value="tolerance" data-i18n="draco_profile_tolerance">Tolérance garantie en mm</option>
+              <option value="fixed_bits" data-i18n="draco_profile_fixed">Quantification fixe (bits)</option>
+            </select>
+          </div>
+          <div id="draco-param-wrap" hidden>
+            <label class="field-label" id="draco-param-label" for="draco-param-input" data-i18n="draco_tol_label">Tolérance max (mm)</label>
+            <input id="draco-param-input" type="number" step="0.001" min="0.0001" max="10" value="0.001" class="input-ctrl full-width" />
+          </div>
+        </div>
+
+        <div style="margin-top:10px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;">
+          <label class="check-inline">
+            <input type="checkbox" id="chk-draco-topology" checked />
+            <span data-i18n="draco_keep_topology">Conserver la topologie slicer (évite les arêtes ouvertes)</span>
+          </label>
+          <button id="btn-draco-sample" class="btn-secondary" data-i18n="draco_sample_btn">🔬 Affiner sur échantillon réel</button>
+        </div>
+
+        <div id="draco-estimate-box" class="draco-estimate-box" style="margin-top:12px;"></div>
+
+        <div class="draco-grid-2" style="margin-top:12px;">
+          <div>
+            <label class="field-label" for="draco-originals" data-i18n="draco_originals_label">Sort des fichiers d'origine</label>
+            <select id="draco-originals" class="input-ctrl full-width">
+              <option value="keep" data-i18n="draco_orig_keep">Conserver l'original à côté (recommandé)</option>
+              <option value="mirror" data-i18n="draco_orig_mirror">Écrire dans un dossier miroir dédié</option>
+              <option value="replace_trash" data-i18n="draco_orig_replace">Remplacer sur place (Corbeille / Quarantaine ; 3MF &amp; CAO protégés)</option>
+            </select>
+          </div>
+          <div id="draco-mirror-wrap" hidden>
+            <label class="field-label" for="draco-mirror-dir" data-i18n="draco_mirror_label">Dossier miroir de destination</label>
+            <input id="draco-mirror-dir" type="text" class="input-ctrl full-width" placeholder="D:\Draco_Archive" />
+          </div>
+        </div>
+
+        <div class="dialog-footer-bar" style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+          <button id="btn-draco-start" class="btn-primary" data-i18n="draco_start_btn">🗜️ Lancer la compression Draco</button>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span id="ctx-menu-status" class="muted" style="font-size:12px;margin:0;"></span>
+            <button id="btn-ctx-menu-toggle" class="btn-secondary" data-i18n="ctx_menu_install">🖱️ Menu clic droit Windows</button>
+            <button id="btn-thumb-provider-toggle" class="btn-secondary" data-i18n="thumb_prov_install">🖼️ Miniatures Explorateur</button>
+          </div>
+        </div>
+
+        <div id="draco-progress-box" class="scan-progress-box" hidden style="margin-top:12px;">
+          <div class="progress-head">
+            <strong id="draco-status-label"></strong>
+            <button id="btn-draco-cancel" class="btn-danger-sm" data-i18n="scan_cancel">Annuler</button>
+          </div>
+          <div class="progress-bar-track"><div id="draco-progress-fill" class="progress-bar-fill"></div></div>
+          <div id="draco-telemetry" class="scan-telemetry"></div>
+          <div id="draco-results-list" class="scan-recent"></div>
         </div>
       </div>
     </div>
@@ -412,6 +680,68 @@
         <div class="dialog-footer-bar">
           <button id="btn-ai-save" class="btn-primary full-width" data-i18n="ai_save_btn">Enregistrer la configuration IA</button>
         </div>
+
+        <hr style="border:0;border-top:1px solid var(--border-subtle);margin:14px 0;" />
+        <h3 class="sub-heading" data-i18n="ai_queue_title">Auto-classement IA par lots en arrière-plan</h3>
+        <div class="draco-grid-2">
+          <div>
+            <label class="field-label" for="ai-batch-scope" data-i18n="ai_queue_scope">Périmètre</label>
+            <select id="ai-batch-scope" class="input-ctrl full-width">
+              <option value="unclassified" data-i18n="ai_scope_unclassified">Non classés / Général uniquement</option>
+              <option value="all_unlocked" data-i18n="ai_scope_all">Tous les modèles non verrouillés</option>
+              <option value="selection" data-i18n="ai_scope_selection">Sélection actuelle</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="ai-batch-delay" data-i18n="ai_queue_delay">Cadence (délai en sec)</label>
+            <input id="ai-batch-delay" type="number" min="0" max="30" step="0.1" value="0.5" class="input-ctrl full-width" />
+          </div>
+        </div>
+        <div style="margin-top:10px;display:flex;gap:8px;">
+          <button id="btn-ai-batch-start" class="btn-secondary" data-i18n="ai_queue_start">▶ Lancer en arrière-plan</button>
+          <button id="btn-ai-batch-cancel" class="btn-danger-sm" hidden data-i18n="scan_cancel">Annuler</button>
+        </div>
+        <div id="ai-batch-progress-box" class="scan-progress-box" hidden style="margin-top:10px;">
+          <div class="progress-head"><strong id="ai-batch-status-label"></strong></div>
+          <div class="progress-bar-track"><div id="ai-batch-progress-fill" class="progress-bar-fill"></div></div>
+          <div id="ai-batch-telemetry" class="scan-telemetry"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Klipper / Moonraker Network Printers Modal -->
+  <div id="printers-modal" class="modal-overlay" data-zone="printers-modal" hidden role="dialog" aria-modal="true" aria-label="Network Printers">
+    <div class="dialog-card dialog-lg">
+      <div class="dialog-header">
+        <div>
+          <h2 data-i18n="net_printers_title">Imprimantes Réseau — Pont Klipper / Moonraker</h2>
+          <p class="muted" data-i18n="net_printers_sub">Connectez vos Voron 2.4 R2, RatRig V-Core 4.1 et machines Klipper pour superviser les températures et envoyer vos .gcode.</p>
+        </div>
+        <button id="btn-printers-close" class="icon-btn" aria-label="Close printers">✕</button>
+      </div>
+      <div class="dialog-body">
+        <div id="net-printer-templates" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>
+        <div class="draco-grid-2">
+          <div>
+            <label class="field-label" for="prt-name-input" data-i18n="net_prt_name">Nom de l'imprimante</label>
+            <input id="prt-name-input" type="text" class="input-ctrl full-width" placeholder="Voron 2.4 R2 (350)" />
+          </div>
+          <div>
+            <label class="field-label" for="prt-url-input" data-i18n="net_prt_url">URL Moonraker</label>
+            <input id="prt-url-input" type="text" class="input-ctrl full-width" placeholder="http://voron350.local:7125" />
+          </div>
+        </div>
+        <div class="draco-grid-2" style="margin-top:8px;">
+          <div>
+            <label class="field-label" for="prt-apikey-input" data-i18n="net_prt_key">Clé API Moonraker (optionnel)</label>
+            <input id="prt-apikey-input" type="password" class="input-ctrl full-width" placeholder="" />
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button id="btn-prt-save" class="btn-primary full-width" data-i18n="net_prt_add">+ Ajouter / Mettre à jour</button>
+          </div>
+        </div>
+        <div id="net-printers-list" class="rules-list" style="margin-top:12px;"></div>
       </div>
     </div>
   </div>

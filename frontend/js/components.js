@@ -16,13 +16,25 @@ export function formatBytes(bytes) {
 }
 
 export function formatDims(m) {
-  if (!m.dim_x && !m.dim_y && !m.dim_z) return "—";
+  if (!m || (!m.dim_x && !m.dim_y && !m.dim_z)) return "—";
   return `${Math.round(m.dim_x)}×${Math.round(m.dim_y)}×${Math.round(m.dim_z)} mm`;
 }
 
 export function formatNumber(n) {
   const locale = getLang() === "en" ? "en-US" : "fr-FR";
   return Number(n || 0).toLocaleString(locale);
+}
+
+function getModelFlags(m) {
+  const isZip = Boolean(
+    m.is_archive_entry ||
+      m.extra_meta?.is_archive_entry ||
+      (typeof m.path === "string" && m.path.includes("::"))
+  );
+  const isOffline = Boolean(
+    m.is_offline || m.extra_meta?.is_offline || m.extra_meta?.cloud_offline
+  );
+  return { isZip, isOffline };
 }
 
 export function renderModelCard(m, selectedSet, thumbBust) {
@@ -39,18 +51,33 @@ export function renderModelCard(m, selectedSet, thumbBust) {
 
   const dispProject = translateProject(m.project_name);
   const dispTheme = translateTheme(m.theme);
+  const { isZip, isOffline } = getModelFlags(m);
+
+  const flagBadges = [
+    isZip
+      ? `<span class="card-flag-badge badge-zip" title="${escapeHtml(t("badge_zip_tip"))}">ZIP</span>`
+      : "",
+    isOffline
+      ? `<span class="card-flag-badge badge-offline" title="${escapeHtml(t("badge_offline_tip"))}">${escapeHtml(t("badge_offline"))}</span>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
 
   return `
-    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}">
-      <div class="card-thumb-wrap">
-        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" />
+    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
+      <div class="card-thumb-wrap" data-can-mv="${isOffline ? "0" : "1"}">
+        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
+        <div class="card-hover-mv" data-mv-id="${m.id}"></div>
         <div class="card-top-overlay">
-          <div style="display:flex;align-items:center;gap:6px;">
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
             <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
             <span class="format-badge" style="background:${escapeHtml(m.badge_color)}">${escapeHtml(m.format_label)}</span>
+            ${flagBadges}
           </div>
           <button class="card-fav-btn ${favClass}" data-fav-id="${m.id}" title="${escapeHtml(t("nav_favorites"))}" aria-label="${escapeHtml(m.filename)}">${favChar}</button>
         </div>
+        <div class="card-mv-indicator" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
       </div>
       <div class="card-body">
         <div class="card-title" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</div>
@@ -73,18 +100,116 @@ export function renderModelCard(m, selectedSet, thumbBust) {
 export function renderModelListRow(m, selectedSet, thumbBust) {
   const isSel = selectedSet.has(m.id);
   const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  const { isZip, isOffline } = getModelFlags(m);
+  const flagsHtml = [
+    isZip ? `<span class="card-flag-badge badge-zip">ZIP</span>` : "",
+    isOffline ? `<span class="card-flag-badge badge-offline">${escapeHtml(t("badge_offline"))}</span>` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return `
-    <div class="list-row ${isSel ? "selected" : ""}" data-model-id="${m.id}">
+    <div class="list-row ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
       <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
-      <img class="list-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" />
+      <img class="list-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
       <div style="min-width:0;">
-        <div class="card-title">${escapeHtml(m.filename)}</div>
+        <div class="card-title">${escapeHtml(m.filename)} ${flagsHtml}</div>
         <div class="mono-path" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(translateProject(m.project_name))}</div>
       </div>
       <span class="format-badge" style="background:${escapeHtml(m.badge_color)};justify-self:start;">${escapeHtml(m.format_label)}</span>
       <span class="card-theme-pill hide-mobile"><span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span>${escapeHtml(translateTheme(m.theme))}</span>
       <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);">${escapeHtml(formatDims(m))}</span>
       <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);text-align:right;">${escapeHtml(formatBytes(m.size_bytes))}</span>
+    </div>
+  `;
+}
+
+export function renderFolderExplorerBar(drive, folderPrefix, folderData) {
+  const rawCrumbs = Array.isArray(folderData?.breadcrumbs) ? folderData.breadcrumbs : null;
+  const crumbs = [
+    {
+      label: t("folders_all_roots"),
+      drive: "",
+      prefix: "",
+    },
+  ];
+
+  if (rawCrumbs && rawCrumbs.length > 0) {
+    for (const c of rawCrumbs) {
+      crumbs.push({
+        label: c.label || c.name || c.drive || c.prefix || "…",
+        drive: c.drive ?? drive ?? "",
+        prefix: c.prefix ?? c.path ?? "",
+      });
+    }
+  } else {
+    const cleanDrive = (drive || "").replace(/[\\/]+$/, "");
+    if (cleanDrive) {
+      crumbs.push({ label: cleanDrive, drive: cleanDrive, prefix: "" });
+    }
+    if (folderPrefix) {
+      const sep = folderPrefix.includes("\\") ? "\\" : "/";
+      let rel = folderPrefix;
+      if (cleanDrive && rel.toUpperCase().startsWith(cleanDrive.toUpperCase())) {
+        rel = rel.slice(cleanDrive.length).replace(/^[\\/]+/, "");
+      }
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      let acc = cleanDrive ? `${cleanDrive}${sep}` : "";
+      for (const seg of parts) {
+        acc = acc ? `${acc.replace(/[\\/]+$/, "")}${sep}${seg}` : seg;
+        crumbs.push({
+          label: seg,
+          drive: cleanDrive || (seg.endsWith(":") ? seg : ""),
+          prefix: seg.endsWith(":") && !cleanDrive ? "" : acc,
+        });
+      }
+    }
+  }
+
+  const rawFolders =
+    folderData?.folders ||
+    folderData?.subfolders ||
+    folderData?.children ||
+    folderData?.directories ||
+    folderData?.items ||
+    (Array.isArray(folderData) ? folderData : []);
+
+  const chipsHtml = rawFolders
+    .map((f) => {
+      const prefix =
+        typeof f === "string" ? f : f.prefix ?? f.folder_prefix ?? f.path ?? "";
+      const fDrive = (typeof f === "object" && f.drive) || drive || "";
+      const name =
+        typeof f === "string"
+          ? f.split(/[\\/]/).filter(Boolean).pop() || f
+          : f.name ||
+            f.label ||
+            f.folder ||
+            String(prefix).split(/[\\/]/).filter(Boolean).pop() ||
+            prefix;
+      const count = typeof f === "object" ? f.count ?? f.model_count ?? null : null;
+      return `
+        <button class="folder-chip" data-folder-drive="${escapeHtml(fDrive)}" data-folder-prefix="${escapeHtml(prefix)}">
+          <span>📁 ${escapeHtml(name)}</span>
+          ${count !== null ? `<span class="nav-count">${count}</span>` : ""}
+        </button>`;
+    })
+    .join("");
+
+  const crumbsHtml = crumbs
+    .map((c, idx) => {
+      const sepHtml = idx > 0 ? `<span class="crumb-sep">▸</span>` : "";
+      const isLast = idx === crumbs.length - 1;
+      return `${sepHtml}<button class="crumb-btn ${isLast ? "active" : ""}" data-folder-drive="${escapeHtml(c.drive)}" data-folder-prefix="${escapeHtml(c.prefix)}">${escapeHtml(c.label)}</button>`;
+    })
+    .join("");
+
+  return `
+    <div id="folder-explorer-bar" class="folder-explorer-bar">
+      <div class="folder-breadcrumbs">${crumbsHtml}</div>
+      <div class="folder-chips-row">
+        ${chipsHtml || `<span class="muted" style="font-size:12px;">${escapeHtml(t("folders_empty"))}</span>`}
+      </div>
     </div>
   `;
 }
@@ -247,8 +372,36 @@ export function renderProjectsView(projects, thumbBust) {
   `;
 }
 
-export function renderDuplicatesView(dups) {
+function normalizeNearGroups(dups) {
+  const raw =
+    dups.near_groups ||
+    dups.geometric_groups ||
+    dups.near_duplicates ||
+    dups.similar_groups ||
+    [];
+  return raw
+    .map((g) => {
+      const items =
+        g.items ||
+        g.models ||
+        (g.model_a && g.model_b ? [g.model_a, g.model_b] : []);
+      const simRaw = g.similarity_pct ?? (g.similarity !== undefined ? g.similarity * (g.similarity <= 1 ? 100 : 1) : null);
+      const similarityPct = simRaw !== null && simRaw !== undefined ? Math.round(Number(simRaw) * 10) / 10 : null;
+      return {
+        ...g,
+        items,
+        similarityPct,
+      };
+    })
+    .filter((g) => g.items.length >= 2);
+}
+
+export function renderDuplicatesView(dups, activeTab = "exact") {
   const strat = dups.strategy || "nas_first";
+  const exactGroups = dups.groups || [];
+  const nearGroups = normalizeNearGroups(dups);
+  const tierIcon = (tr) => (tr === "nas" ? "🛡️" : tr === "cloud" ? "☁️" : tr === "removable" ? "🔌" : "💻");
+
   const strategyBar = `
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
       <label for="dup-strategy-select" class="muted" style="margin:0;">${escapeHtml(t("dup_strategy_label"))}</label>
@@ -260,7 +413,82 @@ export function renderDuplicatesView(dups) {
     </div>
   `;
 
-  if (!dups.groups || dups.groups.length === 0) {
+  const tabsBar = `
+    <div class="dup-tabs-bar" role="tablist">
+      <button class="dup-tab-btn ${activeTab === "exact" ? "active" : ""}" data-dup-tab="exact" role="tab">
+        ${escapeHtml(t("dups_tab_exact"))} <span class="nav-count">${exactGroups.length}</span>
+      </button>
+      <button class="dup-tab-btn ${activeTab === "near" ? "active" : ""}" data-dup-tab="near" role="tab">
+        ${escapeHtml(t("dups_tab_near"))} <span class="nav-count">${nearGroups.length}</span>
+      </button>
+    </div>
+  `;
+
+  if (activeTab === "near") {
+    const nearHtml = nearGroups.length
+      ? nearGroups
+          .map((g) => {
+            const firstId = g.items[0].id;
+            const secondId = g.items[1].id;
+            const simBadge =
+              g.similarityPct !== null
+                ? `<span class="tag-chip">${escapeHtml(t("dups_similarity_badge", { pct: g.similarityPct }))}</span>`
+                : "";
+            return `
+              <div class="dup-group-card">
+                <div class="section-header" style="margin-bottom:8px;">
+                  <div>
+                    <strong>${escapeHtml(g.items[0].filename)}</strong>
+                    <span class="muted"> ↔ ${escapeHtml(g.items[1].filename)}</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    ${simBadge}
+                    <button class="btn-secondary" data-compare-ids="${firstId},${secondId}">${escapeHtml(t("btn_compare_3d"))}</button>
+                  </div>
+                </div>
+                ${g.items
+                  .map((it, idx) => {
+                    const tr = it.storage_tier || "local";
+                    const pairBtn =
+                      idx > 0
+                        ? `<button class="btn-secondary" data-compare-ids="${firstId},${it.id}">${escapeHtml(t("btn_compare_3d"))}</button>`
+                        : "";
+                    return `
+                      <div class="dup-item-row">
+                        <div style="min-width:0;flex:1;">
+                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
+                            <span class="format-badge" style="background:${escapeHtml(it.badge_color || "#64748b")}">${escapeHtml(it.format_label || it.ext || "3D")}</span>
+                            <span class="tier-pill ${escapeHtml(tr)}">${tierIcon(tr)} ${escapeHtml(t(`tier_${tr}`))}</span>
+                            <span class="muted" style="font-size:11.5px;margin:0;">${escapeHtml(formatDims(it))} · ${formatNumber(it.face_count)} tris · ${formatBytes(it.size_bytes)}</span>
+                          </div>
+                          <div class="mono-path">${escapeHtml(it.path)}</div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          ${pairBtn}
+                          <button class="btn-secondary" data-model-id="${it.id}">${escapeHtml(t("btn_view_3d"))}</button>
+                          <button class="btn-secondary" data-reveal-id="${it.id}">${escapeHtml(t("btn_explorer_short"))}</button>
+                        </div>
+                      </div>`;
+                  })
+                  .join("")}
+              </div>`;
+          })
+          .join("")
+      : `<div class="panel-card"><p class="muted">${escapeHtml(t("dups_near_empty"))}</p></div>`;
+
+    return `
+      <div class="section-header">
+        <div>
+          <h1>${escapeHtml(t("dups_tab_near"))} (${nearGroups.length})</h1>
+        </div>
+        ${strategyBar}
+      </div>
+      ${tabsBar}
+      ${nearHtml}
+    `;
+  }
+
+  if (exactGroups.length === 0) {
     return `
       <div class="section-header">
         <div>
@@ -269,13 +497,17 @@ export function renderDuplicatesView(dups) {
         </div>
         ${strategyBar}
       </div>
+      ${tabsBar}
     `;
   }
 
-  const tierIcon = (tr) => (tr === "nas" ? "🛡️" : tr === "cloud" ? "☁️" : tr === "removable" ? "🔌" : "💻");
-  const groupsHtml = dups.groups
-    .map(
-      (g) => `
+  const groupsHtml = exactGroups
+    .map((g) => {
+      const compareBtnHtml =
+        g.items.length >= 2
+          ? `<button class="btn-secondary" data-compare-ids="${g.items[0].id},${g.items[1].id}">${escapeHtml(t("btn_compare_3d"))}</button>`
+          : "";
+      return `
       <div class="dup-group-card">
         <div class="section-header" style="margin-bottom:8px;">
           <div>
@@ -288,7 +520,10 @@ export function renderDuplicatesView(dups) {
               })
             )}</span>
           </div>
-          <span class="tag-chip">BLAKE2b-256 ${escapeHtml(g.hash.slice(0, 12))}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            ${compareBtnHtml}
+            <span class="tag-chip">BLAKE2b-256 ${escapeHtml(g.hash.slice(0, 12))}</span>
+          </div>
         </div>
         ${g.has_cloud_copy ? `<div class="muted" style="margin-bottom:8px;font-size:12px;color:#7dd3fc;">${escapeHtml(t("dup_cloud_warn"))}</div>` : ""}
         ${g.items
@@ -315,8 +550,8 @@ export function renderDuplicatesView(dups) {
           </div>`;
           })
           .join("")}
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 
   return `
@@ -327,6 +562,7 @@ export function renderDuplicatesView(dups) {
       </div>
       ${strategyBar}
     </div>
+    ${tabsBar}
     ${groupsHtml}
   `;
 }

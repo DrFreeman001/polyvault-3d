@@ -139,6 +139,8 @@ def run_browser_verification() -> None:
             page.goto(f"{base_url}/#view=dashboard&lang=fr", wait_until="networkidle")
             _assert_no_horizontal_overflow(page, "Desktop initial")
             assert page.locator("#batch-bar").is_hidden(), "Batch bar should be hidden when 0 models selected"
+            assert page.locator("#btn-banner-scan-cancel").count() == 1, "Live scan banner must include Cancel button"
+            assert page.locator("#btn-banner-scan-details").count() == 1, "Live scan banner must include Details button"
 
             # Open Scan Modal and scan showcase folder
             page.locator("#btn-open-scan").click()
@@ -156,14 +158,19 @@ def run_browser_verification() -> None:
                 timeout=45000,
             )
             scan_modal.locator("#btn-scan-close").click()
-            page.wait_for_timeout(300)
-
+            page.wait_for_function(
+                "() => Number(document.getElementById('count-all').textContent || '0') >= 17",
+                timeout=15000,
+            )
             assert int(page.locator("#count-all").text_content() or "0") >= 17
             _assert_no_horizontal_overflow(page, "Desktop Dashboard FR")
 
             # Switch to ENGLISH (EN) and verify full translation + reload persistence!
             page.locator("#btn-toggle-lang").click()
-            page.wait_for_timeout(300)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-zone=\"sidebar\"]')?.textContent || '').includes('Mechanical & CAD Engineering')",
+                timeout=10000,
+            )
             assert page.evaluate("() => document.documentElement.lang") == "en"
             assert "Overview" in (page.locator('[data-zone="sidebar"]').text_content() or "")
             assert "Mechanical & CAD Engineering" in (page.locator('[data-zone="sidebar"]').text_content() or "")
@@ -223,6 +230,13 @@ def run_browser_verification() -> None:
             assert page.locator("#search-input").input_value() == "engrenage"
             assert page.locator(".model-card").count() >= 1
 
+            # Verify Command Palette (Ctrl+P / #btn-open-cmd) & Smart Views
+            assert page.locator("#sidebar-smart-views .nav-item").count() >= 3
+            page.locator("#btn-open-cmd").click()
+            page.locator('[data-zone="cmd-palette-modal"]').wait_for(state="visible")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
             # Restore Dark Obsidian Studio & open Studio 3D Viewer on OpenCASCADE STEP gear (EN)
             page.locator("#btn-toggle-ui-theme").click()
             page.locator(".model-card").first.click()
@@ -230,6 +244,18 @@ def run_browser_verification() -> None:
             viewer_modal.wait_for(state="visible")
             assert "Geometric Metrics" in (viewer_modal.text_content() or "")
             assert viewer_modal.locator(".fit-pill.ok").count() >= 4
+            assert viewer_modal.locator("#viewer-printer-bed").is_visible()
+            assert viewer_modal.locator("#btn-3d-measure").is_visible()
+            assert viewer_modal.locator("#explode-slider").is_visible()
+            # Test 1:1 Printer Bed Cage toggle (Bambu X1C) & Exploded View slider
+            viewer_modal.locator("#viewer-printer-bed").select_option("bambu_x1c")
+            page.wait_for_timeout(150)
+            viewer_modal.locator("#explode-slider").fill("30")
+            viewer_modal.locator("#explode-slider").dispatch_event("input")
+            page.wait_for_timeout(150)
+            viewer_modal.locator("#explode-slider").fill("0")
+            viewer_modal.locator("#explode-slider").dispatch_event("input")
+            viewer_modal.locator("#viewer-printer-bed").select_option("")
             viewer_modal.locator("#btn-insp-ai").click()
             viewer_modal.locator("#inspector-ai-summary").wait_for(state="visible", timeout=10000)
             std_step = _assert_webgl_canvas_rendered(page, "Desktop STEP gear EN")
@@ -287,6 +313,17 @@ def run_browser_verification() -> None:
             chks.nth(0).check()
             chks.nth(1).check()
             page.locator('[data-zone="batch-bar"]').wait_for(state="visible")
+
+            # Verify Side-by-Side 3D Comparison Modal (U4) when 2 models selected
+            page.locator("#btn-batch-compare").click()
+            cmp_modal = page.locator('[data-zone="compare-modal"]')
+            cmp_modal.wait_for(state="visible")
+            page.wait_for_timeout(450)
+            assert cmp_modal.locator("#compare-canvas-a").is_visible()
+            assert cmp_modal.locator("#compare-canvas-b").is_visible()
+            cmp_modal.locator("#btn-compare-close").click()
+            page.wait_for_timeout(200)
+
             page.locator("#batch-collection-select").select_option(label="Priority Prints")
             page.locator("#btn-batch-add-col").click()
             page.wait_for_timeout(350)
