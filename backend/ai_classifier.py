@@ -607,10 +607,12 @@ def suggest_rules_from_locked_models(
         if not theme:
             continue
 
-        raw_path = str(m.get("path") or "")
-        filename = str(m.get("filename") or (Path(raw_path).name if raw_path else ""))
+        raw_path = str(m.get("path") or "").replace("\\", "/").rstrip("/")
+        path_parts = [p for p in raw_path.split("/") if p]
+        raw_fname = str(m.get("filename") or "").replace("\\", "/").rstrip("/")
+        filename = raw_fname.split("/")[-1] if raw_fname else (path_parts[-1] if path_parts else "")
         stem = Path(filename).stem if filename else ""
-        parent_name = Path(raw_path).parent.name if raw_path else ""
+        parent_name = path_parts[-2] if len(path_parts) >= 2 else ""
 
         model_tokens = _tokenize_rule_text(parent_name) | _tokenize_rule_text(stem)
         for tok in model_tokens:
