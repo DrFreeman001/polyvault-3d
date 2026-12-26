@@ -190,19 +190,23 @@ def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
     return []
 
 
-def list_archive_3d_entries(
+def list_archive_3d_entries_with_crc(
     archive_path: Path,
     supported_exts: set[str] | frozenset[str],
     max_entry_bytes: int = 262_144_000,
-) -> list[tuple[str, int]]:
-    """List 3D model entries inside a .zip, .7z, or .rar archive without permanent extraction."""
+) -> list[tuple[str, int, int]]:
+    """List (member, uncompressed_size, crc32_int) for 3D entries inside .zip, .7z, or .rar.
+
+    For .zip archives, reads CRC-32 directly from the central directory with zero decompression.
+    For .7z and .rar archives, crc32_int is 0.
+    """
     norm_exts = {
         ext.lower() if ext.startswith(".") else f".{ext.lower()}"
         for ext in supported_exts
         if ext
     }
     ext = archive_path.suffix.lower()
-    results: list[tuple[str, int]] = []
+    results: list[tuple[str, int, int]] = []
 
     if ext == ".zip":
         try:
@@ -217,7 +221,7 @@ def list_archive_3d_entries(
                     if size <= 0 or size > max_entry_bytes:
                         continue
                     if _matches_3d_entry(name, norm_exts):
-                        results.append((name, size))
+                        results.append((name, size, int(info.CRC) & 0xFFFFFFFF))
         except (OSError, zipfile.BadZipFile):
             return []
         return results
@@ -227,10 +231,26 @@ def list_archive_3d_entries(
             if size <= 0 or size > max_entry_bytes:
                 continue
             if _matches_3d_entry(name, norm_exts):
-                results.append((name, size))
+                results.append((name, size, 0))
         return results
 
     return []
+
+
+def list_archive_3d_entries(
+    archive_path: Path,
+    supported_exts: set[str] | frozenset[str],
+    max_entry_bytes: int = 262_144_000,
+) -> list[tuple[str, int]]:
+    """List 3D model entries inside a .zip, .7z, or .rar archive without permanent extraction."""
+    return [
+        (name, size)
+        for name, size, _crc in list_archive_3d_entries_with_crc(
+            archive_path,
+            supported_exts,
+            max_entry_bytes=max_entry_bytes,
+        )
+    ]
 
 
 def list_zip_3d_entries(

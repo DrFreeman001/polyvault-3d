@@ -8,10 +8,12 @@ import hashlib
 import os
 import re
 import shutil
+import sqlite3
 import string
+import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
@@ -21,14 +23,14 @@ import psutil
 from backend.archive_vfs import (
     is_supported_archive_name,
     is_virtual_archive_path,
-    list_archive_3d_entries,
+    list_archive_3d_entries_with_crc,
     materialize_model_path,
     split_archive_path,
     virtual_display_filename,
 )
 from backend.classifier import classify_model
 from backend.database import LibraryDatabase
-from backend.formats import SUPPORTED_EXTENSIONS, is_valid_3d_file, resolve_3d_extension
+from backend.formats import SUPPORTED_EXTENSIONS, get_format_spec, is_valid_3d_file, resolve_3d_extension
 from backend.parsers import ParsedModel, parse_3d_file
 from backend.thumbnails import generate_model_thumbnail
 
@@ -348,6 +350,52 @@ def _is_cloud_placeholder(st: os.stat_result) -> bool:
     return bool(attrs & WIN_CLOUD_PLACEHOLDER_MASK)
 
 
+_INSTANT_THUMB_EXTS: frozenset[str] = frozenset({".3mf", ".blend", ".fcstd"})
+_NAS_SINGLE_PASS_MAX_BYTES = 64 * 1024 * 1024
+_BATCH_UPSERT_SIZE = 250
+
+
+def _stream_copy_and_hash(
+    src: Path,
+    dst: Path,
+    cancel_event: threading.Event | None = None,
+) -> str | None:
+    """Stream src sequentially once in 1 MB chunks to dst while computing BLAKE2b-256."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    try:
+        h = hashlib.blake2b(digest_size=32)
+        with src.open("rb") as fh_in, dst.open("wb") as fh_out:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
+                chunk = fh_in.read(1048576)
+                if not chunk:
+                    break
+                h.update(chunk)
+                fh_out.write(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _resolve_file_tier_cached(
+    path_str: str,
+    root_tier: str,
+    overrides: list[dict[str, str]] | None = None,
+) -> str:
+    """Resolve storage tier for a file under a scanned root with zero Win32 API calls."""
+    low = path_str.strip().lower()
+    if overrides:
+        for ov in overrides:
+            pref = str(ov.get("prefix") or "").strip().lower()
+            if pref and low.startswith(pref):
+                return str(ov.get("tier") or "local")
+    if any(marker in low for marker in CLOUD_PATH_MARKERS):
+        return "cloud"
+    return root_tier
+
+
 class ScanManager:
     def __init__(self, db: LibraryDatabase, data_dir: Path) -> None:
         self.db = db
@@ -359,13 +407,27 @@ class ScanManager:
 
         self._lock = threading.Lock()
         self._cancel_event = threading.Event()
+        self._resume_gate = threading.Event()
+        self._resume_gate.set()
+        self._pre_pause_phase = "walking"
         self._thread: threading.Thread | None = None
         self._state: dict[str, Any] = self._empty_state()
+
+        # Lazy thumbnail background worker state
+        self._thumb_lock = threading.Lock()
+        self._thumb_wake = threading.Event()
+        self._thumb_stop = threading.Event()
+        self._thumb_thread: threading.Thread | None = None
+        self._priority_thumb_ids: list[int] = []
+        self._inmem_pending_thumbs: list[dict[str, Any]] = []
 
     @staticmethod
     def _empty_state() -> dict[str, Any]:
         return {
             "status": "idle",
+            "phase": "idle",
+            "phase_index": 0,
+            "phase_total": 3,
             "roots": [],
             "started_at": 0.0,
             "started_at_iso": "",
@@ -380,6 +442,12 @@ class ScanManager:
             "scanned_dirs": 0,
             "scanned_files": 0,
             "matched_3d": 0,
+            "processed_3d": 0,
+            "total_to_process": 0,
+            "eta_sec": None,
+            "paused": False,
+            "fast_catalog": False,
+            "thumb_queue_pending": 0,
             "indexed_new": 0,
             "updated": 0,
             "skipped_unchanged": 0,
@@ -390,23 +458,253 @@ class ScanManager:
             "recent_discoveries": [],
         }
 
+    def _count_pending_thumbs(self) -> int:
+        count_fn = getattr(self.db, "count_pending_thumbnails", None)
+        if count_fn is not None:
+            try:
+                return int(count_fn())
+            except Exception:
+                return 0
+        with self._thumb_lock:
+            return len(self._inmem_pending_thumbs)
+
     def get_status(self) -> dict[str, Any]:
+        pending_thumbs = self._count_pending_thumbs()
         with self._lock:
             snap = dict(self._state)
             if snap["status"] in ("scanning", "cancelling") and snap["started_at"] > 0:
                 snap["elapsed_sec"] = round(max(0.0, time.time() - snap["started_at"]), 1)
             snap["per_drive"] = [dict(d) for d in self._state["per_drive"]]
+            snap["thumb_queue_pending"] = pending_thumbs
             return snap
+
+    def pause(self) -> dict[str, Any]:
+        """Pause an active scan cleanly without losing committed batches."""
+        self._resume_gate.clear()
+        with self._lock:
+            if self._state["status"] == "scanning":
+                cur_phase = str(self._state.get("phase") or "walking")
+                if cur_phase != "paused":
+                    self._pre_pause_phase = cur_phase
+                self._state["paused"] = True
+                self._state["status"] = "paused"
+                self._state["phase"] = "paused"
+        return self.get_status()
+
+    def resume(self) -> dict[str, Any]:
+        """Resume a paused scan."""
+        with self._lock:
+            if self._state["status"] == "paused" or self._state.get("paused"):
+                self._state["paused"] = False
+                self._state["status"] = "scanning"
+                self._state["phase"] = self._pre_pause_phase or "walking"
+        self._resume_gate.set()
+        return self.get_status()
 
     def cancel(self) -> dict[str, Any]:
         self._cancel_event.set()
+        self._resume_gate.set()
         with self._lock:
-            if self._state["status"] == "scanning":
+            self._state["paused"] = False
+            if self._state["status"] in ("scanning", "paused"):
                 self._state["status"] = "cancelling"
                 for d in self._state["per_drive"]:
                     if d.get("status") in ("queued", "scanning"):
                         d["status"] = "cancelled"
         return self.get_status()
+
+    def _wait_if_paused(self) -> bool:
+        """Block while paused; returns False if cancelled, True if safe to proceed."""
+        while not self._resume_gate.is_set() and not self._cancel_event.is_set():
+            self._resume_gate.wait(timeout=0.05)
+        return not self._cancel_event.is_set()
+
+    def _set_phase(self, phase: str, phase_index: int) -> None:
+        with self._lock:
+            self._pre_pause_phase = phase
+            self._state["phase_index"] = phase_index
+            self._state["phase_total"] = 3
+            if not self._state.get("paused"):
+                self._state["phase"] = phase
+
+    def prioritize_thumbnails(self, model_ids: list[int]) -> dict[str, Any]:
+        """Prioritize visible viewport model IDs in the lazy-thumbnail queue."""
+        clean_ids: list[int] = []
+        seen: set[int] = set()
+        for raw_id in model_ids or []:
+            try:
+                mid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if mid > 0 and mid not in seen:
+                seen.add(mid)
+                clean_ids.append(mid)
+
+        if clean_ids:
+            with self._thumb_lock:
+                merged = list(clean_ids)
+                for existing_id in self._priority_thumb_ids:
+                    if existing_id not in seen:
+                        seen.add(existing_id)
+                        merged.append(existing_id)
+                self._priority_thumb_ids = merged[:200]
+            self._wake_thumb_worker()
+
+        pending = self._count_pending_thumbs()
+        with self._lock:
+            self._state["thumb_queue_pending"] = pending
+        return {"ok": True, "pending": pending, "prioritized": len(clean_ids)}
+
+    def _wake_thumb_worker(self) -> None:
+        self._thumb_wake.set()
+        with self._thumb_lock:
+            if self._thumb_thread is None or not self._thumb_thread.is_alive():
+                self._thumb_stop.clear()
+                self._thumb_thread = threading.Thread(
+                    target=self._thumb_worker_loop,
+                    name="pv-lazy-thumbs",
+                    daemon=True,
+                )
+                self._thumb_thread.start()
+
+    def _process_one_pending_thumb(self, row: dict[str, Any]) -> None:
+        model_id = int(row["id"])
+        path_str = str(row["path"])
+        disp_name = str(row.get("filename") or virtual_display_filename(path_str))
+        sz = int(row.get("size_bytes") or 0)
+        file_tier = str(row.get("storage_tier") or "local")
+
+        cache_key = _path_cache_key(Path(path_str))
+        thumb_path = self.thumbs_dir / f"{cache_key}.png"
+        glb_path = self.cache_dir / f"{cache_key}.glb"
+        c_hash: str | None = row.get("content_hash") or None
+        parsed: ParsedModel | None = None
+
+        complete_fn = getattr(self.db, "complete_pending_thumbnail", None)
+
+        try:
+            if (
+                file_tier == "nas"
+                and not is_virtual_archive_path(path_str)
+                and 0 < sz <= _NAS_SINGLE_PASS_MAX_BYTES
+            ):
+                with tempfile.TemporaryDirectory(prefix="pv_nas_thumb_") as tmp_dir:
+                    local_tmp = Path(tmp_dir) / disp_name
+                    c_hash_new = _stream_copy_and_hash(Path(path_str), local_tmp)
+                    if c_hash_new:
+                        c_hash = c_hash or c_hash_new
+                    if not local_tmp.is_file() or not is_valid_3d_file(local_tmp):
+                        self.db.mark_missing_by_id(model_id)
+                        if complete_fn is not None:
+                            complete_fn(model_id)
+                        return
+                    parsed = parse_3d_file(local_tmp, cache_glb_path=glb_path)
+            else:
+                with materialize_model_path(path_str) as real_src:
+                    if not real_src.is_file() or not is_valid_3d_file(real_src):
+                        self.db.mark_missing_by_id(model_id)
+                        if complete_fn is not None:
+                            complete_fn(model_id)
+                        return
+                    parsed = parse_3d_file(real_src, cache_glb_path=glb_path)
+                    if c_hash is None and 0 < sz <= 32 * 1024 * 1024:
+                        c_hash = _compute_file_blake2b_full(real_src)
+        except (OSError, ValueError):
+            if complete_fn is not None:
+                complete_fn(model_id)
+            return
+
+        if parsed is None:
+            if complete_fn is not None:
+                complete_fn(model_id)
+            return
+
+        generate_model_thumbnail(parsed, thumb_path, size=512)
+        preview_glb_str = str(glb_path.with_suffix(".pc.json") if parsed.is_point_cloud else glb_path)
+        extra_meta = dict(parsed.extra_meta or {})
+        extra_meta.pop("fast_catalog_pending", None)
+
+        geometry_patch = {
+            "vertex_count": parsed.vertex_count,
+            "face_count": parsed.face_count,
+            "body_count": parsed.body_count,
+            "is_watertight": parsed.is_watertight,
+            "is_point_cloud": parsed.is_point_cloud,
+            "dim_x": parsed.dim_x,
+            "dim_y": parsed.dim_y,
+            "dim_z": parsed.dim_z,
+            "volume_cm3": parsed.volume_cm3,
+            "area_cm2": parsed.area_cm2,
+            "can_render_3d": parsed.can_render_3d,
+            "thumb_path": str(thumb_path),
+            "preview_glb_path": preview_glb_str,
+            "extra_meta": extra_meta,
+        }
+
+        if complete_fn is not None:
+            complete_fn(model_id, geometry_patch=geometry_patch)
+        else:
+            self.db.update_model_geometry(model_id, **geometry_patch)
+
+        if c_hash and not row.get("content_hash"):
+            self.db.set_content_hash(model_id, c_hash)
+
+    def _thumb_worker_loop(self) -> None:
+        while not self._thumb_stop.is_set():
+            self._thumb_wake.wait(timeout=1.5)
+            self._thumb_wake.clear()
+            if self._thumb_stop.is_set():
+                break
+
+            while not self._thumb_stop.is_set():
+                with self._thumb_lock:
+                    prio_ids = list(self._priority_thumb_ids)
+                    self._priority_thumb_ids.clear()
+
+                claim_fn = getattr(self.db, "claim_pending_thumbnails", None)
+                batch: list[dict[str, Any]] = []
+                try:
+                    if claim_fn is not None:
+                        batch = list(claim_fn(prioritize_ids=prio_ids, limit=16))
+                    else:
+                        with self._thumb_lock:
+                            if self._inmem_pending_thumbs:
+                                if prio_ids:
+                                    prio_order = {mid: idx for idx, mid in enumerate(prio_ids)}
+                                    self._inmem_pending_thumbs.sort(
+                                        key=lambda r: (
+                                            0 if int(r["id"]) in prio_order else 1,
+                                            prio_order.get(int(r["id"]), 0),
+                                        )
+                                    )
+                                batch = self._inmem_pending_thumbs[:16]
+                                self._inmem_pending_thumbs = self._inmem_pending_thumbs[16:]
+                except (sqlite3.Error, RuntimeError):
+                    return
+
+                if not batch:
+                    with self._lock:
+                        self._state["thumb_queue_pending"] = 0
+                    break
+
+                for row in batch:
+                    if self._thumb_stop.is_set():
+                        return
+                    try:
+                        self._process_one_pending_thumb(row)
+                    except (sqlite3.Error, RuntimeError):
+                        return
+                    except Exception:
+                        complete_fn = getattr(self.db, "complete_pending_thumbnail", None)
+                        if complete_fn is not None:
+                            try:
+                                complete_fn(int(row["id"]))
+                            except Exception:
+                                pass
+
+                pending = self._count_pending_thumbs()
+                with self._lock:
+                    self._state["thumb_queue_pending"] = pending
 
     def start_scan(
         self,
@@ -414,22 +712,24 @@ class ScanManager:
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
         hydrate_cloud: bool = False,
+        fast_catalog: bool = False,
     ) -> dict[str, Any]:
         prev_thread = self._thread
         if prev_thread is not None and prev_thread.is_alive() and self._state.get("status") == "cancelling":
             prev_thread.join(timeout=1.5)
         with self._lock:
             if (
-                self._state["status"] in ("scanning", "cancelling")
+                self._state["status"] in ("scanning", "cancelling", "paused")
                 and self._thread is not None
                 and self._thread.is_alive()
             ):
                 return dict(self._state)
             self._cancel_event.clear()
-            self._init_scan_state(paths)
+            self._resume_gate.set()
+            self._init_scan_state(paths, fast_catalog=fast_catalog)
             self._thread = threading.Thread(
                 target=self._run_scan,
-                args=(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud),
+                args=(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud, fast_catalog),
                 daemon=True,
             )
             self._thread.start()
@@ -441,11 +741,13 @@ class ScanManager:
         force_reindex: bool = False,
         extra_exclusions: list[str] | None = None,
         hydrate_cloud: bool = False,
+        fast_catalog: bool = False,
     ) -> dict[str, Any]:
         self._cancel_event.clear()
+        self._resume_gate.set()
         with self._lock:
-            self._init_scan_state(paths)
-        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud)
+            self._init_scan_state(paths, fast_catalog=fast_catalog)
+        self._run_scan(list(paths), force_reindex, list(extra_exclusions or []), hydrate_cloud, fast_catalog)
         return self.get_status()
 
     def scan_folder_quick(self, folder_path: str) -> dict[str, Any]:
@@ -456,12 +758,17 @@ class ScanManager:
         self.db.record_watch_event(clean)
         return self.start_scan([clean], force_reindex=False)
 
-    def _init_scan_state(self, paths: list[str]) -> None:
+    def _init_scan_state(self, paths: list[str], fast_catalog: bool = False) -> None:
         now = time.time()
         overrides = self.db.list_storage_overrides()
+        root_cache: dict[str, dict[str, str]] = {}
         per_drive = []
         for raw in paths:
-            sinfo = detect_storage_info(raw, overrides=overrides)
+            cache_key = raw.strip().lower()
+            sinfo = root_cache.get(cache_key)
+            if sinfo is None:
+                sinfo = detect_storage_info(raw, overrides=overrides)
+                root_cache[cache_key] = sinfo
             per_drive.append({
                 "root": raw,
                 "drive_label": _drive_label_for_root(raw),
@@ -472,9 +779,14 @@ class ScanManager:
                 "matched_3d": 0,
                 "elapsed_sec": 0.0,
             })
+        self._pre_pause_phase = "walking"
         self._state = self._empty_state()
         self._state.update({
             "status": "scanning",
+            "phase": "walking",
+            "phase_index": 1,
+            "phase_total": 3,
+            "fast_catalog": bool(fast_catalog),
             "roots": list(paths),
             "started_at": now,
             "started_at_iso": datetime.datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S"),
@@ -485,26 +797,52 @@ class ScanManager:
     def _walk_root_concurrent(
         self,
         root_path: Path,
+        root_tier: str,
+        root_idx: int,
         excluded: set[str],
         existing_idx: dict[str, tuple[int, int, int, str]],
+        archive_cache: dict[str, tuple[int, int, list[tuple[str, int, int]]]],
+        fallback_archive_entries: dict[tuple[str, int], list[tuple[str, int, int]]],
+        archive_crc_map: dict[tuple[str, str], int],
+        newly_listed_archives: list[tuple[str, int, int, list[tuple[str, int, int]]]],
         force_reindex: bool,
         max_workers: int,
+        started_ts: float,
+        drv_start: float,
+        prior_dirs: int,
+        prior_files: int,
+        prior_matched: int,
+        prior_errors: int,
     ) -> tuple[list[tuple[Path, Path, int, int, bool, bool]], int, int, int]:
-        """Fast multi-worker scandir traversal overlapping SMB/NAS directory RTT."""
+        """Fast multi-worker scandir traversal overlapping SMB/NAS directory RTT with 0 file opens on NAS."""
         candidates: list[tuple[Path, Path, int, int, bool, bool]] = []
         scanned_dirs = 0
         scanned_files = 0
         errors_count = 0
-        pending_dirs: list[Path] = [root_path]
+        pending_dirs: deque[Path] = deque([root_path])
         lock = threading.Lock()
+        last_dir_path = str(root_path)
 
-        def scan_one_dir(cur_dir: Path) -> tuple[list[Path], list[tuple[Path, Path, int, int, bool, bool]], int, int]:
+        def scan_one_dir(
+            cur_dir: Path,
+        ) -> tuple[
+            list[Path],
+            list[tuple[Path, Path, int, int, bool, bool]],
+            list[tuple[tuple[str, str], int]],
+            list[tuple[str, int, int, list[tuple[str, int, int]]]],
+            int,
+            int,
+            str,
+        ]:
             sub_dirs: list[Path] = []
             local_cands: list[tuple[Path, Path, int, int, bool, bool]] = []
+            local_crcs: list[tuple[tuple[str, str], int]] = []
+            local_new_archives: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
             f_cnt = 0
             e_cnt = 0
-            if self._cancel_event.is_set():
-                return sub_dirs, local_cands, f_cnt, e_cnt
+            cur_str = str(cur_dir)
+            if not self._wait_if_paused():
+                return sub_dirs, local_cands, local_crcs, local_new_archives, f_cnt, e_cnt, cur_str
             try:
                 with os.scandir(cur_dir) as it:
                     for entry in it:
@@ -520,12 +858,38 @@ class ScanManager:
                                 low_name = entry.name.lower()
                                 if is_supported_archive_name(low_name):
                                     st = entry.stat(follow_symlinks=False)
-                                    if int(st.st_size) <= 0 or _is_cloud_placeholder(st):
+                                    arch_size = int(st.st_size)
+                                    if arch_size <= 0 or _is_cloud_placeholder(st):
                                         continue
                                     zip_mtime_ns = int(st.st_mtime_ns)
-                                    for member, u_size in list_archive_3d_entries(Path(entry.path), SUPPORTED_EXTENSIONS):
+                                    arch_key = entry.path
+
+                                    cached = archive_cache.get(arch_key)
+                                    if (
+                                        not force_reindex
+                                        and cached is not None
+                                        and cached[0] == zip_mtime_ns
+                                        and cached[1] == arch_size
+                                    ):
+                                        entries_with_crc = cached[2]
+                                    elif (
+                                        not force_reindex
+                                        and (arch_key, zip_mtime_ns) in fallback_archive_entries
+                                    ):
+                                        entries_with_crc = fallback_archive_entries[(arch_key, zip_mtime_ns)]
+                                    else:
+                                        entries_with_crc = list_archive_3d_entries_with_crc(
+                                            Path(entry.path), SUPPORTED_EXTENSIONS
+                                        )
+                                        local_new_archives.append(
+                                            (arch_key, zip_mtime_ns, arch_size, entries_with_crc)
+                                        )
+
+                                    for member, u_size, crc32_int in entries_with_crc:
                                         if self._cancel_event.is_set():
                                             break
+                                        if crc32_int > 0:
+                                            local_crcs.append(((arch_key, member), crc32_int))
                                         vpath = Path(f"{entry.path}::{member}")
                                         vpath_key = str(vpath)
                                         prev_v = existing_idx.get(vpath_key)
@@ -537,7 +901,9 @@ class ScanManager:
                                             and bool(prev_v[3])
                                             and Path(prev_v[3]).is_file()
                                         )
-                                        local_cands.append((vpath, root_path, u_size, zip_mtime_ns, unchanged, False))
+                                        local_cands.append(
+                                            (vpath, root_path, u_size, zip_mtime_ns, unchanged, False)
+                                        )
                                     continue
 
                                 ext = resolve_3d_extension(entry.name)
@@ -564,38 +930,82 @@ class ScanManager:
                                 if self._cancel_event.is_set():
                                     break
                                 is_stub = _is_cloud_placeholder(st)
-                                if is_stub or is_valid_3d_file(fpath):
+                                # Zero-File-Open on NAS: defer header validation to Phase 2 parse!
+                                if root_tier == "nas" or is_stub or is_valid_3d_file(fpath):
                                     local_cands.append((fpath, root_path, sz, mtime_ns, False, is_stub))
                         except OSError:
                             e_cnt += 1
             except OSError:
                 e_cnt += 1
-            return sub_dirs, local_cands, f_cnt, e_cnt
+            return sub_dirs, local_cands, local_crcs, local_new_archives, f_cnt, e_cnt, cur_str
 
         pool = ThreadPoolExecutor(max_workers=max(1, max_workers))
         try:
             in_flight: set[Future[Any]] = set()
-            batch_limit = max(2, max_workers * 2)
+            batch_limit = 72 if root_tier == "nas" else max(4, max_workers * 3)
+            last_pub_ts = time.monotonic()
             while (pending_dirs or in_flight) and not self._cancel_event.is_set():
+                if not self._wait_if_paused():
+                    break
                 while pending_dirs and len(in_flight) < batch_limit and not self._cancel_event.is_set():
-                    nxt = pending_dirs.pop(0)
+                    if not self._resume_gate.is_set():
+                        break
+                    nxt = pending_dirs.popleft()
                     in_flight.add(pool.submit(scan_one_dir, nxt))
                 if not in_flight:
+                    if pending_dirs and not self._resume_gate.is_set():
+                        continue
                     break
                 done, in_flight = wait(in_flight, timeout=0.1, return_when=FIRST_COMPLETED)
                 for fut in done:
                     if self._cancel_event.is_set():
                         break
                     try:
-                        sub_dirs, local_cands, f_cnt, e_cnt = fut.result()
+                        sub_dirs, local_cands, local_crcs, local_new_arch, f_cnt, e_cnt, d_path = fut.result()
                     except Exception:
-                        sub_dirs, local_cands, f_cnt, e_cnt = [], [], 0, 1
+                        sub_dirs, local_cands, local_crcs, local_new_arch, f_cnt, e_cnt, d_path = (
+                            [],
+                            [],
+                            [],
+                            [],
+                            0,
+                            1,
+                            last_dir_path,
+                        )
                     with lock:
                         scanned_dirs += 1
                         scanned_files += f_cnt
                         errors_count += e_cnt
+                        last_dir_path = d_path
                         candidates.extend(local_cands)
                         pending_dirs.extend(sub_dirs)
+                        for k_crc, v_crc in local_crcs:
+                            archive_crc_map[k_crc] = v_crc
+                        if local_new_arch:
+                            newly_listed_archives.extend(local_new_arch)
+
+                now_m = time.monotonic()
+                if (now_m - last_pub_ts) >= 0.4:
+                    last_pub_ts = now_m
+                    cum_dirs = prior_dirs + scanned_dirs
+                    cum_files = prior_files + scanned_files
+                    cum_matched = prior_matched + len(candidates)
+                    cum_errors = prior_errors + errors_count
+                    elapsed = max(time.time() - started_ts, 0.01)
+                    drv_elapsed = round(max(0.0, time.time() - drv_start), 2)
+                    with self._lock:
+                        self._state["scanned_dirs"] = cum_dirs
+                        self._state["scanned_files"] = cum_files
+                        self._state["matched_3d"] = cum_matched
+                        self._state["errors_count"] = cum_errors
+                        self._state["files_per_sec"] = round(cum_files / elapsed, 1)
+                        self._state["current_path"] = last_dir_path
+                        if root_idx < len(self._state["per_drive"]):
+                            self._state["per_drive"][root_idx].update({
+                                "scanned_files": scanned_files,
+                                "matched_3d": len(candidates),
+                                "elapsed_sec": drv_elapsed,
+                            })
             if self._cancel_event.is_set():
                 for fut in in_flight:
                     fut.cancel()
@@ -604,29 +1014,69 @@ class ScanManager:
 
         return candidates, scanned_dirs, scanned_files, errors_count
 
-    def _run_scan(self, paths: list[str], force_reindex: bool, extra_exclusions: list[str], hydrate_cloud: bool) -> None:
+    def _run_scan(
+        self,
+        paths: list[str],
+        force_reindex: bool,
+        extra_exclusions: list[str],
+        hydrate_cloud: bool,
+        fast_catalog: bool = False,
+    ) -> None:
         started = self._state["started_at"] or time.time()
         excluded = set(DEFAULT_EXCLUDED_DIRS) | {e.strip().lower() for e in extra_exclusions if e.strip()}
         existing_idx = self.db.get_existing_file_index()
         custom_rules = self.db.list_rules()
         overrides = self.db.list_storage_overrides()
 
+        # Per-root storage tier cache (avoids calling Win32 APIs per file)
+        storage_info_cache: dict[str, dict[str, str]] = {}
+
+        def _get_root_storage_info(root_str: str) -> dict[str, str]:
+            key = root_str.strip().lower()
+            cached = storage_info_cache.get(key)
+            if cached is None:
+                cached = detect_storage_info(root_str, overrides=overrides)
+                storage_info_cache[key] = cached
+            return cached
+
+        # Archive cache + fallback reconstruction from existing_idx for 0 SMB opens on unchanged archives
+        get_arch_cache_fn = getattr(self.db, "get_archive_cache_map", None)
+        archive_cache: dict[str, tuple[int, int, list[tuple[str, int, int]]]] = (
+            get_arch_cache_fn() if get_arch_cache_fn is not None else {}
+        )
+        fallback_archive_entries: dict[tuple[str, int], list[tuple[str, int, int]]] = {}
+        for vpath_str, (u_sz, v_mtime_ns, _mid, _tp) in existing_idx.items():
+            if is_virtual_archive_path(vpath_str):
+                try:
+                    arch_p, member = split_archive_path(vpath_str)
+                except ValueError:
+                    continue
+                fallback_archive_entries.setdefault((str(arch_p), v_mtime_ns), []).append((member, u_sz, 0))
+
+        archive_crc_map: dict[tuple[str, str], int] = {}
+        newly_listed_archives: list[tuple[str, int, int, list[tuple[str, int, int]]]] = []
+
+        # ====================================================================
+        # PHASE 1: Zero-File-Open 24-Worker SMB Walk
+        # ====================================================================
+        self._set_phase("walking", 1)
         all_candidates: list[tuple[Path, Path, int, int, bool, bool, str]] = []
         total_dirs = 0
         total_files = 0
         total_errors = 0
 
         for idx, raw_root in enumerate(paths):
-            if self._cancel_event.is_set():
+            if not self._wait_if_paused():
                 break
             root_path = Path(raw_root)
-            sinfo = detect_storage_info(raw_root, overrides=overrides)
+            sinfo = _get_root_storage_info(raw_root)
+            root_tier = sinfo["tier"]
             drive_label = _drive_label_for_root(raw_root)
             drv_start = time.time()
 
             with self._lock:
                 self._state["current_drive"] = drive_label
-                self._state["current_drive_tier"] = sinfo["tier"]
+                self._state["current_drive_tier"] = root_tier
                 self._state["current_drive_index"] = idx + 1
                 self._state["current_path"] = raw_root
                 if idx < len(self._state["per_drive"]):
@@ -638,18 +1088,35 @@ class ScanManager:
                         self._state["per_drive"][idx]["status"] = "completed"
                 continue
 
-            # Overlap SMB/NAS RTT using 6 workers on network shares vs 2 on local disks
-            workers = 6 if sinfo["tier"] == "nas" else 2
+            workers = 24 if root_tier == "nas" else 4
             cands, d_cnt, f_cnt, e_cnt = self._walk_root_concurrent(
-                root_path, excluded, existing_idx, force_reindex, max_workers=workers
+                root_path=root_path,
+                root_tier=root_tier,
+                root_idx=idx,
+                excluded=excluded,
+                existing_idx=existing_idx,
+                archive_cache=archive_cache,
+                fallback_archive_entries=fallback_archive_entries,
+                archive_crc_map=archive_crc_map,
+                newly_listed_archives=newly_listed_archives,
+                force_reindex=force_reindex,
+                max_workers=workers,
+                started_ts=started,
+                drv_start=drv_start,
+                prior_dirs=total_dirs,
+                prior_files=total_files,
+                prior_matched=len(all_candidates),
+                prior_errors=total_errors,
             )
             total_dirs += d_cnt
             total_files += f_cnt
             total_errors += e_cnt
 
             for fpath, sroot, sz, mtime_ns, is_unchanged, is_stub in cands:
-                real_check_str = str(split_archive_path(str(fpath))[0]) if is_virtual_archive_path(str(fpath)) else str(fpath)
-                file_tier = detect_storage_info(real_check_str, overrides=overrides)["tier"]
+                real_check_str = (
+                    str(split_archive_path(str(fpath))[0]) if is_virtual_archive_path(str(fpath)) else str(fpath)
+                )
+                file_tier = _resolve_file_tier_cached(real_check_str, root_tier, overrides=overrides)
                 all_candidates.append((fpath, sroot, sz, mtime_ns, is_unchanged, is_stub, file_tier))
 
             # Mark vanished files under this online scan root as missing before upserting so moved files auto-relink
@@ -659,7 +1126,11 @@ class ScanManager:
                 for old_p, (_, _, old_mid, _) in list(existing_idx.items()):
                     old_low = old_p.lower()
                     if (
-                        (old_low == root_prefix_low or old_low.startswith(root_prefix_low + "\\") or old_low.startswith(root_prefix_low + "/"))
+                        (
+                            old_low == root_prefix_low
+                            or old_low.startswith(root_prefix_low + "\\")
+                            or old_low.startswith(root_prefix_low + "/")
+                        )
                         and old_low not in seen_in_root
                     ):
                         disk_old = split_archive_path(old_p)[0] if is_virtual_archive_path(old_p) else Path(old_p)
@@ -686,80 +1157,23 @@ class ScanManager:
             if self._cancel_event.is_set():
                 break
 
-        # 3-Stage Cryptographic Duplicate Hashing + Moved-File BLAKE2b-256 Relink Hashing
-        full_hashes: dict[str, str] = {}
-        if not self._cancel_event.is_set():
-            size_counts: Counter[int] = self.db.get_all_size_counts()
-            missing_sizes: set[int] = self.db.get_missing_sizes()
-            seen_paths = set(existing_idx.keys())
-            for fpath, _, sz, _, _, _, _ in all_candidates:
-                if str(fpath) not in seen_paths and sz > 0:
-                    size_counts[sz] += 1
-            colliding_sizes = {sz for sz, cnt in size_counts.items() if cnt >= 2}
-
-            # Collect all paths sharing a colliding size (new + pre-existing unhashed DB rows)
-            prehash_groups: dict[str, list[tuple[str, int | None]]] = {}
-            for old_id, old_path_str in self.db.get_paths_by_sizes(colliding_sizes):
-                if self._cancel_event.is_set():
-                    break
+        # Persist newly listed archives to archive_cache if supported by DB
+        if newly_listed_archives:
+            upsert_arch_fn = getattr(self.db, "upsert_archive_cache_batch", None)
+            if upsert_arch_fn is not None:
                 try:
-                    with materialize_model_path(old_path_str) as op:
-                        if op.is_file():
-                            ph = _compute_partial_prehash(op, op.stat().st_size, cancel_event=self._cancel_event)
-                            if ph:
-                                prehash_groups.setdefault(ph, []).append((old_path_str, old_id))
-                except (OSError, ValueError):
-                    continue
+                    upsert_arch_fn(newly_listed_archives)
+                except Exception:
+                    pass
 
-            for fpath, _, sz, _, _, is_stub, _ in all_candidates:
-                if self._cancel_event.is_set():
-                    break
-                p_str = str(fpath)
-                if not is_stub or hydrate_cloud:
-                    if sz in missing_sizes and p_str not in seen_paths:
-                        try:
-                            with materialize_model_path(p_str) as mp:
-                                if mp.is_file():
-                                    fh_relink = _compute_file_blake2b_full(mp, cancel_event=self._cancel_event)
-                                    if fh_relink:
-                                        full_hashes[p_str] = fh_relink
-                        except (OSError, ValueError):
-                            pass
-                    if sz in colliding_sizes:
-                        try:
-                            with materialize_model_path(p_str) as mp:
-                                if mp.is_file():
-                                    ph = _compute_partial_prehash(mp, sz, cancel_event=self._cancel_event)
-                                    if ph:
-                                        prehash_groups.setdefault(ph, []).append((p_str, None))
-                        except (OSError, ValueError):
-                            pass
-
-            # Run Stage-3 full BLAKE2b-256 hash when >= 2 files share BOTH exact size AND Stage-2 pre-hash
-            for _ph, entries in prehash_groups.items():
-                if self._cancel_event.is_set():
-                    break
-                if len(entries) < 2:
-                    continue
-                for p_str, old_id in entries:
-                    if self._cancel_event.is_set():
-                        break
-                    if p_str in full_hashes and old_id is None:
-                        continue
-                    try:
-                        with materialize_model_path(p_str) as mp:
-                            if mp.is_file():
-                                fh_digest = _compute_file_blake2b_full(mp, cancel_event=self._cancel_event)
-                                if fh_digest:
-                                    full_hashes[p_str] = fh_digest
-                                    if old_id is not None:
-                                        self.db.set_content_hash(old_id, fh_digest)
-                    except (OSError, ValueError):
-                        continue
-
+        # ====================================================================
+        # PHASE 2: Progressive Batch SQLite Upsert + Single-Pass SMB Read + fast_catalog
+        # ====================================================================
         indexed_new = 0
         updated = 0
         skipped_unchanged = 0
+        invalid_skipped = 0
+        processed_3d = 0
         fmt_counts: Counter[str] = Counter()
         recent_disc: list[dict[str, str]] = []
         to_parse: list[tuple[Path, Path, int, int, bool, str]] = []
@@ -773,15 +1187,25 @@ class ScanManager:
             fmt_counts[ext] += 1
 
             if is_unchanged:
-                if path_str in full_hashes and path_str in existing_idx:
-                    self.db.set_content_hash(existing_idx[path_str][2], full_hashes[path_str])
                 skipped_unchanged += 1
             else:
                 to_parse.append((fpath, scan_root, sz, mtime_ns, is_stub, file_tier))
 
+        missing_sizes: set[int] = self.db.get_missing_sizes() if not self._cancel_event.is_set() else set()
+
+        self._set_phase("indexing", 2)
+        with self._lock:
+            self._state.update({
+                "skipped_unchanged": skipped_unchanged,
+                "total_to_process": len(to_parse),
+                "processed_3d": 0,
+                "eta_sec": None,
+                "format_counts": dict(fmt_counts),
+            })
+
         def _parse_and_thumb_worker(item: tuple[Path, Path, int, int, bool, str]) -> dict[str, Any] | None:
             fpath, scan_root, sz, mtime_ns, is_stub, file_tier = item
-            if self._cancel_event.is_set():
+            if not self._wait_if_paused():
                 return None
             path_str = str(fpath)
             disp_name = virtual_display_filename(path_str)
@@ -789,21 +1213,70 @@ class ScanManager:
             cache_key = _path_cache_key(fpath)
             thumb_path = self.thumbs_dir / f"{cache_key}.png"
             glb_path = self.cache_dir / f"{cache_key}.glb"
-            c_hash = full_hashes.get(path_str)
+            c_hash: str | None = None
+            thumb_pending = 0
+            thumb_path_str = ""
+            preview_glb_str = ""
+
+            is_virt = is_virtual_archive_path(path_str)
+            defer_fast = (
+                fast_catalog
+                and not (is_stub and not hydrate_cloud)
+                and (
+                    file_tier == "nas"
+                    or is_virt
+                    or sz > 2 * 1024 * 1024
+                    or ext not in _INSTANT_THUMB_EXTS
+                )
+            )
 
             if is_stub and not hydrate_cloud:
                 parsed = ParsedModel(ext=ext, family="unknown", extra_meta={"cloud_placeholder": True})
+                if self._cancel_event.is_set():
+                    return None
+                generate_model_thumbnail(parsed, thumb_path, size=512)
+                thumb_path_str = str(thumb_path)
+                preview_glb_str = str(glb_path)
+            elif defer_fast:
+                spec = get_format_spec(ext)
+                parsed = ParsedModel(
+                    ext=ext,
+                    family=spec.family if spec else "unknown",
+                    can_render_3d=bool(spec.can_parse_3d if spec else False),
+                    extra_meta={"fast_catalog_pending": True},
+                )
+                thumb_pending = 1
             else:
-                with materialize_model_path(path_str) as real_src:
-                    parsed = parse_3d_file(real_src, cache_glb_path=glb_path)
-                    if c_hash is None and sz <= 32 * 1024 * 1024 and not self._cancel_event.is_set():
-                        c_hash = _compute_file_blake2b_full(real_src, cancel_event=self._cancel_event)
+                # Single-pass SMB sequential read for regular NAS files <= 64 MB
+                if file_tier == "nas" and not is_virt and sz <= _NAS_SINGLE_PASS_MAX_BYTES:
+                    with tempfile.TemporaryDirectory(prefix="pv_nas_") as tmp_dir:
+                        local_tmp = Path(tmp_dir) / disp_name
+                        c_hash = _stream_copy_and_hash(fpath, local_tmp, cancel_event=self._cancel_event)
+                        if c_hash is None or self._cancel_event.is_set():
+                            return None
+                        if not is_valid_3d_file(local_tmp):
+                            return {"invalid": True, "path_str": path_str, "ext": ext}
+                        parsed = parse_3d_file(local_tmp, cache_glb_path=glb_path)
+                else:
+                    with materialize_model_path(path_str) as real_src:
+                        if file_tier == "nas" or is_virt:
+                            if not is_valid_3d_file(real_src):
+                                return {"invalid": True, "path_str": path_str, "ext": ext}
+                        parsed = parse_3d_file(real_src, cache_glb_path=glb_path)
+                        if (
+                            c_hash is None
+                            and (sz <= 32 * 1024 * 1024 or sz in missing_sizes)
+                            and not self._cancel_event.is_set()
+                        ):
+                            c_hash = _compute_file_blake2b_full(real_src, cancel_event=self._cancel_event)
 
-            if self._cancel_event.is_set():
-                return None
-            generate_model_thumbnail(parsed, thumb_path, size=512)
+                if self._cancel_event.is_set():
+                    return None
+                generate_model_thumbnail(parsed, thumb_path, size=512)
+                thumb_path_str = str(thumb_path)
+                preview_glb_str = str(glb_path.with_suffix(".pc.json") if parsed.is_point_cloud else glb_path)
 
-            if is_virtual_archive_path(path_str):
+            if is_virt:
                 zip_disk = split_archive_path(path_str)[0]
                 classify_target = zip_disk.parent / disp_name
                 drive = zip_disk.drive.upper() if zip_disk.drive else _drive_label_for_root(str(scan_root))
@@ -837,11 +1310,13 @@ class ScanManager:
                 "volume_cm3": parsed.volume_cm3,
                 "area_cm2": parsed.area_cm2,
                 "can_render_3d": parsed.can_render_3d,
-                "thumb_path": str(thumb_path),
-                "preview_glb_path": str(glb_path.with_suffix(".pc.json") if parsed.is_point_cloud else glb_path),
+                "thumb_path": thumb_path_str,
+                "preview_glb_path": preview_glb_str,
+                "thumb_pending": thumb_pending,
                 "extra_meta": parsed.extra_meta,
             }
             return {
+                "invalid": False,
                 "record": record,
                 "auto_tags": classified.auto_tags,
                 "path_str": path_str,
@@ -850,6 +1325,90 @@ class ScanManager:
                 "theme": classified.theme,
                 "project": classified.project_name,
             }
+
+        pending_batch: list[tuple[dict[str, Any], list[str] | None]] = []
+        last_flush_ts = time.monotonic()
+        phase2_started = time.monotonic()
+        last_path_str = ""
+        has_db_thumb_queue = getattr(self.db, "claim_pending_thumbnails", None) is not None
+
+        def _flush_batch() -> None:
+            nonlocal indexed_new, updated, last_flush_ts
+            if not pending_batch:
+                return
+            batch_fn = getattr(self.db, "upsert_models_batch", None)
+            queued_any_thumb = False
+            if batch_fn is not None:
+                ins_cnt, upd_cnt, model_ids = batch_fn(pending_batch)
+                indexed_new += int(ins_cnt)
+                updated += int(upd_cnt)
+                for (rec, _tags), mid in zip(pending_batch, model_ids, strict=False):
+                    if rec.get("thumb_pending"):
+                        queued_any_thumb = True
+                        if not has_db_thumb_queue:
+                            with self._thumb_lock:
+                                self._inmem_pending_thumbs.append({
+                                    "id": int(mid),
+                                    "path": rec["path"],
+                                    "filename": rec["filename"],
+                                    "ext": rec["ext"],
+                                    "size_bytes": rec["size_bytes"],
+                                    "storage_tier": rec["storage_tier"],
+                                    "content_hash": rec.get("content_hash"),
+                                })
+            else:
+                for rec, tags in pending_batch:
+                    p_str = rec["path"]
+                    mid = self.db.upsert_model(rec, auto_tags=tags)
+                    if p_str not in existing_idx:
+                        indexed_new += 1
+                    else:
+                        updated += 1
+                    if rec.get("thumb_pending"):
+                        queued_any_thumb = True
+                        if not has_db_thumb_queue:
+                            with self._thumb_lock:
+                                self._inmem_pending_thumbs.append({
+                                    "id": int(mid),
+                                    "path": rec["path"],
+                                    "filename": rec["filename"],
+                                    "ext": rec["ext"],
+                                    "size_bytes": rec["size_bytes"],
+                                    "storage_tier": rec["storage_tier"],
+                                    "content_hash": rec.get("content_hash"),
+                                })
+            pending_batch.clear()
+            last_flush_ts = time.monotonic()
+            if queued_any_thumb:
+                self._wake_thumb_worker()
+
+            elapsed = max(time.time() - started, 0.01)
+            p2_elapsed = max(time.monotonic() - phase2_started, 0.05)
+            eta_val: float | None = None
+            if processed_3d > 0 and len(to_parse) > processed_3d:
+                rate = processed_3d / p2_elapsed
+                eta_val = round((len(to_parse) - processed_3d) / rate, 1)
+            elif len(to_parse) > 0 and processed_3d >= len(to_parse):
+                eta_val = 0.0
+
+            pending_thumbs = self._count_pending_thumbs()
+            with self._lock:
+                self._state.update({
+                    "indexed_new": indexed_new,
+                    "updated": updated,
+                    "skipped_unchanged": skipped_unchanged,
+                    "matched_3d": max(0, len(all_candidates) - invalid_skipped),
+                    "processed_3d": processed_3d,
+                    "total_to_process": len(to_parse),
+                    "eta_sec": eta_val,
+                    "thumb_queue_pending": pending_thumbs,
+                    "errors_count": total_errors,
+                    "elapsed_sec": round(elapsed, 1),
+                    "files_per_sec": round(total_files / elapsed, 1),
+                    "current_path": last_path_str,
+                    "format_counts": dict(fmt_counts),
+                    "recent_discoveries": list(recent_disc),
+                })
 
         if to_parse and not self._cancel_event.is_set():
             parse_workers = min(6, max(2, os.cpu_count() or 4))
@@ -860,15 +1419,24 @@ class ScanManager:
                 cursor = 0
                 last_progress_ts = time.monotonic()
                 while (cursor < len(to_parse) or in_flight) and not self._cancel_event.is_set():
+                    if not self._resume_gate.is_set():
+                        _flush_batch()
+                        if not self._wait_if_paused():
+                            break
+                        last_progress_ts = time.monotonic()
                     while cursor < len(to_parse) and len(in_flight) < batch_limit and not self._cancel_event.is_set():
+                        if not self._resume_gate.is_set():
+                            break
                         in_flight.add(pool.submit(_parse_and_thumb_worker, to_parse[cursor]))
                         cursor += 1
                     if not in_flight:
+                        if cursor < len(to_parse) and not self._resume_gate.is_set():
+                            continue
                         break
                     done, in_flight = wait(in_flight, timeout=0.25, return_when=FIRST_COMPLETED)
                     if done:
                         last_progress_ts = time.monotonic()
-                    elif (time.monotonic() - last_progress_ts) > 30.0:
+                    elif (time.monotonic() - last_progress_ts) > 30.0 and self._resume_gate.is_set():
                         # Recover from hung C-extension or unresponsive SMB file handle instead of stalling forever
                         total_errors += len(in_flight)
                         for hung_fut in in_flight:
@@ -885,15 +1453,21 @@ class ScanManager:
                             res_item = fut.result()
                         except Exception:
                             total_errors += 1
+                            processed_3d += 1
                             continue
                         if res_item is None:
                             continue
-                        p_str = res_item["path_str"]
-                        self.db.upsert_model(res_item["record"], auto_tags=res_item["auto_tags"])
-                        if p_str not in existing_idx:
-                            indexed_new += 1
-                        else:
-                            updated += 1
+                        processed_3d += 1
+                        if res_item.get("invalid"):
+                            invalid_skipped += 1
+                            inv_ext = res_item.get("ext", "")
+                            if inv_ext and fmt_counts.get(inv_ext, 0) > 0:
+                                fmt_counts[inv_ext] -= 1
+                                if fmt_counts[inv_ext] <= 0:
+                                    del fmt_counts[inv_ext]
+                            continue
+                        last_path_str = res_item["path_str"]
+                        pending_batch.append((res_item["record"], res_item["auto_tags"]))
                         recent_disc.append({
                             "filename": res_item["filename"],
                             "ext": res_item["ext"],
@@ -902,40 +1476,149 @@ class ScanManager:
                         })
                         recent_disc = recent_disc[-10:]
 
-                        elapsed = max(time.time() - started, 0.01)
-                        with self._lock:
-                            self._state.update({
-                                "indexed_new": indexed_new,
-                                "updated": updated,
-                                "skipped_unchanged": skipped_unchanged,
-                                "errors_count": total_errors,
-                                "elapsed_sec": round(elapsed, 1),
-                                "files_per_sec": round(total_files / elapsed, 1),
-                                "current_path": p_str,
-                                "format_counts": dict(fmt_counts),
-                                "recent_discoveries": list(recent_disc),
-                            })
+                        if (
+                            len(pending_batch) >= _BATCH_UPSERT_SIZE
+                            or (time.monotonic() - last_flush_ts) >= 1.0
+                        ):
+                            _flush_batch()
                 if self._cancel_event.is_set():
                     for fut in in_flight:
                         fut.cancel()
             finally:
+                _flush_batch()
                 pool.shutdown(wait=not self._cancel_event.is_set(), cancel_futures=True)
+
+        # ====================================================================
+        # PHASE 3: 8-Worker Parallel Stage-2/3 Cryptographic Deduplication
+        # ====================================================================
+        if not self._cancel_event.is_set() and self._wait_if_paused():
+            self._set_phase("deduplicating", 3)
+            with self._lock:
+                self._state["eta_sec"] = None
+
+            size_counts: Counter[int] = self.db.get_all_size_counts()
+            colliding_sizes = {sz for sz, cnt in size_counts.items() if cnt >= 2}
+            unhashed_rows: list[tuple[int, str]] = (
+                self.db.get_paths_by_sizes(colliding_sizes) if colliding_sizes else []
+            )
+
+            if unhashed_rows and not self._cancel_event.is_set():
+                known_size_by_path: dict[str, int] = {p: info[0] for p, info in existing_idx.items()}
+                for fpath, _, sz, _, _, _, _ in all_candidates:
+                    known_size_by_path[str(fpath)] = sz
+
+                def _stage2_worker(row_item: tuple[int, str]) -> tuple[int, str, int, str | None]:
+                    mid, p_str = row_item
+                    if not self._wait_if_paused():
+                        return mid, p_str, 0, None
+                    known_sz = known_size_by_path.get(p_str, 0)
+                    if is_virtual_archive_path(p_str):
+                        try:
+                            arch_p, member = split_archive_path(p_str)
+                            crc_val = archive_crc_map.get((str(arch_p), member), 0)
+                            if crc_val > 0 and known_sz > 0:
+                                return mid, p_str, known_sz, f"zipcrc:{known_sz}:{crc_val:08x}"
+                        except ValueError:
+                            pass
+                    try:
+                        with materialize_model_path(p_str) as mp:
+                            if mp.is_file():
+                                fsz = known_sz if known_sz > 0 else int(mp.stat().st_size)
+                                ph = _compute_partial_prehash(mp, fsz, cancel_event=self._cancel_event)
+                                return mid, p_str, fsz, ph
+                    except (OSError, ValueError):
+                        pass
+                    return mid, p_str, known_sz, None
+
+                prehash_groups: dict[str, list[tuple[int, str]]] = {}
+                unhashed_by_size: dict[int, list[tuple[int, str]]] = {}
+
+                with ThreadPoolExecutor(max_workers=8) as dedup_pool:
+                    futs = [dedup_pool.submit(_stage2_worker, item) for item in unhashed_rows]
+                    for fut in futs:
+                        if self._cancel_event.is_set():
+                            break
+                        try:
+                            mid, p_str, fsz, ph = fut.result()
+                        except Exception:
+                            continue
+                        if fsz > 0:
+                            unhashed_by_size.setdefault(fsz, []).append((mid, p_str))
+                        if ph:
+                            prehash_groups.setdefault(ph, []).append((mid, p_str))
+
+                    # Stage-3 targets: prehash collisions OR lone unhashed file whose colliding twin is already hashed
+                    stage3_map: dict[int, str] = {}
+                    for entries in prehash_groups.values():
+                        if len(entries) >= 2:
+                            for mid, p_str in entries:
+                                stage3_map[mid] = p_str
+                    for fsz, entries in unhashed_by_size.items():
+                        if len(entries) == 1 and size_counts.get(fsz, 0) >= 2:
+                            mid, p_str = entries[0]
+                            stage3_map[mid] = p_str
+
+                    def _stage3_worker(pair: tuple[int, str]) -> tuple[int, str | None]:
+                        mid, p_str = pair
+                        if not self._wait_if_paused():
+                            return mid, None
+                        try:
+                            with materialize_model_path(p_str) as mp:
+                                if mp.is_file():
+                                    digest = _compute_file_blake2b_full(mp, cancel_event=self._cancel_event)
+                                    return mid, digest
+                        except (OSError, ValueError):
+                            pass
+                        return mid, None
+
+                    hash_pairs: list[tuple[int, str]] = []
+                    if stage3_map and not self._cancel_event.is_set():
+                        s3_futs = [dedup_pool.submit(_stage3_worker, item) for item in stage3_map.items()]
+                        for fut in s3_futs:
+                            if self._cancel_event.is_set():
+                                break
+                            try:
+                                mid, digest = fut.result()
+                            except Exception:
+                                continue
+                            if digest:
+                                hash_pairs.append((mid, digest))
+
+                if hash_pairs:
+                    set_hashes_batch_fn = getattr(self.db, "set_content_hashes_batch", None)
+                    if set_hashes_batch_fn is not None:
+                        for i in range(0, len(hash_pairs), 500):
+                            set_hashes_batch_fn(hash_pairs[i : i + 500])
+                    else:
+                        for mid, digest in hash_pairs:
+                            self.db.set_content_hash(mid, digest)
 
         if not self._cancel_event.is_set() or indexed_new > 0 or updated > 0:
             self.db.recompute_duplicates()
+
         finished = time.time()
         final_status = "cancelled" if self._cancel_event.is_set() else "completed"
-        self.db.record_scan_history(paths, started, finished, len(all_candidates), indexed_new, skipped_unchanged, final_status)
+        final_matched = max(0, len(all_candidates) - invalid_skipped)
+        self.db.record_scan_history(paths, started, finished, final_matched, indexed_new, skipped_unchanged, final_status)
+        pending_thumbs = self._count_pending_thumbs()
 
         with self._lock:
             self._state.update({
                 "status": final_status,
+                "phase": final_status,
+                "phase_index": 3 if final_status == "completed" else self._state.get("phase_index", 0),
+                "phase_total": 3,
+                "paused": False,
+                "eta_sec": 0.0 if final_status == "completed" else None,
+                "thumb_queue_pending": pending_thumbs,
                 "finished_at": finished,
                 "finished_at_iso": datetime.datetime.fromtimestamp(finished).strftime("%Y-%m-%d %H:%M:%S"),
                 "elapsed_sec": round(max(0.0, finished - started), 2),
                 "scanned_dirs": total_dirs,
                 "scanned_files": total_files,
-                "matched_3d": len(all_candidates),
+                "matched_3d": final_matched,
+                "processed_3d": processed_3d,
+                "total_to_process": len(to_parse),
                 "indexed_new": indexed_new,
                 "updated": updated,
                 "skipped_unchanged": skipped_unchanged,
