@@ -2,6 +2,12 @@
 
 # PolyVault 3D — Roadmap
 
+## v2.4 — Released (Completed)
+- [x] **NAS Turbo 3-Phase Scan Pipeline**: 24-worker zero-file-open SMB discovery, progressive batch SQLite indexing with single-pass sequential NAS reads + on-the-fly `BLAKE2b-256`, and 8-worker parallel deduplication with `.zip` CRC32 pre-hashing.
+- [x] **Fast NAS Catalog & Viewport Lazy Thumbnails**: Instant catalog indexing with background 3D thumbnail generation and debounced viewport prioritization (`/api/thumbnails/prioritize`).
+- [x] **Scan UX & Live Streaming Gallery**: Visual 3-Phase Pipeline Stepper, live progress & ETA counter, pending thumbnail badge, Pause/Resume scan controls (`/api/scan/pause`, `/api/scan/resume`), and live gallery streaming during active scans.
+- [x] **150,000+ Model SQLite WAL & Archive Cache**: Batched SQLite upserts/hashes and persistent archive central-directory caching for zero-reopen incremental rescans.
+
 ## v2.3 — Released (Completed)
 - [x] **Bambu Lab LAN Bridge (MQTT TLS + Implicit FTPS)**: Direct LAN telemetry and `.3mf`/`.gcode` upload for Bambu Lab X1C & H2D/X2D alongside Klipper/Moonraker.
 - [x] **Live Parametric CAD Script Editor**: In-studio source editor for OpenCASCADE `.pycad` and OpenSCAD `.scad` with unsaved live B-Rep preview (`Ctrl+Enter`) and atomic disk save (`Ctrl+S`).

@@ -43,7 +43,14 @@ export const api = {
   browseDir: (path = "") => requestJSON(`/api/fs/browse?path=${encodeURIComponent(path)}`),
   startScan: (payload) => requestJSON("/api/scan/start", { method: "POST", body: JSON.stringify(payload) }),
   getScanStatus: () => requestJSON("/api/scan/status"),
+  pauseScan: () => requestJSON("/api/scan/pause", { method: "POST", body: JSON.stringify({}) }),
+  resumeScan: () => requestJSON("/api/scan/resume", { method: "POST", body: JSON.stringify({}) }),
   cancelScan: () => requestJSON("/api/scan/cancel", { method: "POST" }),
+  prioritizeThumbnails: (modelIds) =>
+    requestJSON("/api/thumbnails/prioritize", {
+      method: "POST",
+      body: JSON.stringify({ model_ids: modelIds }),
+    }),
 
   getFolders: (drive = "", prefix = "") => {
     const qs = new URLSearchParams();
