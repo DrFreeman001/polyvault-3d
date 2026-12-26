@@ -143,7 +143,7 @@ def try_forward_to_running_server(data_dir: Path, target_path: Path, mode: str =
 
 
 def try_get_running_server_url(data_dir: Path) -> str | None:
-    """Return the URL of an already-running local instance sharing this data_dir, if alive."""
+    """Return the URL of an already-running local v2.2+ instance sharing this data_dir, if alive."""
     session_file = Path(data_dir) / ".server_session.json"
     if not session_file.is_file():
         return None
@@ -155,8 +155,14 @@ def try_get_running_server_url(data_dir: Path) -> str | None:
         req = urllib.request.Request(f"{base_url}/api/lifecycle/status", method="GET")
         with urllib.request.urlopen(req, timeout=1.5) as resp:
             if resp.status == 200:
-                return base_url
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(payload, dict) and ("active_clients" in payload or "auto_exit_on_close" in payload):
+                    return base_url
     except Exception:
+        try:
+            session_file.unlink()
+        except OSError:
+            pass
         return None
     return None
 

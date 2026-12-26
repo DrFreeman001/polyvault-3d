@@ -70,6 +70,9 @@ Name: "explorerthumbs"; Description: "{cm:ExplorerThumbs}"
 
 [Files]
 Source: "{#Root}\dist\PolyVault3D\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifndef IsRadiology
+Source: "{#Root}\build\win_thumb\PolyVaultThumbProvider.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 Source: "{#Root}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 

@@ -1132,6 +1132,20 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
     family = spec.family if spec else "unknown"
     parsed = ParsedModel(ext=ext, family=family)
 
+    # Guard against multi-hundred-MB CAD/mesh monsters freezing bulk scan worker threads
+    try:
+        st_size = path.stat().st_size
+        cad_limit = 80 * 1024 * 1024
+        general_limit = 250 * 1024 * 1024
+        if (ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp", ".fcstd") and st_size > cad_limit) or (
+            st_size > general_limit
+        ):
+            parsed.extra_meta["large_file_deferred"] = True
+            parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+            return parsed
+    except OSError:
+        pass
+
     try:
         if ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp"):
             parsed = _parse_ocp_file(path, parsed)
