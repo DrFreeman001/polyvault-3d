@@ -29,6 +29,7 @@ FAMILY_LABELS_FR: dict[str, str] = {
     "cad_brep": "CAO & Ingénierie Mécanique",
     "dcc_game": "Création 3D, Jeux & Voxels",
     "point_cloud": "Scans 3D & Nuages de Points",
+    "radiology_dicom": "Radiologie Médicale & CBCT Dentaire",
 }
 
 FAMILY_LABELS_EN: dict[str, str] = {
@@ -37,6 +38,7 @@ FAMILY_LABELS_EN: dict[str, str] = {
     "cad_brep": "CAD & Mechanical Engineering",
     "dcc_game": "3D Creation, Games & Voxels",
     "point_cloud": "3D Scans & Point Clouds",
+    "radiology_dicom": "Medical Radiology & Dental CBCT",
 }
 
 
@@ -111,6 +113,9 @@ _SPECS: list[FormatSpec] = [
     _spec(".xyz", "XYZ", "point_cloud", True, "#2dd4bf", "Nuage de points 3D XYZ", "3D XYZ point cloud"),
     _spec(".pts", "PTS", "point_cloud", True, "#14b8a6", "Nuage de points 3D PTS", "3D PTS point cloud"),
     _spec(".pcd", "PCD", "point_cloud", True, "#0d9488", "Point Cloud Data (PCL)", "Point Cloud Data (PCL)"),
+    # Medical Radiology & Dental CBCT DICOM
+    _spec(".dcm", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
+    _spec(".dicom", "DICOM", "radiology_dicom", True, "#06b6d4", "Volume DICOM 3D / Coupes MPR CBCT & CT", "DICOM 3D Volume / CBCT & CT MPR Slices"),
 ]
 
 FORMAT_REGISTRY: dict[str, FormatSpec] = {spec.ext: spec for spec in _SPECS}

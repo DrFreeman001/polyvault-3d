@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import io
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +22,10 @@ WINDOW_PRESETS: dict[str, dict[str, Any]] = {
     "lung": {"label_en": "Lung", "label_fr": "Poumons", "wl": -600.0, "ww": 1500.0},
     "brain": {"label_en": "Brain", "label_fr": "Cerveau", "wl": 40.0, "ww": 80.0},
 }
+
+_VOLUME_CACHE_LOCK = threading.Lock()
+_VOLUME_LRU_CACHE: OrderedDict[tuple[str, str, int], tuple[DicomSeriesInfo, np.ndarray]] = OrderedDict()
+_VOLUME_CACHE_MAX = 2
 
 
 @dataclass
@@ -41,15 +48,10 @@ def _safe_float(val: Any, default: float) -> float:
         return default
 
 
-def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
-    """Scan a directory for DICOM (.dcm / .dicom) slices and group them into 3D Series volumes."""
-    root = Path(root_dir)
+def _build_series_from_files(file_paths: list[Path], anonymize: bool = True) -> list[DicomSeriesInfo]:
     grouped: dict[str, list[tuple[float, int, Path, pydicom.Dataset]]] = {}
-
-    for fp in root.rglob("*"):
-        if not fp.is_file():
-            continue
-        if fp.suffix.lower() not in (".dcm", ".dicom"):
+    for fp in file_paths:
+        if not fp.is_file() or fp.suffix.lower() not in (".dcm", ".dicom"):
             continue
         try:
             ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
@@ -63,17 +65,12 @@ def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSerie
 
     series_list: list[DicomSeriesInfo] = []
     for suid, entries in grouped.items():
-        # Sort by physical Z position first, then InstanceNumber
         entries.sort(key=lambda x: (x[0], x[1], x[2].name))
         ref_ds = entries[0][3]
         study_uid = str(getattr(ref_ds, "StudyInstanceUID", ""))
         modality = str(getattr(ref_ds, "Modality", "CT"))
         desc = str(getattr(ref_ds, "SeriesDescription", "") or f"{modality} Series")
-
-        if anonymize:
-            patient_label = f"ANON-{suid[-8:]}"
-        else:
-            patient_label = str(getattr(ref_ds, "PatientName", "Unknown"))
+        patient_label = f"ANON-{suid[-8:]}" if anonymize else str(getattr(ref_ds, "PatientName", "Unknown"))
 
         ps = getattr(ref_ds, "PixelSpacing", None)
         dy = _safe_float(ps[0], 1.0) if (ps is not None and len(ps) >= 2) else 1.0
@@ -101,6 +98,22 @@ def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSerie
     return series_list
 
 
+def scan_dicom_series(root_dir: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
+    """Recursively scan a directory for DICOM (.dcm / .dicom) slices and group them into 3D Series volumes."""
+    root = Path(root_dir)
+    files = [fp for fp in root.rglob("*") if fp.is_file() and fp.suffix.lower() in (".dcm", ".dicom")]
+    return _build_series_from_files(files, anonymize=anonymize)
+
+
+def group_dicom_dir_shallow(dir_path: Path, anonymize: bool = True) -> list[DicomSeriesInfo]:
+    """Group direct .dcm/.dicom files inside a single directory into 3D Series volumes (non-recursive)."""
+    folder = Path(dir_path)
+    if not folder.is_dir():
+        return []
+    files = [fp for fp in folder.iterdir() if fp.is_file() and fp.suffix.lower() in (".dcm", ".dicom")]
+    return _build_series_from_files(files, anonymize=anonymize)
+
+
 def load_hu_volume(series: DicomSeriesInfo) -> np.ndarray:
     """Stack sorted DICOM slices into a calibrated 3D Hounsfield Unit (HU) float32 volume (Z, Y, X)."""
     slices: list[np.ndarray] = []
@@ -115,6 +128,42 @@ def load_hu_volume(series: DicomSeriesInfo) -> np.ndarray:
     return np.stack(slices, axis=0)
 
 
+def get_cached_series_from_file(
+    slice_file: Path,
+    *,
+    anonymize: bool = True,
+) -> tuple[DicomSeriesInfo, np.ndarray]:
+    """Resolve the full DICOM series containing slice_file and return (DicomSeriesInfo, HU volume) via 2-entry LRU cache."""
+    fp = Path(slice_file).resolve()
+    if not fp.is_file():
+        raise FileNotFoundError(f"Fichier DICOM introuvable : {fp}")
+    ds = pydicom.dcmread(str(fp), stop_before_pixels=True, force=True)
+    target_uid = str(getattr(ds, "SeriesInstanceUID", "") or fp.parent.name)
+
+    series_list = group_dicom_dir_shallow(fp.parent, anonymize=anonymize)
+    matched = next((s for s in series_list if s.series_uid == target_uid), None)
+    if matched is None:
+        if series_list:
+            matched = series_list[0]
+        else:
+            raise ValueError(f"Aucune série DICOM lisible dans {fp.parent}")
+
+    cache_key = (str(fp.parent), matched.series_uid, len(matched.slice_paths))
+    with _VOLUME_CACHE_LOCK:
+        cached = _VOLUME_LRU_CACHE.get(cache_key)
+        if cached is not None:
+            _VOLUME_LRU_CACHE.move_to_end(cache_key)
+            return cached
+
+    vol = load_hu_volume(matched)
+    with _VOLUME_CACHE_LOCK:
+        _VOLUME_LRU_CACHE[cache_key] = (matched, vol)
+        _VOLUME_LRU_CACHE.move_to_end(cache_key)
+        while len(_VOLUME_LRU_CACHE) > _VOLUME_CACHE_MAX:
+            _VOLUME_LRU_CACHE.popitem(last=False)
+    return matched, vol
+
+
 def _apply_hu_window(slice_2d: np.ndarray, wl: float, ww: float) -> Image.Image:
     low = wl - ww * 0.5
     high = wl + ww * 0.5
@@ -123,15 +172,13 @@ def _apply_hu_window(slice_2d: np.ndarray, wl: float, ww: float) -> Image.Image:
     return Image.fromarray(u8, mode="L").convert("RGB")
 
 
-def render_mpr_orthoslices_png(
+def _render_mpr_orthoslices_image(
     series: DicomSeriesInfo,
-    out_png: Path,
+    vol: np.ndarray,
     window_center: float = 800.0,
     window_width: float = 2500.0,
     size: int = 512,
-) -> Path:
-    """Render a 2x2 MPR (Axial, Coronal, Sagittal + HU metadata) PNG preview."""
-    vol = load_hu_volume(series)
+) -> Image.Image:
     nz, ny, nx = vol.shape
     axial = _apply_hu_window(vol[nz // 2, :, :], window_center, window_width)
     coronal = _apply_hu_window(vol[:, ny // 2, :][::-1, :], window_center, window_width)
@@ -152,7 +199,6 @@ def render_mpr_orthoslices_png(
         draw.rectangle((ox + 2, oy + 2, ox + half - 2, oy + half - 2), outline=(56, 189, 248))
         draw.text((ox + 8, oy + 6), label, fill=(56, 189, 248), font=font)
 
-    # Bottom-right clinical metadata card
     mx, my = half + 12, half + 14
     info_lines = [
         f"Modality: {series.modality}",
@@ -164,26 +210,110 @@ def render_mpr_orthoslices_png(
     ]
     for i, line in enumerate(info_lines):
         draw.text((mx, my + i * 24), line, fill=(226, 232, 240), font=font)
+    return canvas
 
+
+def render_mpr_orthoslices_png_bytes(
+    series: DicomSeriesInfo,
+    vol: np.ndarray,
+    window_center: float = 800.0,
+    window_width: float = 2500.0,
+    size: int = 512,
+) -> bytes:
+    """Render a 2x2 MPR preview directly into PNG bytes."""
+    im = _render_mpr_orthoslices_image(series, vol, window_center=window_center, window_width=window_width, size=size)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def render_mpr_orthoslices_png(
+    series: DicomSeriesInfo,
+    out_png: Path,
+    window_center: float = 800.0,
+    window_width: float = 2500.0,
+    size: int = 512,
+) -> Path:
+    """Render a 2x2 MPR (Axial, Coronal, Sagittal + HU metadata) PNG preview."""
+    vol = load_hu_volume(series)
+    canvas = _render_mpr_orthoslices_image(series, vol, window_center=window_center, window_width=window_width, size=size)
     out_png.parent.mkdir(parents=True, exist_ok=True)
     canvas.save(out_png, format="PNG", optimize=True)
     return out_png
+
+
+def render_single_mpr_slice_png_bytes(
+    series: DicomSeriesInfo,
+    vol: np.ndarray,
+    *,
+    plane: str = "axial",
+    index: int | None = None,
+    wl: float = 800.0,
+    ww: float = 2500.0,
+    size: int = 360,
+) -> bytes:
+    """Render a single calibrated Axial/Coronal/Sagittal MPR slice preserving physical mm aspect ratio."""
+    nz, ny, nx = vol.shape
+    dz, dy, dx = series.spacing_mm
+    p = str(plane or "axial").strip().lower()
+
+    if p == "coronal":
+        idx = (ny // 2) if index is None else max(0, min(ny - 1, int(index)))
+        sl = vol[:, idx, :][::-1, :]
+        phys_w, phys_h = max(nx * dx, 1e-3), max(nz * dz, 1e-3)
+        label = f"Coronal Y {idx + 1}/{ny}"
+    elif p == "sagittal":
+        idx = (nx // 2) if index is None else max(0, min(nx - 1, int(index)))
+        sl = vol[:, :, idx][::-1, :]
+        phys_w, phys_h = max(ny * dy, 1e-3), max(nz * dz, 1e-3)
+        label = f"Sagittal X {idx + 1}/{nx}"
+    else:
+        idx = (nz // 2) if index is None else max(0, min(nz - 1, int(index)))
+        sl = vol[idx, :, :]
+        phys_w, phys_h = max(nx * dx, 1e-3), max(ny * dy, 1e-3)
+        label = f"Axial Z {idx + 1}/{nz}"
+
+    im = _apply_hu_window(sl, wl, ww)
+    aspect = phys_w / phys_h
+    pad = 8
+    inner = max(64, int(size) - pad * 2)
+    if aspect >= 1.0:
+        tw, th = inner, max(16, int(round(inner / aspect)))
+    else:
+        th, tw = inner, max(16, int(round(inner * aspect)))
+
+    im_fit = im.resize((tw, th), Image.Resampling.BILINEAR)
+    canvas = Image.new("RGB", (size, size), (10, 13, 22))
+    ox = (size - tw) // 2
+    oy = (size - th) // 2
+    canvas.paste(im_fit, (ox, oy))
+
+    draw = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.truetype("segoeui.ttf", 12)
+    except Exception:
+        font = ImageFont.load_default()
+    draw.rectangle((1, 1, size - 2, size - 2), outline=(56, 189, 248))
+    draw.text((8, 6), f"{label} · WL {int(wl)} / WW {int(ww)}", fill=(56, 189, 248), font=font)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def extract_dicom_isosurface_glb(
     series: DicomSeriesInfo,
     out_glb: Path,
     threshold_hu: float = 350.0,
+    vol: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Reconstruct a 3D bone/dental anatomical surface mesh via Marching Cubes and export binary GLB."""
-    vol = load_hu_volume(series)
-    if vol.shape[0] < 2 or vol.shape[1] < 2 or vol.shape[2] < 2:
+    volume = vol if vol is not None else load_hu_volume(series)
+    if volume.shape[0] < 2 or volume.shape[1] < 2 or volume.shape[2] < 2:
         raise ValueError("At least 2x2x2 voxels are required for 3D isosurface reconstruction")
 
-    # Pad volume with air (-1000 HU) so open boundaries close cleanly
-    padded = np.pad(vol, pad_width=1, mode="constant", constant_values=-1000.0)
+    padded = np.pad(volume, pad_width=1, mode="constant", constant_values=-1000.0)
     verts, faces, _, _ = marching_cubes(padded, level=float(threshold_hu), spacing=series.spacing_mm)
-    # Reorder (z, y, x) -> (x, y, z)
     verts_xyz = verts[:, [2, 1, 0]]
     mesh = trimesh.Trimesh(vertices=verts_xyz, faces=faces, process=False)
     mesh.visual.face_colors = np.tile(np.array([235, 224, 200, 255], dtype=np.uint8), (len(faces), 1))

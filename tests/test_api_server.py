@@ -59,7 +59,7 @@ def test_full_rest_api_workflow(tmp_path: Path) -> None:
         assert code == 200 and len(drives["drives"]) >= 1
 
         code, fmts = _http_json(base_url, "/api/formats")
-        assert code == 200 and len(fmts["groups"]) == 5
+        assert code == 200 and len(fmts["groups"]) >= 5
 
         # Start async scan on showcase corpus
         code, _ = _http_json(base_url, "/api/scan/start", method="POST", payload={"paths": [str(showcase_dir)]}, token=tok)

@@ -1021,6 +1021,55 @@ def _parse_pycad(path: Path, parsed: ParsedModel) -> ParsedModel:
     return parsed
 
 
+def _parse_dicom(path: Path, parsed: ParsedModel) -> ParsedModel:
+    from skimage.measure import marching_cubes
+
+    from backend.dicom_engine import get_cached_series_from_file, render_mpr_orthoslices_png_bytes
+
+    series, vol = get_cached_series_from_file(path, anonymize=True)
+    hu_min = float(vol.min())
+    hu_max = float(vol.max())
+    threshold = 350.0 if (hu_min < 350.0 < hu_max) else float((hu_min + hu_max) * 0.5)
+
+    parsed.embedded_thumb_png = render_mpr_orthoslices_png_bytes(
+        series,
+        vol,
+        window_center=800.0,
+        window_width=2500.0,
+        size=512,
+    )
+
+    nz, ny, nx = vol.shape
+    dz, dy, dx = series.spacing_mm
+    parsed.extra_meta["dicom"] = {
+        "series_uid": series.series_uid,
+        "modality": series.modality,
+        "series_description": series.series_description,
+        "patient_label": series.patient_label,
+        "anonymized": series.anonymized,
+        "shape_zyx": [int(nz), int(ny), int(nx)],
+        "spacing_mm": [float(dz), float(dy), float(dx)],
+        "slice_count": int(nz),
+        "hu_min": round(hu_min, 1),
+        "hu_max": round(hu_max, 1),
+        "threshold_hu": round(threshold, 1),
+    }
+    parsed.extra_meta["dicom_title"] = f"{series.modality} — {series.series_description} ({nz} slices)"
+
+    if nz >= 2 and ny >= 2 and nx >= 2 and hu_min < threshold < hu_max:
+        padded = np.pad(vol, pad_width=1, mode="constant", constant_values=-1000.0)
+        verts, faces, _, _ = marching_cubes(padded, level=float(threshold), spacing=series.spacing_mm)
+        verts_xyz = verts[:, [2, 1, 0]]
+        mesh = trimesh.Trimesh(vertices=verts_xyz, faces=faces, process=False)
+        mesh.visual.face_colors = np.tile(np.array([235, 224, 200, 255], dtype=np.uint8), (len(faces), 1))
+        return _finalize_scene_metrics(parsed, trimesh.Scene(mesh))
+
+    parsed.dim_x = round(float(nx * dx), 2)
+    parsed.dim_y = round(float(ny * dy), 2)
+    parsed.dim_z = round(float(nz * dz), 2)
+    return parsed
+
+
 def export_preview_cache(parsed: ParsedModel, cache_glb_path: Path) -> Path | None:
     cache_glb_path.parent.mkdir(parents=True, exist_ok=True)
     if parsed.scene is not None and len(parsed.scene.geometry) > 0:
@@ -1075,6 +1124,8 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
             parsed = _parse_scad(path, parsed)
         elif ext == ".pycad":
             parsed = _parse_pycad(path, parsed)
+        elif ext in (".dcm", ".dicom"):
+            parsed = _parse_dicom(path, parsed)
     except Exception as exc:
         parsed.extra_meta["parse_error"] = str(exc)[:200]
 

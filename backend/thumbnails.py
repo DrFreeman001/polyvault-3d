@@ -19,6 +19,7 @@ FAMILY_BASE_RGB: dict[str, tuple[int, int, int]] = {
     "maker_mesh": (98, 174, 246),      # Sky steel
     "dcc_game": (192, 134, 250),       # Violet ceramic
     "point_cloud": (64, 212, 204),     # Aqua LiDAR
+    "radiology_dicom": (56, 189, 248), # Clinical cyan CBCT/CT
 }
 
 _BACKDROP_CACHE: dict[int, Image.Image] = {}

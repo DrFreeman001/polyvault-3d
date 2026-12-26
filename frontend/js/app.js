@@ -802,6 +802,7 @@ async function openViewer(modelId) {
     const m = await api.getModel(modelId);
     state.activeModel = m;
     renderViewerInspector(m);
+    setupDicomInspector(m);
 
     document.getElementById("viewer-material").value = "original";
     document.getElementById("section-axis").value = "off";
@@ -3162,6 +3163,111 @@ function initV22Features() {
       showToast(err.message);
     }
   });
+}
+
+let dicomRefreshTimers = {};
+function setupDicomInspector(m) {
+  const sec = document.getElementById("inspector-dicom-section");
+  const docSec = document.getElementById("inspector-print-doctor-section");
+  if (!sec) return;
+  const isDicom = m && (m.ext === ".dcm" || m.ext === ".dicom");
+  sec.hidden = !isDicom;
+  if (docSec) docSec.hidden = isDicom;
+  if (!isDicom) return;
+
+  const presetSel = document.getElementById("dicom-preset-select");
+  const wlInput = document.getElementById("dicom-wl-input");
+  const wwInput = document.getElementById("dicom-ww-input");
+  const isoInput = document.getElementById("dicom-iso-hu");
+
+  const planes = [
+    { key: "axial", img: document.getElementById("dicom-img-axial"), slider: document.getElementById("dicom-slider-axial"), lbl: document.getElementById("dicom-lbl-axial") },
+    { key: "coronal", img: document.getElementById("dicom-img-coronal"), slider: document.getElementById("dicom-slider-coronal"), lbl: document.getElementById("dicom-lbl-coronal") },
+    { key: "sagittal", img: document.getElementById("dicom-img-sagittal"), slider: document.getElementById("dicom-slider-sagittal"), lbl: document.getElementById("dicom-lbl-sagittal") },
+  ];
+
+  function refreshSlice(planeObj) {
+    if (!planeObj.img || !planeObj.slider) return;
+    const idx = Number(planeObj.slider.value || 0);
+    const max = Number(planeObj.slider.max || 0) + 1;
+    const wl = Number(wlInput?.value || 800);
+    const ww = Number(wwInput?.value || 2500);
+    if (planeObj.lbl) planeObj.lbl.textContent = `${planeObj.key.toUpperCase()} ${idx + 1}/${max}`;
+    planeObj.img.src = api.getDicomSliceUrl(m.id, planeObj.key, idx, wl, ww);
+  }
+
+  function refreshAllSlices() {
+    planes.forEach((p) => refreshSlice(p));
+  }
+
+  api
+    .getDicomInfo(m.id)
+    .then((info) => {
+      const [nz, ny, nx] = info.shape_zyx || [1, 1, 1];
+      const presets = info.presets || {};
+      if (presetSel) {
+        const lang = getLang();
+        presetSel.innerHTML = Object.entries(presets)
+          .map(([k, v]) => `<option value="${escapeHtml(k)}">${escapeHtml(lang === "en" ? v.label_en : v.label_fr)} (${v.wl}/${v.ww})</option>`)
+          .join("");
+        presetSel.onchange = () => {
+          const p = presets[presetSel.value];
+          if (p) {
+            if (wlInput) wlInput.value = String(p.wl);
+            if (wwInput) wwInput.value = String(p.ww);
+            refreshAllSlices();
+          }
+        };
+      }
+      if (wlInput) wlInput.onchange = refreshAllSlices;
+      if (wwInput) wwInput.onchange = refreshAllSlices;
+
+      const dims = { axial: nz, coronal: ny, sagittal: nx };
+      planes.forEach((p) => {
+        const count = Math.max(1, Number(dims[p.key] || 1));
+        if (p.slider) {
+          p.slider.min = "0";
+          p.slider.max = String(count - 1);
+          p.slider.value = String(Math.floor(count / 2));
+          p.slider.oninput = () => {
+            clearTimeout(dicomRefreshTimers[p.key]);
+            dicomRefreshTimers[p.key] = setTimeout(() => refreshSlice(p), 50);
+          };
+        }
+        if (p.img) {
+          p.img.onwheel = (ev) => {
+            ev.preventDefault();
+            if (!p.slider) return;
+            const step = ev.deltaY > 0 ? 1 : -1;
+            const next = Math.max(0, Math.min(count - 1, Number(p.slider.value) + step));
+            p.slider.value = String(next);
+            refreshSlice(p);
+          };
+        }
+      });
+
+      if (isoInput && m.extra_meta?.dicom?.threshold_hu !== undefined) {
+        isoInput.value = String(m.extra_meta.dicom.threshold_hu);
+      }
+      const rebuildBtn = document.getElementById("btn-dicom-rebuild-3d");
+      if (rebuildBtn) {
+        rebuildBtn.onclick = async () => {
+          const hu = Number(isoInput?.value || 350);
+          try {
+            const res = await api.rebuildDicomIsosurface(m.id, hu);
+            showToast(t("toast_dicom_iso_ok", { faces: res.face_count, hu }));
+            if (viewer) {
+              await viewer.loadModel(m);
+            }
+          } catch (err) {
+            showToast(err.message);
+          }
+        };
+      }
+
+      refreshAllSlices();
+    })
+    .catch((err) => showToast(err.message));
 }
 
 function handleCliHashRoutes() {

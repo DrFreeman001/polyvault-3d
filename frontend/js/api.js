@@ -191,6 +191,14 @@ export const api = {
     }),
   lifecycleShutdown: () =>
     requestJSON("/api/lifecycle/shutdown", { method: "POST", body: JSON.stringify({}) }),
+  getDicomInfo: (id) => requestJSON(`/api/dicom/${id}/info`),
+  getDicomSliceUrl: (id, plane, index, wl, ww) =>
+    `/api/dicom/${id}/slice?plane=${encodeURIComponent(plane)}&index=${encodeURIComponent(index)}&wl=${encodeURIComponent(wl)}&ww=${encodeURIComponent(ww)}`,
+  rebuildDicomIsosurface: (id, thresholdHu) =>
+    requestJSON(`/api/dicom/${id}/isosurface`, {
+      method: "POST",
+      body: JSON.stringify({ threshold_hu: Number(thresholdHu) }),
+    }),
   lifecycleClientCloseKeepalive: (tabId) => {
     const token = getApiToken();
     try {

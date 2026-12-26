@@ -411,6 +411,11 @@ export const TRANSLATIONS = {
     toast_prt_uploaded: "Fichier {file} envoyé vers {printer}",
     toast_quit_confirm: "Arrêt propre de PolyVault 3D en cours…",
     quit_confirm_prompt: "Quitter complètement le serveur PolyVault 3D ?",
+    dicom_title: "🩻 Radiologie DICOM — Coupes MPR & Volume 3D",
+    dicom_disclaimer: "Visualisation locale de recherche/archivage — non certifiée CE MDR / FDA pour le diagnostic clinique.",
+    dicom_preset_label: "Fenêtrage Hounsfield (WL / WW)",
+    dicom_rebuild_3d: "🦴 Reconstruire 3D",
+    toast_dicom_iso_ok: "Isosurface 3D reconstruite ({faces} triangles à {hu} HU)",
   },
   en: {
     page_title: "PolyVault 3D — Universal 3D Model Library",
@@ -798,6 +803,11 @@ export const TRANSLATIONS = {
     toast_prt_uploaded: "Uploaded {file} to {printer}",
     toast_quit_confirm: "Shutting down PolyVault 3D cleanly…",
     quit_confirm_prompt: "Completely quit the PolyVault 3D server?",
+    dicom_title: "🩻 DICOM Radiology — MPR Slices & 3D Volume",
+    dicom_disclaimer: "Local research/archiving viewer — not CE MDR / FDA cleared for primary clinical diagnosis.",
+    dicom_preset_label: "Hounsfield Window (WL / WW)",
+    dicom_rebuild_3d: "🦴 Rebuild 3D",
+    toast_dicom_iso_ok: "3D Isosurface rebuilt ({faces} triangles at {hu} HU)",
   },
 };
 

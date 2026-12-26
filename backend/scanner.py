@@ -501,6 +501,7 @@ class ScanManager:
         def scan_one_dir(cur_dir: Path) -> tuple[list[Path], list[tuple[Path, Path, int, int, bool, bool]], int, int]:
             sub_dirs: list[Path] = []
             local_cands: list[tuple[Path, Path, int, int, bool, bool]] = []
+            dicom_found_in_dir = False
             f_cnt = 0
             e_cnt = 0
             if self._cancel_event.is_set():
@@ -543,6 +544,9 @@ class ScanManager:
                                 ext = resolve_3d_extension(entry.name)
                                 if not ext:
                                     continue
+                                if ext in (".dcm", ".dicom"):
+                                    dicom_found_in_dir = True
+                                    continue
                                 st = entry.stat(follow_symlinks=False)
                                 sz = int(st.st_size)
                                 if sz <= 0:
@@ -570,6 +574,38 @@ class ScanManager:
                             e_cnt += 1
             except OSError:
                 e_cnt += 1
+
+            if dicom_found_in_dir and not self._cancel_event.is_set():
+                try:
+                    from backend.dicom_engine import group_dicom_dir_shallow
+
+                    for series in group_dicom_dir_shallow(cur_dir, anonymize=True):
+                        if not series.slice_paths:
+                            continue
+                        rep_path = series.slice_paths[len(series.slice_paths) // 2]
+                        s_bytes = 0
+                        s_mtime = 0
+                        for sp in series.slice_paths:
+                            try:
+                                st_s = sp.stat()
+                                s_bytes += int(st_s.st_size)
+                                if int(st_s.st_mtime_ns) > s_mtime:
+                                    s_mtime = int(st_s.st_mtime_ns)
+                            except OSError:
+                                pass
+                        prev = existing_idx.get(str(rep_path))
+                        unchanged = (
+                            prev is not None
+                            and not force_reindex
+                            and prev[0] == s_bytes
+                            and prev[1] == s_mtime
+                            and bool(prev[3])
+                            and Path(prev[3]).is_file()
+                        )
+                        local_cands.append((rep_path, root_path, max(1, s_bytes), s_mtime, unchanged, False))
+                except Exception:
+                    e_cnt += 1
+
             return sub_dirs, local_cands, f_cnt, e_cnt
 
         pool = ThreadPoolExecutor(max_workers=max(1, max_workers))
@@ -802,6 +838,8 @@ class ScanManager:
             if self._cancel_event.is_set():
                 return None
             generate_model_thumbnail(parsed, thumb_path, size=512)
+            if ext in (".dcm", ".dicom") and parsed.extra_meta.get("dicom_title"):
+                disp_name = str(parsed.extra_meta["dicom_title"])
 
             if is_virtual_archive_path(path_str):
                 zip_disk = split_archive_path(path_str)[0]

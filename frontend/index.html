@@ -279,6 +279,50 @@
             <div id="inspector-printers" class="tags-wrap"></div>
           </div>
 
+          <div id="inspector-dicom-section" class="inspector-section" hidden>
+            <h3 data-i18n="dicom_title">🩻 Radiologie DICOM — Coupes MPR &amp; Volume 3D</h3>
+            <p class="muted" style="font-size:11px;margin:0 0 8px 0;" data-i18n="dicom_disclaimer">Visualisation locale de recherche/archivage — non certifiée CE MDR / FDA pour le diagnostic clinique.</p>
+            <label class="field-label" for="dicom-preset-select" data-i18n="dicom_preset_label">Fenêtrage Hounsfield (WL / WW)</label>
+            <select id="dicom-preset-select" class="input-ctrl full-width"></select>
+            <div class="draco-grid-2" style="margin-top:6px;">
+              <div>
+                <label class="field-label" for="dicom-wl-input">WL (HU)</label>
+                <input id="dicom-wl-input" type="number" class="input-ctrl full-width" value="800" step="20" />
+              </div>
+              <div>
+                <label class="field-label" for="dicom-ww-input">WW (HU)</label>
+                <input id="dicom-ww-input" type="number" class="input-ctrl full-width" value="2500" step="50" />
+              </div>
+            </div>
+            <div class="dicom-mpr-grid">
+              <div class="dicom-slice-card">
+                <img id="dicom-img-axial" class="dicom-slice-img" alt="Axial MPR" />
+                <div class="dicom-slice-ctrl">
+                  <span id="dicom-lbl-axial">Axial</span>
+                  <input id="dicom-slider-axial" type="range" min="0" max="1" value="0" />
+                </div>
+              </div>
+              <div class="dicom-slice-card">
+                <img id="dicom-img-coronal" class="dicom-slice-img" alt="Coronal MPR" />
+                <div class="dicom-slice-ctrl">
+                  <span id="dicom-lbl-coronal">Coronal</span>
+                  <input id="dicom-slider-coronal" type="range" min="0" max="1" value="0" />
+                </div>
+              </div>
+              <div class="dicom-slice-card">
+                <img id="dicom-img-sagittal" class="dicom-slice-img" alt="Sagittal MPR" />
+                <div class="dicom-slice-ctrl">
+                  <span id="dicom-lbl-sagittal">Sagittal</span>
+                  <input id="dicom-slider-sagittal" type="range" min="0" max="1" value="0" />
+                </div>
+              </div>
+            </div>
+            <div class="inline-form" style="margin-top:8px;">
+              <input id="dicom-iso-hu" type="number" class="input-ctrl" value="350" step="25" aria-label="HU Threshold" />
+              <button id="btn-dicom-rebuild-3d" class="btn-primary" data-i18n="dicom_rebuild_3d">🦴 Reconstruire 3D</button>
+            </div>
+          </div>
+
           <div id="inspector-print-doctor-section" class="inspector-section">
             <h3 data-i18n="doctor_title">Diagnostic Impression 3D &amp; Réparation</h3>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">

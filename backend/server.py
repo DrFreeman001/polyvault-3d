@@ -19,6 +19,12 @@ from urllib.parse import parse_qs, unquote, urlparse
 from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
+from backend.dicom_engine import (
+    WINDOW_PRESETS,
+    extract_dicom_isosurface_glb,
+    get_cached_series_from_file,
+    render_single_mpr_slice_png_bytes,
+)
 from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
 from backend.formats import list_formats_grouped
 from backend.integrations import (
@@ -392,6 +398,8 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json(self.server.db.query_models(filters))
             elif path.startswith("/api/models/"):
                 self._handle_model_get(path, qs)
+            elif path.startswith("/api/dicom/"):
+                self._handle_dicom_get(path, qs)
             else:
                 self._send_json({"error": "Endpoint inconnu"}, HTTPStatus.NOT_FOUND)
         except Exception:
@@ -507,6 +515,51 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
         else:
             self._send_json({"error": "Sous-ressource inconnue"}, HTTPStatus.NOT_FOUND)
+
+    def _handle_dicom_get(self, path: str, qs: dict[str, list[str]]) -> None:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) < 4 or not parts[2].isdigit():
+            self._send_json({"error": "Endpoint DICOM invalide"}, HTTPStatus.BAD_REQUEST)
+            return
+        model_id = int(parts[2])
+        sub = parts[3]
+        model = self.server.db.get_model(model_id)
+        if not model:
+            self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+            return
+        try:
+            series, vol = get_cached_series_from_file(Path(model["path"]), anonymize=True)
+        except (FileNotFoundError, ValueError) as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            return
+
+        if sub == "info":
+            self._send_json({
+                "model_id": model_id,
+                "series_uid": series.series_uid,
+                "modality": series.modality,
+                "series_description": series.series_description,
+                "patient_label": series.patient_label,
+                "anonymized": series.anonymized,
+                "shape_zyx": list(vol.shape),
+                "spacing_mm": list(series.spacing_mm),
+                "hu_min": round(float(vol.min()), 1),
+                "hu_max": round(float(vol.max()), 1),
+                "presets": WINDOW_PRESETS,
+            })
+            return
+
+        if sub == "slice":
+            plane = qs.get("plane", ["axial"])[0]
+            raw_idx = qs.get("index", [""])[0]
+            idx = int(raw_idx) if raw_idx.lstrip("-").isdigit() else None
+            wl = float(qs.get("wl", ["800"])[0])
+            ww = float(qs.get("ww", ["2500"])[0])
+            png_bytes = render_single_mpr_slice_png_bytes(series, vol, plane=plane, index=idx, wl=wl, ww=ww, size=360)
+            self._send_bytes(png_bytes, "image/png", cache_control="no-store")
+            return
+
+        self._send_json({"error": "Sous-ressource DICOM inconnue"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
         if not self._enforce_request_security(mutating=True, is_api=True):
@@ -998,6 +1051,34 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
             elif path == "/api/ai/batch/cancel":
                 self._send_json(self.server.ai_batch_manager.cancel())
+            elif path.startswith("/api/dicom/") and path.endswith("/isosurface"):
+                parts = [p for p in path.split("/") if p]
+                model_id = int(parts[2])
+                m = self.server.db.get_model(model_id)
+                if not m:
+                    self._send_json({"error": "Série DICOM introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                threshold_hu = float(body.get("threshold_hu", 350.0))
+                try:
+                    series, vol = get_cached_series_from_file(Path(m["path"]), anonymize=True)
+                    glb_path = (
+                        Path(m["preview_glb_path"])
+                        if m.get("preview_glb_path") and str(m["preview_glb_path"]).lower().endswith(".glb")
+                        else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
+                    )
+                    res = extract_dicom_isosurface_glb(series, glb_path, threshold_hu=threshold_hu, vol=vol)
+                    self.server.db.patch_model_extra_meta(
+                        model_id,
+                        {"dicom": {**(m.get("extra_meta", {}).get("dicom") or {}), "threshold_hu": threshold_hu}},
+                    )
+                    self._send_json({
+                        "ok": True,
+                        "model_id": model_id,
+                        "glb_url": f"/api/models/{model_id}/preview.glb?t={int(time.time() * 1000)}",
+                        **res,
+                    })
+                except (FileNotFoundError, ValueError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/cli/open-path":
                 raw_target = str(body.get("path") or "").strip()
                 mode = str(body.get("mode") or "open").strip().lower()
