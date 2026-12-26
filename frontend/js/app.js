@@ -25,6 +25,7 @@ import { Studio3DViewer } from "./viewer3d.js";
 
 const PAGE_SIZE = 120;
 const MV_QUADRANTS = ["0% 0%", "100% 0%", "0% 100%", "100% 100%"];
+const SPRITE_POSITIONS = ["0% 0%", "33.333% 0%", "66.666% 0%", "100% 0%"];
 
 const FALLBACK_INTEGRATIONS = [
   { id: "bambu_studio", name: "Bambu Studio", category: "slicer", installed: false },
@@ -43,6 +44,7 @@ const state = {
   drive: "",
   folder_prefix: "",
   showFolders: false,
+  groupStacks: false,
   ext: "",
   collection_id: "",
   plate_mm: "",
@@ -624,6 +626,7 @@ async function refreshCurrentView() {
       state.lastDuplicatesData = dupRes;
       renderSidebarFacets(facetsRes.facets);
       gallery.innerHTML = renderDuplicatesView(dupRes, state.dupTab);
+      enhanceDuplicatesViewV25(gallery, dupRes);
     } else {
       state.offset = 0;
       state.loadedItems = [];
@@ -676,11 +679,14 @@ async function refreshCurrentView() {
           ? `<div class="panel-card"><p class="muted">${escapeHtml(t("empty_filtered"))}</p></div>${sentinelHtml}`
           : state.layout === "list"
             ? `<div class="models-list">${state.loadedItems.map((m) => renderModelListRow(m, state.selectedIds, state.thumbBust)).join("")}${sentinelHtml}</div>`
-            : `<div class="models-grid">${state.loadedItems.map((m) => renderModelCard(m, state.selectedIds, state.thumbBust)).join("")}${sentinelHtml}</div>`;
+            : state.groupStacks && state.view === "models"
+              ? `<div class="models-grid">${renderStackedGalleryItems(state.loadedItems)}${sentinelHtml}</div>`
+              : `<div class="models-grid">${state.loadedItems.map((m) => renderModelCard(m, state.selectedIds, state.thumbBust)).join("")}${sentinelHtml}</div>`;
 
       const folderToggleBtn =
         state.view === "models"
-          ? `<button id="btn-toggle-folders" class="btn-secondary ${shouldShowFolders ? "active" : ""}">${escapeHtml(t("btn_toggle_folders"))}</button>`
+          ? `<button id="btn-toggle-folders" class="btn-secondary ${shouldShowFolders ? "active" : ""}">${escapeHtml(t("btn_toggle_folders"))}</button>
+             <button id="btn-group-stacks" class="btn-secondary ${state.groupStacks ? "active" : ""}" aria-pressed="${state.groupStacks ? "true" : "false"}">${escapeHtml(t("v25_group_stacks_btn"))}</button>`
           : "";
 
       gallery.innerHTML = `
@@ -905,13 +911,36 @@ function renderViewerInspector(m) {
 
   const pBox = document.getElementById("inspector-printers");
   if (pBox) {
-    pBox.innerHTML = (m.printer_compat || [])
-      .map(
-        (pc) =>
-          `<span class="fit-pill ${pc.fits ? "ok" : "no"}">${pc.fits ? "✓" : "✕"} ${escapeHtml(pc.short_name)}</span>`
-      )
-      .join("");
+    const pills = [];
+    for (const pc of m.printer_compat || []) {
+      const note = state.lang === "en" ? pc.keepout_note_en || "" : pc.keepout_note_fr || "";
+      const titleAttr = note ? ` title="${escapeHtml(note)}"` : "";
+      if (pc.fits) {
+        pills.push(`<span class="fit-pill ok"${titleAttr}>✓ ${escapeHtml(pc.short_name)}</span>`);
+      } else if (pc.fit_mode === "diagonal_45" || pc.fits_diagonal) {
+        pills.push(
+          `<span class="fit-pill diag"${titleAttr}>↻ ${escapeHtml(pc.short_name)} · ${escapeHtml(t("v25_printer_diag_45"))}</span>`
+        );
+      } else {
+        pills.push(`<span class="fit-pill no"${titleAttr}>✕ ${escapeHtml(pc.short_name)}</span>`);
+      }
+      if (pc.dual_nozzle_x_mm > 0 || pc.id === "bambu_h2d_x2d") {
+        const dualOk = pc.fits_dual_material !== undefined ? Boolean(pc.fits_dual_material) : Boolean(pc.fits);
+        pills.push(
+          `<span class="fit-pill ${dualOk ? "dual" : "no"}"${titleAttr}>${dualOk ? "✓" : "✕"} ${escapeHtml(pc.short_name)} · ${escapeHtml(t("v25_printer_dual_nozzle"))}</span>`
+        );
+      }
+    }
+    pBox.innerHTML = pills.join("");
   }
+
+  const vpStatus = document.getElementById("inspector-visual-pack-status");
+  if (vpStatus && vpStatus.dataset.modelId !== String(m.id)) {
+    vpStatus.hidden = true;
+    vpStatus.textContent = "";
+    vpStatus.dataset.modelId = String(m.id);
+  }
+  refreshInspectorBom(m.id);
 
   // Parametric CAD Section
   const paramSec = document.getElementById("inspector-parametric-section");
@@ -1408,6 +1437,7 @@ async function openAiModal() {
   document.getElementById("ai-apikey-input").value = cfg.api_key_masked || "";
   document.getElementById("ai-baseurl-input").value = cfg.base_url || "";
   sel._providers = cfg.providers || [];
+  refreshOllamaStatusBadge();
 }
 
 async function loadFolderBrowser(path) {
@@ -2101,13 +2131,25 @@ function bindEvents() {
     if (!mv) return;
     const id = mv.dataset.mvId;
     if (!mv.dataset.mvLoaded) {
-      mv.dataset.mvLoaded = "1";
-      mv.style.backgroundImage = `url('/api/models/${id}/multiview.png')`;
+      mv.dataset.mvLoaded = "loading";
+      const spriteUrl = `/api/models/${id}/hover-sprite.webp`;
+      const probe = new Image();
+      probe.onload = () => {
+        mv.dataset.mvLoaded = "sprite";
+        mv.classList.add("is-sprite-strip");
+        mv.style.backgroundImage = `url('${spriteUrl}')`;
+      };
+      probe.onerror = () => {
+        mv.dataset.mvLoaded = "mv";
+        mv.classList.remove("is-sprite-strip");
+        mv.style.backgroundImage = `url('/api/models/${id}/multiview.png')`;
+      };
+      probe.src = spriteUrl;
     }
     const rect = wrap.getBoundingClientRect();
     const relX = Math.max(0, Math.min(0.999, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const q = Math.floor(relX * 4);
-    mv.style.backgroundPosition = MV_QUADRANTS[q];
+    mv.style.backgroundPosition = mv.dataset.mvLoaded === "sprite" ? SPRITE_POSITIONS[q] : MV_QUADRANTS[q];
     wrap.classList.add("is-scrubbing");
     const dots = wrap.querySelectorAll(".card-mv-indicator span");
     dots.forEach((d, idx) => d.classList.toggle("active", idx === q));
@@ -2159,6 +2201,64 @@ function bindEvents() {
       refreshCurrentView();
       return;
     }
+    if (e.target.id === "btn-group-stacks") {
+      state.groupStacks = !state.groupStacks;
+      refreshCurrentView();
+      return;
+    }
+    const stackCard = e.target.closest("[data-stack-folder]");
+    if (stackCard) {
+      state.groupStacks = false;
+      state.view = "models";
+      state.drive = stackCard.dataset.stackDrive || "";
+      state.folder_prefix = stackCard.dataset.stackFolder || "";
+      state.showFolders = true;
+      refreshCurrentView();
+      return;
+    }
+    if (e.target.id === "btn-dup-auto-quarantine") {
+      const btn = e.target;
+      btn.disabled = true;
+      try {
+        const res = await api.autoQuarantineDuplicates(state.dupStrategy);
+        const count = Number(res.quarantined ?? (res.model_ids || []).length ?? 0);
+        showToast(t("v25_dup_auto_q_toast", { n: count }));
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+      return;
+    }
+    if (e.target.id === "btn-dup-restore-all") {
+      const ids = Array.from(mainGallery.querySelectorAll("[data-restore-id]"))
+        .map((el) => Number(el.dataset.restoreId))
+        .filter((n) => n > 0);
+      if (!ids.length) return;
+      try {
+        const res = await api.restoreQuarantinedModels(ids);
+        showToast(t("v25_dup_restored_toast", { n: Number(res.restored || 0) }));
+        await refreshCurrentView();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+    const restoreBtn = e.target.closest("[data-restore-id]");
+    if (restoreBtn) {
+      const rid = Number(restoreBtn.dataset.restoreId);
+      if (rid > 0) {
+        try {
+          const res = await api.restoreQuarantinedModels([rid]);
+          showToast(t("v25_dup_restored_toast", { n: Number(res.restored || 0) }));
+          await refreshCurrentView();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+      return;
+    }
     const folderBtn = e.target.closest("[data-folder-prefix]");
     if (folderBtn) {
       state.view = "models";
@@ -2173,6 +2273,7 @@ function bindEvents() {
       state.dupTab = dupTabBtn.dataset.dupTab;
       if (state.lastDuplicatesData) {
         mainGallery.innerHTML = renderDuplicatesView(state.lastDuplicatesData, state.dupTab);
+        enhanceDuplicatesViewV25(mainGallery, state.lastDuplicatesData);
       } else {
         refreshCurrentView();
       }
@@ -3177,6 +3278,7 @@ async function openDracoModal(preferredScope = "") {
 
   syncDracoFormVisibility();
   refreshDracoEstimate(false);
+  refreshDracoColdCampaignChip();
   api.getContextMenuStatus().then(renderContextMenuStatus).catch(() => {});
   api.getExplorerThumbsStatus().then(renderThumbProviderStatus).catch(() => {});
   api
@@ -3540,9 +3642,333 @@ function handleCliHashRoutes() {
   }
 }
 
+/* ---------- v2.5 Studio UX Helpers ---------- */
+
+function renderStackedGalleryItems(items) {
+  const groups = new Map();
+  for (const m of items || []) {
+    const key = m.parent_dir || m.project_name || `__single_${m.id}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(m);
+  }
+  const cards = [];
+  for (const [folder, parts] of groups.entries()) {
+    if (parts.length < 2) {
+      cards.push(renderModelCard(parts[0], state.selectedIds, state.thumbBust));
+      continue;
+    }
+    const rep = parts[0];
+    const bust = state.thumbBust.get(rep.id) || 0;
+    const thumbUrl = `/api/models/${rep.id}/thumbnail${bust ? `?t=${bust}` : ""}`;
+    const totalSize = parts.reduce((acc, p) => acc + Number(p.size_bytes || 0), 0);
+    const title = rep.project_name || folder.split(/[\\/]/).filter(Boolean).pop() || rep.filename;
+    cards.push(`
+      <article class="model-card stack-card" data-stack-folder="${escapeHtml(folder)}" data-stack-drive="${escapeHtml(rep.drive || "")}" tabindex="0">
+        <div class="card-thumb-wrap" data-can-mv="0">
+          <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(title)}" loading="lazy" />
+          <span class="stack-count-badge">×${parts.length}</span>
+        </div>
+        <div class="card-body">
+          <div class="card-title" title="${escapeHtml(title)}">📁 ${escapeHtml(title)}</div>
+          <div class="card-meta">
+            <span>${escapeHtml(t("v25_stack_parts_badge", { n: parts.length }))}</span>
+            <span>${escapeHtml(formatBytes(totalSize))}</span>
+          </div>
+          <div class="card-footer">
+            <span class="badge-pill">${escapeHtml(rep.drive || "")}</span>
+            <span class="muted" style="font-size:11px;">${escapeHtml(translateTheme(rep.theme || ""))}</span>
+          </div>
+        </div>
+      </article>
+    `);
+  }
+  return cards.join("");
+}
+
+function enhanceDuplicatesViewV25(gallery, dupRes) {
+  if (!gallery || !dupRes) return;
+  const wastedByDrive = dupRes.wasted_by_drive || {};
+  const autoIds = Array.isArray(dupRes.auto_quarantine_ids) ? dupRes.auto_quarantine_ids : [];
+  const driveEntries = Object.entries(wastedByDrive).filter(([, bytes]) => Number(bytes) > 0);
+
+  const bar = document.createElement("div");
+  bar.className = "v25-dup-bar";
+  const chipsHtml = driveEntries.length
+    ? `<div class="v25-drive-chips">
+         <span class="muted" style="font-size:12px;margin:0;">${escapeHtml(t("v25_dup_wasted_by_drive"))}</span>
+         ${driveEntries
+           .map(
+             ([drv, bytes]) =>
+               `<span class="v25-drive-chip"><strong>${escapeHtml(drv)}</strong> · ${escapeHtml(formatBytes(bytes))}</span>`
+           )
+           .join("")}
+       </div>`
+    : `<div class="v25-drive-chips"></div>`;
+  const autoBtnHtml = `<button id="btn-dup-auto-quarantine" class="btn-primary" ${autoIds.length ? "" : "disabled"} title="${escapeHtml(autoIds.length ? "" : t("v25_dup_auto_quarantine_none"))}">${escapeHtml(t("v25_dup_auto_quarantine_btn", { n: autoIds.length }))}</button>`;
+  bar.innerHTML = `${chipsHtml}<div>${autoBtnHtml}</div>`;
+
+  const header = gallery.querySelector(".section-header");
+  if (header && header.nextSibling) {
+    gallery.insertBefore(bar, header.nextSibling);
+  } else {
+    gallery.prepend(bar);
+  }
+
+  api
+    .getQuarantinedModels()
+    .then((qRes) => {
+      const items = qRes.items || [];
+      if (!items.length) return;
+      const details = document.createElement("details");
+      details.id = "dup-quarantine-details";
+      details.className = "v25-quarantine-panel";
+      details.innerHTML = `
+        <summary>${escapeHtml(t("v25_dup_quarantine_panel", { n: items.length }))}</summary>
+        <div style="margin-top:8px;display:flex;justify-content:flex-end;">
+          <button id="btn-dup-restore-all" class="btn-secondary">${escapeHtml(t("v25_dup_restore_all_btn"))}</button>
+        </div>
+        <div class="rules-list" style="margin-top:8px;">
+          ${items
+            .map(
+              (it) => `
+              <div class="rule-row">
+                <div>
+                  <strong>${escapeHtml(it.filename)}</strong>
+                  <div class="muted" style="font-size:11px;margin:0;">${escapeHtml(it.drive || "")} · ${escapeHtml(formatBytes(it.size_bytes))}</div>
+                </div>
+                <button class="btn-secondary" data-restore-id="${Number(it.id)}">${escapeHtml(t("v25_dup_restore_btn"))}</button>
+              </div>`
+            )
+            .join("")}
+        </div>
+      `;
+      gallery.appendChild(details);
+    })
+    .catch(() => {});
+}
+
+async function refreshInspectorBom(modelId) {
+  const box = document.getElementById("inspector-bom-result");
+  if (!box || !modelId) return;
+  const material = document.getElementById("insp-bom-material")?.value || "PLA";
+  const infillPct = Number(document.getElementById("insp-bom-infill")?.value || 15);
+  try {
+    const res = await api.getModelCostEstimate(modelId, { material, infill_pct: infillPct });
+    const est = res.estimate || {};
+    const mins = Number(est.estimated_print_minutes || 0);
+    const timeStr = mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
+    const rows = [
+      [t("v25_bom_mass"), `${Number(est.grams || 0).toFixed(1)} g (${escapeHtml(est.material || material)})`],
+      [t("v25_bom_cost"), `${Number(est.estimated_cost_eur || 0).toFixed(2)} €`],
+      [t("v25_bom_length"), `${Number(est.meters_175mm || 0).toFixed(2)} m`],
+      [t("v25_bom_time"), timeStr],
+    ];
+    box.innerHTML = rows
+      .map(([k, v]) => `<div class="metric-box"><div class="k">${escapeHtml(k)}</div><div class="v">${v}</div></div>`)
+      .join("");
+  } catch {
+    box.innerHTML = "";
+  }
+}
+
+async function refreshOllamaStatusBadge() {
+  const badge = document.getElementById("ai-ollama-badge");
+  const useBtn = document.getElementById("btn-ai-use-ollama");
+  if (!badge) return;
+  badge.textContent = t("v25_ollama_checking");
+  badge.className = "v25-ollama-badge";
+  if (useBtn) useBtn.hidden = true;
+  try {
+    const baseUrl = document.getElementById("ai-baseurl-input")?.value?.trim() || "";
+    const st = await api.getOllamaStatus(baseUrl);
+    if (st.online) {
+      const count = (st.vision_models?.length || st.models?.length || 0);
+      badge.textContent = t("v25_ollama_online", { n: count });
+      badge.className = "v25-ollama-badge online";
+      if (useBtn) {
+        useBtn.hidden = false;
+        useBtn.dataset.recommendedModel = st.recommended_model || (st.models && st.models[0]) || "";
+        useBtn.dataset.baseUrl = st.base_url || "http://127.0.0.1:11434";
+      }
+    } else {
+      badge.textContent = t("v25_ollama_offline");
+      badge.className = "v25-ollama-badge offline";
+    }
+  } catch {
+    badge.textContent = t("v25_ollama_offline");
+    badge.className = "v25-ollama-badge offline";
+  }
+}
+
+async function refreshDracoColdCampaignChip() {
+  const chip = document.getElementById("draco-cold-campaign-chip");
+  if (!chip) return;
+  try {
+    const res = await api.getDracoColdCampaign({ min_size_mb: 5, min_age_days: 30, tier: "nas", profile: "lossless" });
+    chip.hidden = false;
+    if (Number(res.eligible_count || 0) > 0) {
+      chip.textContent = t("v25_draco_cold_chip", {
+        n: res.eligible_count,
+        gb: Number(res.estimated_saved_gb || 0).toFixed(2),
+      });
+    } else {
+      chip.textContent = t("v25_draco_cold_empty");
+    }
+  } catch {
+    chip.hidden = true;
+  }
+}
+
+function initV25Features() {
+  document.getElementById("insp-bom-material")?.addEventListener("change", () => {
+    if (state.activeModel) refreshInspectorBom(state.activeModel.id);
+  });
+  document.getElementById("insp-bom-infill")?.addEventListener("change", () => {
+    if (state.activeModel) refreshInspectorBom(state.activeModel.id);
+  });
+
+  document.getElementById("btn-insp-visual-pack")?.addEventListener("click", async () => {
+    if (!state.activeModel) return;
+    const btn = document.getElementById("btn-insp-visual-pack");
+    const statusBox = document.getElementById("inspector-visual-pack-status");
+    btn.disabled = true;
+    if (statusBox) {
+      statusBox.hidden = false;
+      statusBox.textContent = t("v25_visual_pack_busy");
+    }
+    try {
+      const res = await api.exportVisualPack(state.activeModel.id, { frames: 24, size: 640 });
+      const msg = t("v25_visual_pack_done", { zip: res.zip_path || res.output_dir || "OK" });
+      if (statusBox) {
+        statusBox.hidden = false;
+        statusBox.textContent = `✓ ${msg}`;
+      }
+      showToast(msg);
+    } catch (err) {
+      if (statusBox) {
+        statusBox.hidden = false;
+        statusBox.textContent = `✕ ${err.message}`;
+      }
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-ai-use-ollama")?.addEventListener("click", () => {
+    const btn = document.getElementById("btn-ai-use-ollama");
+    const sel = document.getElementById("ai-provider-select");
+    if (sel) sel.value = "ollama";
+    const modelInp = document.getElementById("ai-model-input");
+    if (modelInp && btn.dataset.recommendedModel) modelInp.value = btn.dataset.recommendedModel;
+    const baseInp = document.getElementById("ai-baseurl-input");
+    if (baseInp && btn.dataset.baseUrl) baseInp.value = btn.dataset.baseUrl;
+  });
+
+  document.getElementById("btn-ai-suggest-rules")?.addEventListener("click", async () => {
+    const listBox = document.getElementById("ai-suggested-rules-list");
+    if (!listBox) return;
+    try {
+      const res = await api.getSuggestedRules();
+      const items = res.suggestions || [];
+      if (!items.length) {
+        listBox.innerHTML = `<div class="muted" style="font-size:12px;">${escapeHtml(t("v25_learn_rules_empty"))}</div>`;
+        return;
+      }
+      listBox.innerHTML = items
+        .slice(0, 12)
+        .map(
+          (s) => `
+          <div class="rule-row">
+            <div>
+              <strong>${escapeHtml(s.pattern)}</strong> → ${escapeHtml(translateTheme(s.theme))}
+              <div class="muted" style="font-size:11px;margin:0;">${Number(s.support_count || 0)}× · ${Math.round(Number(s.precision || 0) * 100)}%</div>
+            </div>
+            <button class="btn-secondary" data-apply-suggested-pattern="${escapeHtml(s.pattern)}" data-apply-suggested-theme="${escapeHtml(s.theme)}">${escapeHtml(t("v25_learn_rules_apply"))}</button>
+          </div>`
+        )
+        .join("");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById("ai-suggested-rules-list")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-apply-suggested-pattern]");
+    if (!btn) return;
+    const pattern = btn.dataset.applySuggestedPattern;
+    const targetTheme = btn.dataset.applySuggestedTheme;
+    try {
+      await api.createRule({ pattern_type: "keyword", pattern, target_theme: targetTheme, priority: 85 });
+      btn.disabled = true;
+      showToast(t("v25_learn_rules_added", { pattern }));
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  document.getElementById("btn-sys-backup")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-sys-backup");
+    const meta = document.getElementById("sys-backup-status");
+    btn.disabled = true;
+    try {
+      const res = await api.createCatalogBackup();
+      const msg = t("v25_backup_done", {
+        file: res.filename || "backup.db.gz",
+        size: formatBytes(res.size_bytes || 0),
+      });
+      if (meta) {
+        meta.hidden = false;
+        meta.textContent = msg;
+      }
+      showToast(msg);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-sys-update-check")?.addEventListener("click", async () => {
+    const badge = document.getElementById("sys-update-badge");
+    if (!badge) return;
+    try {
+      const res = await api.checkSystemUpdate("general");
+      badge.hidden = false;
+      if (res.update_available && res.latest_version) {
+        badge.className = "v25-update-badge has-update";
+        badge.textContent = t("v25_update_available", { ver: res.latest_version });
+      } else if (res.ok) {
+        badge.className = "v25-update-badge";
+        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "2.5.0" });
+      } else {
+        badge.className = "v25-update-badge";
+        badge.textContent = t("v25_update_offline", { ver: res.current_version || "2.5.0" });
+      }
+    } catch {
+      badge.hidden = false;
+      badge.className = "v25-update-badge";
+      badge.textContent = t("v25_update_offline", { ver: "2.5.0" });
+    }
+  });
+
+  api
+    .getCatalogBackups()
+    .then((res) => {
+      const n = (res.backups || []).length;
+      const meta = document.getElementById("sys-backup-status");
+      if (meta && n > 0) {
+        meta.hidden = false;
+        meta.textContent = t("v25_backup_count", { n });
+      }
+    })
+    .catch(() => {});
+}
+
 loadPersistedState();
 bindEvents();
 initV22Features();
+initV25Features();
 api.getPrinters()
   .then((p) => {
     state.printers = p;

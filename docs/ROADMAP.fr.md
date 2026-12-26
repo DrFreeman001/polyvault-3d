@@ -2,6 +2,14 @@
 
 # PolyVault 3D — Feuille de route
 
+## v2.5 — Publiée (Terminée)
+- [x] **Piles Projets & Sprites de Survol 4 Angles WebP** : bouton Piles Projets (`#btn-group-stacks`) avec badge `×N` et survol 4 angles `hover-sprite.webp` en passe unique.
+- [x] **Pack Visuel Produit & Turntable 360°** : export `.zip` en 1 clic (turntable WebP animé, 4 vues, `product_spec.json` via `/api/models/{id}/visual-pack`).
+- [x] **Ajustement Diagonal 45°, Double Buse & Estimateur BOM** : rotation diagonale sur plateau, badges Bambu X1C / H2D-X2D double buse et calcul masse/coût filament `PLA/PETG/ASA/TPU/ABS` (`/api/models/{id}/cost-estimate`, `/api/kits`).
+- [x] **Smart Duplicate Keeper v2.5 & Sauvegardes `.db.gz`** : puces d'espace récupérable par disque, Auto-Quarantaine 1 clic, panneau de Restauration et snapshots SQLite WAL compressés (`/api/backups`).
+- [x] **Ollama Zéro-Quota, Apprentissage de Règles, Draco NAS Froid & Mises à jour GitHub** : statut Ollama en direct, suggestion de règles depuis les thèmes verrouillés, campagne Draco NAS froid et vérificateur GitHub Releases.
+- [x] **Déploiement Unraid / Docker / Tailscale** : `Dockerfile`, `.dockerignore`, `docker-compose.unraid.yml` et validation `POLYVAULT_ALLOW_LAN=1` avec protection CSRF stricte.
+
 ## v2.4 — Publiée (Terminée)
 - [x] **Pipeline de Scan NAS Turbo en 3 Phases** : exploration SMB 24 workers sans ouverture de fichiers, indexation SQLite progressive par lots avec lecture NAS séquentielle en passe unique + `BLAKE2b-256` à la volée, et déduplication parallèle 8 workers avec pré-hachage CRC32 `.zip`.
 - [x] **Catalogue Rapide NAS & Miniatures Paresseuses Priorisées** : catalogage instantané avec génération des miniatures 3D en arrière-plan et priorisation automatique des cartes visibles (`/api/thumbnails/prioritize`).
