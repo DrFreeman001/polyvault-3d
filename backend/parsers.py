@@ -23,6 +23,9 @@ from PIL import Image
 
 from backend.formats import get_format_spec, resolve_3d_extension
 
+MAX_3MF_UNCOMPRESSED_MODEL_BYTES = 48 * 1024 * 1024  # 48 MB uncompressed .model XML cap during scans
+MAX_PREVIEW_GLB_FACES = 500_000  # Avoid multi-hundred-MB GLB export buffers on dense meshes
+
 CAD_SOLID_PALETTE: list[tuple[int, int, int, int]] = [
     (214, 174, 84, 255),   # Anodized gold
     (112, 168, 224, 255),  # Brushed steel-blue
@@ -62,18 +65,176 @@ class ParsedModel:
     extra_meta: dict[str, Any] = field(default_factory=dict)
     scene: trimesh.Scene | None = None
     point_cloud: dict[str, Any] | None = None
+    preview_tris: np.ndarray | None = field(default=None, repr=False)
+    preview_face_rgb: np.ndarray | None = field(default=None, repr=False)
 
 
-def _finalize_scene_metrics(parsed: ParsedModel, scene: trimesh.Scene, override_vol_cm3: float | None = None, override_area_cm2: float | None = None) -> ParsedModel:
+_STL_BINARY_DTYPE = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")])
+_XML_META_RE = re.compile(r'<metadata\b[^>]*\bname\s*=\s*"([^"]+)"[^>]*>([^<]*)</metadata>', re.I)
+_XML_OBJ_NAME_RE = re.compile(r'<object\b[^>]*\bname\s*=\s*"([^"]+)"', re.I)
+
+
+def _compute_tris_metrics_fast(tris: np.ndarray) -> tuple[tuple[float, float, float], float, float]:
+    """Vectorized float32 bbox, surface area (mm^2), and signed volume (mm^3) on (F, 3, 3) triangles."""
+    pts = tris.reshape(-1, 3)
+    mins = pts.min(axis=0)
+    maxs = pts.max(axis=0)
+    extents = maxs - mins
+    v0 = tris[:, 0]
+    e1 = tris[:, 1] - v0
+    e2 = tris[:, 2] - v0
+    cx = e1[:, 1] * e2[:, 2] - e1[:, 2] * e2[:, 1]
+    cy = e1[:, 2] * e2[:, 0] - e1[:, 0] * e2[:, 2]
+    cz = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    area_mm2 = float(0.5 * np.sqrt(cx * cx + cy * cy + cz * cz).sum())
+    vol_mm3 = abs(float((v0[:, 0] * cx + v0[:, 1] * cy + v0[:, 2] * cz).sum()) / 6.0)
+    return (float(extents[0]), float(extents[1]), float(extents[2])), area_mm2, vol_mm3
+
+
+def _parse_stl_bulk_fast(raw: bytes, parsed: ParsedModel) -> ParsedModel | None:
+    """Zero-copy NumPy float32 Binary STL fast-path (skips trimesh vertex welding & edge graphs)."""
+    size = len(raw)
+    if size < 84 or raw[:2] == b"\x30\x82":
+        return None
+    tri_cnt = struct.unpack_from("<I", raw, 80)[0]
+    if tri_cnt < 1 or abs((84 + tri_cnt * 50) - size) > 2:
+        return None
+    if raw[:5].lower() == b"solid" and (84 + tri_cnt * 50 != size or b"facet" in raw[84:340].lower()):
+        return None
+
+    recs = np.frombuffer(raw, dtype=_STL_BINARY_DTYPE, offset=84, count=tri_cnt)
+    tris = recs["v"]  # zero-copy view (tri_cnt, 3, 3) float32
+    pts = tris.reshape(-1, 3)
+    mins = pts.min(axis=0)
+    maxs = pts.max(axis=0)
+    if not (np.all(np.isfinite(mins)) and np.all(np.isfinite(maxs))):
+        valid = np.all(np.isfinite(tris.reshape(tri_cnt, 9)), axis=1)
+        if not np.any(valid):
+            return parsed
+        tris = tris[valid]
+
+    (dx, dy, dz), area_mm2, vol_mm3 = _compute_tris_metrics_fast(tris)
+    n_faces = int(len(tris))
+    parsed.can_render_3d = True
+    parsed.body_count = 1
+    parsed.face_count = n_faces
+    parsed.vertex_count = max(3, n_faces // 2 + 2)
+    parsed.is_watertight = vol_mm3 > 1e-3
+    parsed.dim_x = round(dx, 2)
+    parsed.dim_y = round(dy, 2)
+    parsed.dim_z = round(dz, 2)
+    parsed.area_cm2 = round(max(0.0, area_mm2) / 100.0, 3)
+    parsed.volume_cm3 = round(max(0.0, vol_mm3) / 1000.0, 3)
+
+    max_preview = 10_000
+    step = max(1, n_faces // max_preview)
+    parsed.preview_tris = np.ascontiguousarray(tris[::step][:max_preview], dtype=np.float32)
+    return parsed
+
+
+def _finalize_scene_metrics(
+    parsed: ParsedModel,
+    scene: trimesh.Scene,
+    override_vol_cm3: float | None = None,
+    override_area_cm2: float | None = None,
+    *,
+    fast_metrics: bool = False,
+    drop_scene: bool = False,
+) -> ParsedModel:
     meshes = [g for g in scene.geometry.values() if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0]
     if not meshes:
         return parsed
 
-    parsed.scene = scene
     parsed.can_render_3d = True
     parsed.body_count = len(meshes)
     parsed.vertex_count = int(sum(len(m.vertices) for m in meshes))
     parsed.face_count = int(sum(len(m.faces) for m in meshes))
+
+    if fast_metrics:
+        gmin = np.array([np.inf, np.inf, np.inf], dtype=np.float32)
+        gmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float32)
+        total_area_mm2 = 0.0
+        total_vol_mm3 = 0.0
+        preview_chunks: list[np.ndarray] = []
+        preview_colors: list[np.ndarray] = []
+        max_preview = 10_000
+        total_faces = max(1, parsed.face_count)
+        stride = max(1, total_faces // max_preview)
+
+        nodes = list(scene.graph.nodes_geometry)
+        if nodes:
+            node_items = []
+            for node_name in nodes:
+                transform, geom_name = scene.graph[node_name]
+                geom = scene.geometry.get(geom_name)
+                if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0 and len(geom.faces) > 0:
+                    node_items.append((transform, geom))
+        else:
+            node_items = [(None, m) for m in meshes if len(m.faces) > 0]
+
+        for transform, geom in node_items:
+            verts = np.asarray(geom.vertices, dtype=np.float32)
+            if transform is not None and not np.allclose(transform, np.eye(4)):
+                verts = np.asarray(trimesh.transformations.transform_points(verts, transform), dtype=np.float32)
+            faces = np.asarray(geom.faces, dtype=np.int64)
+            if len(faces) == 0:
+                continue
+            tris = verts[faces]
+            pts = tris.reshape(-1, 3)
+            m_min = pts.min(axis=0)
+            m_max = pts.max(axis=0)
+            if np.all(np.isfinite(m_min)) and np.all(np.isfinite(m_max)):
+                gmin = np.minimum(gmin, m_min)
+                gmax = np.maximum(gmax, m_max)
+            _, a_mm2, v_mm3 = _compute_tris_metrics_fast(tris)
+            total_area_mm2 += a_mm2
+            total_vol_mm3 += v_mm3
+
+            sub_idx = np.arange(0, len(faces), stride, dtype=np.int64)
+            sub_tris = np.ascontiguousarray(tris[sub_idx], dtype=np.float32)
+            preview_chunks.append(sub_tris)
+            fcol: np.ndarray | None = None
+            try:
+                vis = geom.visual
+                if getattr(vis, "kind", None) == "face" and len(vis.face_colors) == len(faces):
+                    fcol = np.asarray(vis.face_colors[sub_idx, :3], dtype=np.float32)
+                elif getattr(vis, "kind", None) == "vertex" and len(vis.vertex_colors) == len(verts):
+                    vcols = np.asarray(vis.vertex_colors[:, :3], dtype=np.float32)
+                    fcol = vcols[faces[sub_idx]].mean(axis=1)
+                elif hasattr(vis, "material") and hasattr(vis.material, "main_color") and vis.material.main_color is not None:
+                    mc = np.asarray(vis.material.main_color[:3], dtype=np.float32)
+                    fcol = np.tile(mc, (len(sub_idx), 1))
+            except Exception:
+                fcol = None
+            if fcol is not None and not np.all(fcol == 0):
+                preview_colors.append(fcol)
+
+        if np.all(np.isfinite(gmin)) and np.all(np.isfinite(gmax)):
+            extents = gmax - gmin
+            parsed.dim_x = round(float(extents[0]), 2)
+            parsed.dim_y = round(float(extents[1]), 2)
+            parsed.dim_z = round(float(extents[2]), 2)
+
+        parsed.is_watertight = total_vol_mm3 > 1e-3
+        parsed.volume_cm3 = (
+            round(float(max(0.0, override_vol_cm3)), 3)
+            if override_vol_cm3 is not None
+            else round(max(0.0, total_vol_mm3) / 1000.0, 3)
+        )
+        parsed.area_cm2 = (
+            round(float(max(0.0, override_area_cm2)), 3)
+            if override_area_cm2 is not None
+            else round(max(0.0, total_area_mm2) / 100.0, 3)
+        )
+        if preview_chunks:
+            merged_tris = np.vstack(preview_chunks)[:max_preview]
+            parsed.preview_tris = np.ascontiguousarray(merged_tris, dtype=np.float32)
+            if len(preview_colors) == len(preview_chunks):
+                parsed.preview_face_rgb = np.ascontiguousarray(np.vstack(preview_colors)[: len(parsed.preview_tris)], dtype=np.float32)
+        parsed.scene = None if drop_scene else scene
+        return parsed
+
+    parsed.scene = scene
     parsed.is_watertight = all(bool(m.is_watertight) for m in meshes)
 
     try:
@@ -356,11 +517,11 @@ def _parse_draco(path: Path, parsed: ParsedModel) -> ParsedModel:
     return _finalize_point_cloud_metrics(parsed, pts.astype(np.float32), rgb)
 
 
-def _extract_3mf_extras(path: Path) -> tuple[bytes | None, dict[str, Any]]:
+def _extract_3mf_extras(source: Path | io.BytesIO) -> tuple[bytes | None, dict[str, Any]]:
     thumb: bytes | None = None
     meta: dict[str, Any] = {}
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with zipfile.ZipFile(source, "r") as zf:
             names = zf.namelist()
             plate_png_count = 0
             slice_info_name: str | None = None
@@ -381,16 +542,28 @@ def _extract_3mf_extras(path: Path) -> tuple[bytes | None, dict[str, Any]]:
             model_xml = next((n for n in names if n.lower().endswith(".model")), None)
             if model_xml:
                 try:
-                    root = ET.fromstring(zf.read(model_xml))
-                    obj_names = []
-                    for elem in root.iter():
-                        tag = elem.tag.split("}")[-1].lower()
-                        if tag == "metadata" and elem.attrib.get("name") and elem.text:
-                            meta[elem.attrib["name"]] = elem.text.strip()[:120]
-                        elif tag == "object" and elem.attrib.get("name"):
-                            obj_names.append(elem.attrib["name"])
-                    if obj_names:
-                        meta["object_names"] = obj_names[:20]
+                    info = zf.getinfo(model_xml)
+                    if info.file_size <= 524_288:
+                        root = ET.fromstring(zf.read(model_xml))
+                        obj_names = []
+                        for elem in root.iter():
+                            tag = elem.tag.split("}")[-1].lower()
+                            if tag == "metadata" and elem.attrib.get("name") and elem.text:
+                                meta[elem.attrib["name"]] = elem.text.strip()[:120]
+                            elif tag == "object" and elem.attrib.get("name"):
+                                obj_names.append(elem.attrib["name"])
+                        if obj_names:
+                            meta["object_names"] = obj_names[:20]
+                    else:
+                        # Avoid building a multi-GB ElementTree DOM for huge .model XML meshes
+                        with zf.open(model_xml, "r") as mfh:
+                            head_xml = mfh.read(262_144).decode("utf-8", errors="ignore")
+                        for m_name, m_val in _XML_META_RE.findall(head_xml):
+                            if m_name and m_val.strip():
+                                meta[m_name] = m_val.strip()[:120]
+                        obj_names = _XML_OBJ_NAME_RE.findall(head_xml)
+                        if obj_names:
+                            meta["object_names"] = obj_names[:20]
                 except Exception:
                     pass
 
@@ -491,14 +664,44 @@ def _extract_3mf_extras(path: Path) -> tuple[bytes | None, dict[str, Any]]:
     return thumb, meta
 
 
-def _parse_trimesh_native(path: Path, parsed: ParsedModel) -> ParsedModel:
+def _parse_trimesh_native(
+    path: Path,
+    parsed: ParsedModel,
+    *,
+    bulk_scan: bool = False,
+    drop_scene: bool = False,
+) -> ParsedModel:
     ext = path.suffix.lower()
+    if ext == ".stl" and bulk_scan and drop_scene:
+        try:
+            raw = path.read_bytes()
+            fast = _parse_stl_bulk_fast(raw, parsed)
+            if fast is not None:
+                return fast
+        except OSError:
+            return parsed
+
     if ext == ".3mf":
         thumb, meta_3mf = _extract_3mf_extras(path)
         parsed.embedded_thumb_png = thumb
         parsed.extra_meta.update(meta_3mf)
 
-    loaded = trimesh.load(str(path), force="scene")
+        total_model_uncomp = 0
+        try:
+            with zipfile.ZipFile(path, "r") as zf_chk:
+                total_model_uncomp = sum(
+                    int(zi.file_size)
+                    for zi in zf_chk.infolist()
+                    if zi.filename.lower().endswith(".model")
+                )
+        except Exception:
+            total_model_uncomp = 0
+        if total_model_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
+            parsed.extra_meta["large_file_deferred"] = True
+            parsed.extra_meta["uncompressed_model_mb"] = round(total_model_uncomp / (1024 * 1024), 1)
+            return parsed
+
+    loaded = trimesh.load(str(path), force="scene", process=not bulk_scan)
     if isinstance(loaded, trimesh.PointCloud):
         colors = loaded.colors[:, :3] if getattr(loaded, "colors", None) is not None and len(loaded.colors) == len(loaded.vertices) else None
         return _finalize_point_cloud_metrics(parsed, np.asarray(loaded.vertices, dtype=np.float32), colors)
@@ -510,33 +713,72 @@ def _parse_trimesh_native(path: Path, parsed: ParsedModel) -> ParsedModel:
             fallback = _parse_3mf_xml_fallback(path)
             if fallback is not None:
                 loaded = fallback
-        return _finalize_scene_metrics(parsed, loaded)
+        return _finalize_scene_metrics(parsed, loaded, fast_metrics=bulk_scan, drop_scene=drop_scene)
     return parsed
 
 
-def _parse_3mf_xml_fallback(path: Path) -> trimesh.Scene | None:
+def _parse_3mf_xml_fallback(path: Path, max_total_tris: int = 400_000) -> trimesh.Scene | None:
     scene = trimesh.Scene()
     try:
         with zipfile.ZipFile(path, "r") as zf:
-            for name in zf.namelist():
-                if not name.lower().endswith(".model"):
-                    continue
-                root = ET.fromstring(zf.read(name))
-                for idx, mesh_el in enumerate(root.iter()):
-                    if mesh_el.tag.split("}")[-1].lower() != "mesh":
-                        continue
-                    verts = []
-                    tris = []
-                    for child in mesh_el:
-                        ctag = child.tag.split("}")[-1].lower()
-                        if ctag == "vertices":
-                            for v in child:
-                                verts.append((float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])))
-                        elif ctag == "triangles":
-                            for t in child:
-                                tris.append((int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"])))
-                    if verts and tris:
-                        scene.add_geometry(trimesh.Trimesh(vertices=verts, faces=tris, process=False), node_name=f"obj_{idx}")
+            model_infos = [zi for zi in zf.infolist() if zi.filename.lower().endswith(".model")]
+            total_uncomp = sum(int(zi.file_size) for zi in model_infos)
+            if total_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
+                return None
+
+            mesh_idx = 0
+            total_tris = 0
+            for zi in model_infos:
+                if total_tris >= max_total_tris:
+                    break
+                in_mesh = False
+                verts: list[tuple[float, float, float]] = []
+                tris: list[tuple[int, int, int]] = []
+                with zf.open(zi, "r") as fh:
+                    for event, elem in ET.iterparse(fh, events=("start", "end")):
+                        tag = elem.tag.split("}")[-1].lower()
+                        if event == "start":
+                            if tag == "mesh":
+                                in_mesh = True
+                                verts = []
+                                tris = []
+                        else:
+                            if in_mesh:
+                                if tag == "vertex":
+                                    verts.append(
+                                        (
+                                            float(elem.attrib["x"]),
+                                            float(elem.attrib["y"]),
+                                            float(elem.attrib["z"]),
+                                        )
+                                    )
+                                    elem.clear()
+                                elif tag == "triangle":
+                                    if total_tris + len(tris) < max_total_tris:
+                                        tris.append(
+                                            (
+                                                int(elem.attrib["v1"]),
+                                                int(elem.attrib["v2"]),
+                                                int(elem.attrib["v3"]),
+                                            )
+                                        )
+                                    elem.clear()
+                                elif tag in ("vertices", "triangles"):
+                                    elem.clear()
+                                elif tag == "mesh":
+                                    if verts and tris:
+                                        scene.add_geometry(
+                                            trimesh.Trimesh(vertices=verts, faces=tris, process=False),
+                                            node_name=f"obj_{mesh_idx}",
+                                        )
+                                        mesh_idx += 1
+                                        total_tris += len(tris)
+                                    in_mesh = False
+                                    verts = []
+                                    tris = []
+                                    elem.clear()
+                            else:
+                                elem.clear()
     except Exception:
         return None
     return scene if len(scene.geometry) > 0 else None
@@ -608,10 +850,27 @@ def _parse_vox(path: Path, parsed: ParsedModel) -> ParsedModel:
     return _finalize_scene_metrics(parsed, trimesh.Scene(mesh))
 
 
-def _parse_gcode(path: Path, parsed: ParsedModel) -> ParsedModel:
+def _parse_gcode(path: Path, parsed: ParsedModel, *, bulk_scan: bool = False) -> ParsedModel:
+    try:
+        fsize = path.stat().st_size
+    except OSError:
+        return parsed
+
+    if bulk_scan and fsize > 2 * 1024 * 1024:
+        with path.open("rb") as fh:
+            head_raw = fh.read(393_216)
+            fh.seek(max(0, fsize - 65_536))
+            tail_raw = fh.read(65_536)
+        head_lines = head_raw.decode("utf-8", errors="ignore").splitlines()
+        tail_lines = tail_raw.decode("utf-8", errors="ignore").splitlines()
+        return _parse_gcode_lines(head_lines + tail_lines, parsed, parse_toolpath=False)
+
     text = path.read_text(encoding="utf-8", errors="ignore")
     lines = text.splitlines()
+    return _parse_gcode_lines(lines, parsed, parse_toolpath=True)
 
+
+def _parse_gcode_lines(lines: list[str], parsed: ParsedModel, *, parse_toolpath: bool = True) -> ParsedModel:
     # Extract embedded base64 PNG thumbnail
     thumb_lines: list[str] = []
     in_thumb = False
@@ -646,11 +905,17 @@ def _parse_gcode(path: Path, parsed: ParsedModel) -> ParsedModel:
                 if m:
                     parsed.extra_meta[key] = m.group(1).strip()
 
-    # Parse extruding toolpath coordinates
+    if not parse_toolpath:
+        return parsed
+
+    # Parse extruding toolpath coordinates (stride-bounded for huge files)
     x = y = z = e = 0.0
     pts: list[tuple[float, float, float]] = []
     token_re = re.compile(r"([XYZE])([-+]?[0-9]*\.?[0-9]+)")
-    for line in lines:
+    stride = max(1, len(lines) // 25_000) if len(lines) > 40_000 else 1
+    for idx, line in enumerate(lines):
+        if stride > 1 and (idx % stride) != 0:
+            continue
         if not line or line[0] == ";":
             continue
         code = line.split(";", 1)[0].strip()
@@ -935,69 +1200,100 @@ def _parse_point_cloud(path: Path, parsed: ParsedModel) -> ParsedModel:
     return _finalize_point_cloud_metrics(parsed, arr, c_arr, total_points=len(pts))
 
 
-def _parse_blend(path: Path, parsed: ParsedModel) -> ParsedModel:
-    try:
-        raw_head = path.read_bytes()
-        if raw_head[:2] == b"\x1f\x8b":
-            raw_head = gzip.decompress(raw_head)
-    except Exception:
+def _parse_blend_stream(fh: Any, parsed: ParsedModel, *, seekable: bool) -> ParsedModel:
+    header = fh.read(12)
+    if len(header) < 12 or not header.startswith(b"BLENDER"):
         return parsed
 
-    if not raw_head.startswith(b"BLENDER"):
-        return parsed
-
-    ptr_size = 8 if raw_head[7:8] == b"-" else 4
-    endian = "<" if raw_head[8:9] == b"v" else ">"
-    ver_str = raw_head[9:12].decode("ascii", errors="ignore")
+    ptr_size = 8 if header[7:8] == b"-" else 4
+    endian = "<" if header[8:9] == b"v" else ">"
+    ver_str = header[9:12].decode("ascii", errors="ignore")
     if len(ver_str) == 3 and ver_str.isdigit():
         parsed.extra_meta["blender_version"] = f"{ver_str[0]}.{ver_str[1:]}"
 
     bhead_fmt = f"{endian}4sI{'Q' if ptr_size == 8 else 'I'}II"
     bhead_size = struct.calcsize(bhead_fmt)
-    pos = 12
-    # Scan first 64 BHead blocks for TEST preview thumbnail
+    scanned_bytes = 12
+    max_stream_bytes = 16 * 1024 * 1024
+
     for _ in range(64):
-        if pos + bhead_size > len(raw_head):
+        raw_bh = fh.read(bhead_size)
+        if len(raw_bh) < bhead_size:
             break
-        code, size, _, _, _ = struct.unpack(bhead_fmt, raw_head[pos : pos + bhead_size])
-        data_start = pos + bhead_size
-        data_end = data_start + size
-        if code == b"TEST" and size >= 8 and data_end <= len(raw_head):
-            w, h = struct.unpack(f"{endian}II", raw_head[data_start : data_start + 8])
-            if 4 <= w <= 512 and 4 <= h <= 512 and size >= 8 + w * h * 4:
-                rgba = raw_head[data_start + 8 : data_start + 8 + w * h * 4]
-                img = Image.frombytes("RGBA", (w, h), rgba).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                parsed.embedded_thumb_png = buf.getvalue()
-            break
+        scanned_bytes += bhead_size
+        code, size, _, _, _ = struct.unpack(bhead_fmt, raw_bh)
         if code == b"ENDB":
             break
-        pos = data_end
+        if code == b"TEST" and 8 <= size <= 4 * 1024 * 1024:
+            payload = fh.read(size)
+            if len(payload) >= 8:
+                w, h = struct.unpack(f"{endian}II", payload[:8])
+                if 4 <= w <= 512 and 4 <= h <= 512 and len(payload) >= 8 + w * h * 4:
+                    rgba = payload[8 : 8 + w * h * 4]
+                    img = Image.frombytes("RGBA", (w, h), rgba).transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    parsed.embedded_thumb_png = buf.getvalue()
+            break
+        if size <= 0:
+            continue
+        if seekable:
+            try:
+                fh.seek(size, io.SEEK_CUR)
+            except OSError:
+                break
+        else:
+            if scanned_bytes + size > max_stream_bytes:
+                break
+            rem = size
+            while rem > 0:
+                chunk = fh.read(min(rem, 65536))
+                if not chunk:
+                    return parsed
+                rem -= len(chunk)
+                scanned_bytes += len(chunk)
     return parsed
 
 
-def _parse_scad(path: Path, parsed: ParsedModel) -> ParsedModel:
-    from backend.parametric import evaluate_parametric_file
+def _parse_blend(path: Path, parsed: ParsedModel) -> ParsedModel:
+    try:
+        with path.open("rb") as raw_fh:
+            magic = raw_fh.read(2)
+            raw_fh.seek(0)
+            if magic == b"\x1f\x8b":
+                with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                    return _parse_blend_stream(gz_fh, parsed, seekable=False)
+            return _parse_blend_stream(raw_fh, parsed, seekable=True)
+    except Exception:
+        return parsed
 
+
+def _parse_scad(path: Path, parsed: ParsedModel, *, bulk_scan: bool = False) -> ParsedModel:
     text = path.read_text(encoding="utf-8", errors="ignore")
+    return _parse_scad_text(text, path, parsed, bulk_scan=bulk_scan)
+
+
+def _parse_scad_text(text: str, path: Path | None, parsed: ParsedModel, *, bulk_scan: bool = False) -> ParsedModel:
     modules = re.findall(r"\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", text)
     line_count = len(text.splitlines())
 
-    res = evaluate_parametric_file(path, allow_subprocess=False)
-    scene = res.get("scene")
-    if res.get("ok") and scene is not None and len(scene.geometry) > 0:
-        parsed.extra_meta["parameters"] = res.get("parameters", [])
-        parsed.extra_meta["parametric_engine"] = res.get("engine", "ocp_scad")
-        parsed.extra_meta["modules"] = modules[:30]
-        parsed.extra_meta["line_count"] = line_count
-        parsed.extra_meta.update(res.get("cad_meta", {}))
-        return _finalize_scene_metrics(
-            parsed,
-            scene,
-            override_vol_cm3=res.get("volume_cm3"),
-            override_area_cm2=res.get("area_cm2"),
-        )
+    if not bulk_scan and path is not None:
+        from backend.parametric import evaluate_parametric_file
+
+        res = evaluate_parametric_file(path, allow_subprocess=False)
+        scene = res.get("scene")
+        if res.get("ok") and scene is not None and len(scene.geometry) > 0:
+            parsed.extra_meta["parameters"] = res.get("parameters", [])
+            parsed.extra_meta["parametric_engine"] = res.get("engine", "ocp_scad")
+            parsed.extra_meta["modules"] = modules[:30]
+            parsed.extra_meta["line_count"] = line_count
+            parsed.extra_meta.update(res.get("cad_meta", {}))
+            return _finalize_scene_metrics(
+                parsed,
+                scene,
+                override_vol_cm3=res.get("volume_cm3"),
+                override_area_cm2=res.get("area_cm2"),
+            )
 
     params: dict[str, str] = {}
     for m in re.finditer(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;\n]+);", text, re.M):
@@ -1024,6 +1320,8 @@ def _parse_pycad(path: Path, parsed: ParsedModel) -> ParsedModel:
 def export_preview_cache(parsed: ParsedModel, cache_glb_path: Path) -> Path | None:
     cache_glb_path.parent.mkdir(parents=True, exist_ok=True)
     if parsed.scene is not None and len(parsed.scene.geometry) > 0:
+        if parsed.face_count > MAX_PREVIEW_GLB_FACES:
+            return None
         glb_bytes = parsed.scene.export(file_type="glb")
         if glb_bytes:
             cache_glb_path.write_bytes(glb_bytes)
@@ -1041,18 +1339,127 @@ def export_preview_cache(parsed: ParsedModel, cache_glb_path: Path) -> Path | No
     return None
 
 
-def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel:
+def parse_3d_bytes(data: bytes, filename: str, *, bulk_scan: bool = True) -> ParsedModel:
+    """Parse supported 3D bytes in memory (zero temp-file overhead for .zip archive entries)."""
+    ext = resolve_3d_extension(filename) or Path(filename).suffix.lower()
+    spec = get_format_spec(ext)
+    family = spec.family if spec else "unknown"
+    parsed = ParsedModel(ext=ext, family=family)
+    st_size = len(data)
+    if st_size > 250 * 1024 * 1024:
+        parsed.extra_meta["large_file_deferred"] = True
+        parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+        return parsed
+
+    try:
+        if ext == ".stl":
+            fast = _parse_stl_bulk_fast(data, parsed) if bulk_scan else None
+            if fast is not None:
+                return fast
+            loaded = trimesh.load(io.BytesIO(data), file_type="stl", force="scene", process=not bulk_scan)
+            if isinstance(loaded, trimesh.Trimesh):
+                loaded = trimesh.Scene(loaded)
+            if isinstance(loaded, trimesh.Scene):
+                return _finalize_scene_metrics(parsed, loaded, fast_metrics=bulk_scan, drop_scene=bulk_scan)
+            return parsed
+        if ext == ".drc":
+            decoded = DracoPy.decode(data)
+            pts = np.asarray(decoded.points, dtype=np.float64)
+            if len(pts) == 0:
+                return parsed
+            faces = getattr(decoded, "faces", None)
+            if faces is not None and len(faces) > 0:
+                mesh = trimesh.Trimesh(vertices=pts, faces=np.asarray(faces, dtype=np.int64), process=False)
+                parsed.extra_meta["draco_type"] = "mesh"
+                return _finalize_scene_metrics(parsed, trimesh.Scene(mesh), fast_metrics=bulk_scan, drop_scene=bulk_scan)
+            parsed.extra_meta["draco_type"] = "point_cloud"
+            return _finalize_point_cloud_metrics(parsed, pts.astype(np.float32), None)
+        if ext == ".3mf":
+            thumb, meta_3mf = _extract_3mf_extras(io.BytesIO(data))
+            parsed.embedded_thumb_png = thumb
+            parsed.extra_meta.update(meta_3mf)
+            total_model_uncomp = 0
+            try:
+                with zipfile.ZipFile(io.BytesIO(data), "r") as zf_chk:
+                    total_model_uncomp = sum(
+                        int(zi.file_size)
+                        for zi in zf_chk.infolist()
+                        if zi.filename.lower().endswith(".model")
+                    )
+            except Exception:
+                total_model_uncomp = 0
+            if total_model_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
+                parsed.extra_meta["large_file_deferred"] = True
+                parsed.extra_meta["uncompressed_model_mb"] = round(total_model_uncomp / (1024 * 1024), 1)
+                return parsed
+            loaded = trimesh.load(io.BytesIO(data), file_type="3mf", force="scene", process=not bulk_scan)
+            if isinstance(loaded, trimesh.Trimesh):
+                loaded = trimesh.Scene(loaded)
+            if isinstance(loaded, trimesh.Scene):
+                return _finalize_scene_metrics(parsed, loaded, fast_metrics=bulk_scan, drop_scene=bulk_scan)
+            return parsed
+        if ext in (".glb", ".ply", ".off", ".dae", ".amf"):
+            loaded = trimesh.load(io.BytesIO(data), file_type=ext.lstrip("."), force="scene", process=not bulk_scan)
+            if isinstance(loaded, trimesh.PointCloud):
+                colors = loaded.colors[:, :3] if getattr(loaded, "colors", None) is not None and len(loaded.colors) == len(loaded.vertices) else None
+                return _finalize_point_cloud_metrics(parsed, np.asarray(loaded.vertices, dtype=np.float32), colors)
+            if isinstance(loaded, trimesh.Trimesh):
+                loaded = trimesh.Scene(loaded)
+            if isinstance(loaded, trimesh.Scene):
+                return _finalize_scene_metrics(parsed, loaded, fast_metrics=bulk_scan, drop_scene=bulk_scan)
+            return parsed
+        if ext == ".blend":
+            bio = io.BytesIO(data)
+            if data[:2] == b"\x1f\x8b":
+                with gzip.GzipFile(fileobj=bio, mode="rb") as gz_fh:
+                    return _parse_blend_stream(gz_fh, parsed, seekable=False)
+            return _parse_blend_stream(bio, parsed, seekable=True)
+        if ext == ".scad":
+            return _parse_scad_text(data.decode("utf-8", errors="ignore"), None, parsed, bulk_scan=bulk_scan)
+        if ext == ".pycad":
+            from backend.parametric import extract_pycad_parameters
+
+            code = data.decode("utf-8", errors="ignore")
+            parsed.extra_meta["parameters"] = extract_pycad_parameters(code)
+            parsed.extra_meta["parametric_engine"] = "ocp_python"
+            parsed.extra_meta["execution_required"] = True
+            parsed.extra_meta["line_count"] = len(code.splitlines())
+            return parsed
+        if ext in (".gcode", ".gco"):
+            if bulk_scan and st_size > 2 * 1024 * 1024:
+                head_lines = data[:393_216].decode("utf-8", errors="ignore").splitlines()
+                tail_lines = data[-65_536:].decode("utf-8", errors="ignore").splitlines()
+                return _parse_gcode_lines(head_lines + tail_lines, parsed, parse_toolpath=False)
+            return _parse_gcode_lines(data.decode("utf-8", errors="ignore").splitlines(), parsed, parse_toolpath=True)
+    except Exception as exc:
+        parsed.extra_meta["parse_error"] = str(exc)[:200]
+        return parsed
+
+    # Fallback to temp file for CAD B-Rep / FBX / VOX / WRL / X3D / USD / OBJ / GLTF
+    with tempfile.TemporaryDirectory(prefix="pv_mem_") as tmpd:
+        tmp_p = Path(tmpd) / Path(filename).name
+        tmp_p.write_bytes(data)
+        return parse_3d_file(tmp_p, cache_glb_path=None, bulk_scan=bulk_scan)
+
+
+def parse_3d_file(
+    path: Path,
+    cache_glb_path: Path | None = None,
+    *,
+    bulk_scan: bool = False,
+) -> ParsedModel:
     """Parse any supported 3D file into a unified ParsedModel and optional GLB/PC cache."""
     ext = resolve_3d_extension(path.name) or path.suffix.lower()
     spec = get_format_spec(ext)
     family = spec.family if spec else "unknown"
     parsed = ParsedModel(ext=ext, family=family)
+    drop_scene = bool(bulk_scan and cache_glb_path is None)
 
     # Guard against multi-hundred-MB CAD/mesh monsters freezing bulk scan worker threads
     try:
         st_size = path.stat().st_size
-        cad_limit = 80 * 1024 * 1024
-        general_limit = 250 * 1024 * 1024
+        cad_limit = 50 * 1024 * 1024
+        general_limit = 120 * 1024 * 1024
         if (ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp", ".fcstd") and st_size > cad_limit) or (
             st_size > general_limit
         ):
@@ -1070,11 +1477,11 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
         elif ext == ".drc":
             parsed = _parse_draco(path, parsed)
         elif ext in (".stl", ".3mf", ".obj", ".ply", ".glb", ".gltf", ".off", ".dae", ".amf"):
-            parsed = _parse_trimesh_native(path, parsed)
+            parsed = _parse_trimesh_native(path, parsed, bulk_scan=bulk_scan, drop_scene=drop_scene)
         elif ext == ".vox":
             parsed = _parse_vox(path, parsed)
         elif ext in (".gcode", ".gco"):
-            parsed = _parse_gcode(path, parsed)
+            parsed = _parse_gcode(path, parsed, bulk_scan=bulk_scan)
         elif ext == ".fbx":
             parsed = _parse_fbx(path, parsed)
         elif ext in (".wrl", ".x3d"):
@@ -1086,7 +1493,7 @@ def parse_3d_file(path: Path, cache_glb_path: Path | None = None) -> ParsedModel
         elif ext == ".blend":
             parsed = _parse_blend(path, parsed)
         elif ext == ".scad":
-            parsed = _parse_scad(path, parsed)
+            parsed = _parse_scad(path, parsed, bulk_scan=bulk_scan)
         elif ext == ".pycad":
             parsed = _parse_pycad(path, parsed)
     except Exception as exc:
