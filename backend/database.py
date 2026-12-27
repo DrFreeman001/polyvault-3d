@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -13,7 +14,6 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
-from backend.archive_vfs import is_virtual_archive_path, split_archive_path
 from backend.classifier import BUILTIN_THEMES, THEME_MAP
 from backend.formats import FORMAT_REGISTRY
 from backend.printers import check_printer_compatibility
@@ -49,6 +49,7 @@ class LibraryDatabase:
         self._cache_version = 0
         self._facets_cache: tuple[int, dict[str, Any]] | None = None
         self._dashboard_cache: tuple[int, dict[str, Any]] | None = None
+        self._projects_cache: tuple[int, list[dict[str, Any]]] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -61,6 +62,7 @@ class LibraryDatabase:
         self._cache_version += 1
         self._facets_cache = None
         self._dashboard_cache = None
+        self._projects_cache = None
 
     def close(self) -> None:
         with self._lock:
@@ -366,7 +368,9 @@ class LibraryDatabase:
 
     def get_all_size_counts(self) -> Counter[int]:
         with self._lock:
-            rows = self._conn.execute("SELECT size_bytes, COUNT(*) AS c FROM models WHERE size_bytes > 0 GROUP BY size_bytes").fetchall()
+            rows = self._conn.execute(
+                "SELECT size_bytes, COUNT(*) AS c FROM models WHERE is_missing = 0 AND size_bytes > 0 GROUP BY size_bytes"
+            ).fetchall()
             return Counter({int(r["size_bytes"]): int(r["c"]) for r in rows})
 
     def get_paths_by_sizes(self, sizes: set[int]) -> list[tuple[int, str]]:
@@ -380,11 +384,44 @@ class LibraryDatabase:
                 chunk = size_list[i : i + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = self._conn.execute(
-                    f"SELECT id, path FROM models WHERE size_bytes IN ({placeholders}) AND content_hash IS NULL",
+                    f"SELECT id, path FROM models WHERE +is_missing = 0 AND size_bytes IN ({placeholders}) AND content_hash IS NULL ORDER BY id ASC",
                     tuple(chunk),
                 ).fetchall()
                 out.extend((int(r["id"]), str(r["path"])) for r in rows)
+        out.sort(key=lambda pair: pair[0])
         return out
+
+    def get_unhashed_size_collision_candidates(self) -> list[tuple[int, str, int, str]]:
+        """Return active unhashed models whose size_bytes appears >= 2 times among active rows."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, path, size_bytes, storage_tier
+                FROM models
+                WHERE is_missing = 0
+                  AND content_hash IS NULL
+                  AND size_bytes > 0
+                  AND size_bytes IN (
+                      SELECT size_bytes
+                      FROM models
+                      WHERE is_missing = 0 AND size_bytes > 0
+                      GROUP BY size_bytes
+                      HAVING COUNT(*) >= 2
+                  )
+                """
+            ).fetchall()
+        return [
+            (int(r["id"]), str(r["path"]), int(r["size_bytes"]), str(r["storage_tier"] or "local"))
+            for r in rows
+        ]
+
+    def get_hashed_sizes_set(self) -> set[int]:
+        """Return distinct file sizes of active models that already have a content_hash."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT size_bytes FROM models WHERE is_missing = 0 AND content_hash IS NOT NULL AND size_bytes > 0"
+            ).fetchall()
+        return {int(r["size_bytes"]) for r in rows}
 
     def set_content_hash(self, model_id: int, content_hash: str) -> None:
         with self._lock:
@@ -1051,13 +1088,30 @@ class LibraryDatabase:
 
     def recompute_duplicates(self) -> int:
         with self._lock:
-            self._conn.execute("UPDATE models SET duplicate_group = NULL")
-            self._conn.execute(
+            cur1 = self._conn.execute(
+                """
+                UPDATE models
+                SET duplicate_group = NULL
+                WHERE duplicate_group IS NOT NULL
+                  AND (
+                      is_missing = 1
+                      OR content_hash IS NULL
+                      OR content_hash NOT IN (
+                          SELECT content_hash FROM models
+                          WHERE is_missing = 0 AND content_hash IS NOT NULL
+                          GROUP BY content_hash
+                          HAVING COUNT(*) > 1
+                      )
+                  )
+                """
+            )
+            cur2 = self._conn.execute(
                 """
                 UPDATE models
                 SET duplicate_group = content_hash
                 WHERE is_missing = 0
                   AND content_hash IS NOT NULL
+                  AND (duplicate_group IS NULL OR duplicate_group != content_hash)
                   AND content_hash IN (
                       SELECT content_hash FROM models
                       WHERE is_missing = 0 AND content_hash IS NOT NULL
@@ -1066,9 +1120,12 @@ class LibraryDatabase:
                   )
                 """
             )
-            self._invalidate_caches()
-            self._conn.commit()
-            row = self._conn.execute("SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL").fetchone()
+            if cur1.rowcount > 0 or cur2.rowcount > 0:
+                self._invalidate_caches()
+                self._conn.commit()
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL"
+            ).fetchone()
             return int(row["c"])
 
     def _hydrate_row(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -1413,53 +1470,90 @@ class LibraryDatabase:
 
     def get_projects_summary(self) -> list[dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, project_name, project_root, drive, ext, size_bytes, theme, theme_color "
-                "FROM models WHERE is_missing = 0 ORDER BY project_name ASC, id ASC"
+            if self._projects_cache is not None and self._projects_cache[0] == self._cache_version:
+                return [dict(item) for item in self._projects_cache[1]]
+            ver = self._cache_version
+            proj_rows = self._conn.execute(
+                """
+                SELECT
+                    project_name,
+                    MIN(project_root) AS project_root,
+                    MIN(drive) AS drive,
+                    COUNT(*) AS model_count,
+                    COALESCE(SUM(size_bytes), 0) AS total_size_bytes,
+                    GROUP_CONCAT(DISTINCT ext) AS exts_csv
+                FROM models
+                WHERE is_missing = 0
+                GROUP BY project_name
+                ORDER BY model_count DESC, LOWER(project_name) ASC
+                """
+            ).fetchall()
+            theme_rows = self._conn.execute(
+                """
+                SELECT project_name, theme, theme_color, COUNT(*) AS cnt
+                FROM models
+                WHERE is_missing = 0
+                GROUP BY project_name, theme
+                ORDER BY project_name ASC, cnt DESC, theme ASC
+                """
+            ).fetchall()
+            preview_rows = self._conn.execute(
+                """
+                SELECT project_name, id
+                FROM (
+                    SELECT project_name, id,
+                           ROW_NUMBER() OVER (PARTITION BY project_name ORDER BY id ASC) AS rn
+                    FROM models
+                    WHERE is_missing = 0
+                )
+                WHERE rn <= 4
+                ORDER BY project_name ASC, id ASC
+                """
             ).fetchall()
 
-        grouped: dict[str, dict[str, Any]] = {}
-        for r in rows:
+        dom_themes: dict[str, tuple[str, str]] = {}
+        for tr in theme_rows:
+            pname = tr["project_name"]
+            if pname not in dom_themes:
+                dom_themes[pname] = (str(tr["theme"]), str(tr["theme_color"] or "#6366f1"))
+
+        previews_by_proj: dict[str, list[int]] = {}
+        for pr in preview_rows:
+            previews_by_proj.setdefault(pr["project_name"], []).append(int(pr["id"]))
+
+        result: list[dict[str, Any]] = []
+        for r in proj_rows:
             pname = r["project_name"]
-            if pname not in grouped:
-                grouped[pname] = {
-                    "project_name": pname,
-                    "project_root": r["project_root"],
-                    "drive": r["drive"],
-                    "model_count": 0,
-                    "total_size_bytes": 0,
-                    "formats": set(),
-                    "theme_counts": Counter(),
-                    "theme_colors": {},
-                    "preview_model_ids": [],
-                }
-            g = grouped[pname]
-            g["model_count"] += 1
-            g["total_size_bytes"] += int(r["size_bytes"])
-            spec = FORMAT_REGISTRY.get(r["ext"].lower())
-            g["formats"].add(spec.label if spec else r["ext"].lstrip(".").upper())
-            g["theme_counts"][r["theme"]] += 1
-            g["theme_colors"][r["theme"]] = r["theme_color"]
-            if len(g["preview_model_ids"]) < 4:
-                g["preview_model_ids"].append(int(r["id"]))
-
-        result = []
-        for g in grouped.values():
-            dom_theme = g["theme_counts"].most_common(1)[0][0]
-            result.append({
-                "project_name": g["project_name"],
-                "project_root": g["project_root"],
-                "drive": g["drive"],
-                "model_count": g["model_count"],
-                "total_size_bytes": g["total_size_bytes"],
-                "formats": sorted(g["formats"]),
-                "dominant_theme": dom_theme,
-                "theme_color": g["theme_colors"].get(dom_theme, "#6366f1"),
-                "preview_model_ids": g["preview_model_ids"],
+            exts_raw = str(r["exts_csv"] or "").split(",")
+            formats = sorted({
+                (FORMAT_REGISTRY.get(e.lower()).label if FORMAT_REGISTRY.get(e.lower()) else e.lstrip(".").upper())
+                for e in exts_raw
+                if e
             })
-        return sorted(result, key=lambda x: (-x["model_count"], x["project_name"].lower()))
+            dom_theme, theme_color = dom_themes.get(pname, ("À classer / Divers", "#6366f1"))
+            result.append({
+                "project_name": pname,
+                "project_root": r["project_root"],
+                "drive": r["drive"],
+                "model_count": int(r["model_count"]),
+                "total_size_bytes": int(r["total_size_bytes"] or 0),
+                "formats": formats,
+                "dominant_theme": dom_theme,
+                "theme_color": theme_color,
+                "preview_model_ids": previews_by_proj.get(pname, []),
+            })
 
-    def get_duplicates_summary(self, strategy: str = "nas_first") -> dict[str, Any]:
+        with self._lock:
+            if self._cache_version == ver:
+                self._projects_cache = (ver, result)
+        return [dict(item) for item in result]
+
+    def get_duplicates_summary(
+        self,
+        strategy: str = "nas_first",
+        limit_groups: int = 500,
+        limit_geo_groups: int = 300,
+    ) -> dict[str, Any]:
         tier_weights_map = {
             "nas_first": {"nas": 400, "local": 260, "cloud": 220, "removable": 120},
             "security_first": {"nas": 400, "cloud": 340, "local": 220, "removable": 120},
@@ -1467,40 +1561,44 @@ class LibraryDatabase:
         }
         weights = tier_weights_map.get(strategy, tier_weights_map["nas_first"])
         noisy_tokens = ("backup", "sauvegarde", "copy", "copie", "downloads", "telechargements", "temp", "tmp", "old", "ancien")
+        lim_g = max(0, int(limit_groups))
+        lim_geo = max(0, int(limit_geo_groups))
 
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL ORDER BY size_bytes DESC, duplicate_group ASC"
             ).fetchall()
-            geo_rows = self._conn.execute(
+            geo_bucket_rows = self._conn.execute(
                 """
-                SELECT * FROM models
-                WHERE is_missing = 0
-                  AND geo_hash IS NOT NULL
-                  AND geo_hash IN (
-                      SELECT geo_hash FROM models
-                      WHERE is_missing = 0 AND geo_hash IS NOT NULL
-                      GROUP BY geo_hash
-                      HAVING COUNT(*) > 1
-                  )
-                ORDER BY geo_hash ASC, size_bytes DESC, id ASC
+                SELECT geo_hash, MAX(size_bytes) AS max_size
+                FROM models
+                WHERE is_missing = 0 AND geo_hash IS NOT NULL
+                GROUP BY geo_hash
+                HAVING COUNT(*) BETWEEN 2 AND 40
+                   AND (COUNT(content_hash) < COUNT(*) OR COUNT(DISTINCT content_hash) > 1)
+                ORDER BY max_size DESC, geo_hash ASC
                 """
             ).fetchall()
+
+            total_geometric_groups = len(geo_bucket_rows)
+            selected_geo_hashes = [str(r["geo_hash"]) for r in geo_bucket_rows[:lim_geo]]
+            geo_rows: list[sqlite3.Row] = []
+            for i in range(0, len(selected_geo_hashes), 900):
+                chunk = selected_geo_hashes[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                geo_rows.extend(
+                    self._conn.execute(
+                        f"SELECT * FROM models WHERE is_missing = 0 AND geo_hash IN ({ph}) ORDER BY size_bytes DESC, id ASC",
+                        tuple(chunk),
+                    ).fetchall()
+                )
 
         groups_map: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
             h = self._hydrate_row(r)
             groups_map.setdefault(str(h["duplicate_group"]), []).append(h)
 
-        def _safe_is_file(path_str: str) -> bool:
-            if not path_str or "::" in path_str:
-                return False
-            try:
-                return Path(path_str).is_file()
-            except OSError:
-                return False
-
-        groups = []
+        all_groups: list[dict[str, Any]] = []
         total_wasted = 0
         wasted_by_drive: dict[str, int] = {}
         auto_quarantine_ids: list[int] = []
@@ -1524,6 +1622,8 @@ class LibraryDatabase:
                     score += 30.0
                 # Slight tie-breaker toward newer valid mtime
                 score += min(10.0, float(it.get("mtime_ns", 0)) / 1e18)
+                can_q = (not bool(it.get("is_offline"))) and ("::" not in str(it.get("path") or ""))
+                it["can_quarantine"] = can_q
                 it["keep_score"] = round(score, 1)
                 it["recommended_keep"] = False
                 it["keep_reason_key"] = ""
@@ -1542,16 +1642,15 @@ class LibraryDatabase:
             else:
                 best["keep_reason_key"] = "dup_reason_structured"
 
-            keeper_path = str(best.get("path") or "")
-            keeper_safe = not best.get("is_offline") and _safe_is_file(keeper_path)
+            keeper_safe = bool(best.get("can_quarantine"))
             for _sc, non_keeper in scored[1:]:
                 drv = str(non_keeper.get("drive") or "")
                 wasted_by_drive[drv] = wasted_by_drive.get(drv, 0) + int(non_keeper.get("size_bytes") or 0)
-                if keeper_safe and _safe_is_file(str(non_keeper.get("path") or "")):
+                if keeper_safe and bool(non_keeper.get("can_quarantine")):
                     auto_quarantine_ids.append(int(non_keeper["id"]))
 
             has_cloud = any(it.get("storage_tier") == "cloud" for it in items)
-            groups.append({
+            all_groups.append({
                 "hash": dhash,
                 "count": len(items),
                 "size_bytes": size_b,
@@ -1561,17 +1660,19 @@ class LibraryDatabase:
                 "items": [pair[1] for pair in scored],
             })
 
+        all_groups.sort(key=lambda g: (-int(g["wasted_bytes"]), str(g["hash"])))
+        total_groups = len(all_groups)
+        groups = all_groups[:lim_g]
+
         geo_map: dict[str, list[dict[str, Any]]] = {}
         for r in geo_rows:
             gh_item = self._hydrate_row(r)
             geo_map.setdefault(str(gh_item["geo_hash"]), []).append(gh_item)
 
         geometric_groups: list[dict[str, Any]] = []
-        for ghash, gitems in geo_map.items():
+        for ghash in selected_geo_hashes:
+            gitems = geo_map.get(ghash, [])
             if len(gitems) < 2:
-                continue
-            chashes = [it.get("content_hash") for it in gitems]
-            if all(ch is not None for ch in chashes) and len(set(chashes)) == 1:
                 continue
             d0, d1, d2 = sorted([float(gitems[0]["dim_x"]), float(gitems[0]["dim_y"]), float(gitems[0]["dim_z"])])
             formats = sorted({str(it.get("format_label") or it["ext"].lstrip(".").upper()) for it in gitems})
@@ -1585,12 +1686,14 @@ class LibraryDatabase:
 
         return {
             "groups": groups,
-            "total_groups": len(groups),
+            "total_groups": total_groups,
+            "shown_groups": len(groups),
+            "truncated_groups": total_groups > len(groups),
             "total_wasted_bytes": total_wasted,
             "wasted_by_drive": wasted_by_drive,
             "auto_quarantine_ids": auto_quarantine_ids,
             "geometric_groups": geometric_groups,
-            "total_geometric_groups": len(geometric_groups),
+            "total_geometric_groups": total_geometric_groups,
             "strategy": strategy,
         }
 
@@ -1944,39 +2047,56 @@ class LibraryDatabase:
         raw_prefix = str(prefix or "").strip()
 
         with self._lock:
-            rows = self._conn.execute("SELECT drive, path FROM models WHERE is_missing = 0").fetchall()
+            if clean_drive:
+                rows = self._conn.execute(
+                    "SELECT path FROM models WHERE is_missing = 0 AND UPPER(drive) = UPPER(?)",
+                    (clean_drive,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT path FROM models WHERE is_missing = 0"
+                ).fetchall()
 
-        dir_parts_list: list[tuple[str, ...]] = []
+        dir_counts: Counter[str] = Counter()
         for r in rows:
-            if clean_drive and str(r["drive"]).upper() != clean_drive.upper():
-                continue
             raw_p = str(r["path"])
-            disk_p = split_archive_path(raw_p)[0] if is_virtual_archive_path(raw_p) else Path(raw_p)
-            parts = disk_p.parent.parts
-            if parts:
-                dir_parts_list.append(parts)
+            sep_idx = raw_p.find("::")
+            disk_str = raw_p[:sep_idx] if sep_idx != -1 else raw_p
+            parent_dir = os.path.dirname(disk_str)
+            if parent_dir:
+                dir_counts[parent_dir] += 1
 
-        if not dir_parts_list:
+        dir_parts_weighted: list[tuple[tuple[str, ...], int]] = []
+        for parent_dir, cnt in dir_counts.items():
+            parts = Path(parent_dir).parts
+            if parts:
+                dir_parts_weighted.append((parts, cnt))
+
+        if not dir_parts_weighted:
             return {"drive": clean_drive, "prefix": raw_prefix, "breadcrumbs": [], "folders": []}
 
         if raw_prefix:
             p_parts = Path(raw_prefix).parts
             p_low = tuple(seg.lower() for seg in p_parts)
             matching = [
-                mp for mp in dir_parts_list
+                (mp, cnt) for mp, cnt in dir_parts_weighted
                 if len(mp) >= len(p_low) and tuple(s.lower() for s in mp[: len(p_low)]) == p_low
             ]
         else:
             p_parts = ()
-            matching = list(dir_parts_list)
+            matching = list(dir_parts_weighted)
             # Auto-collapse single-root ancestor chains when no explicit prefix was requested
             while matching:
                 depth = len(p_parts)
-                direct_here = sum(1 for mp in matching if len(mp) == depth)
-                children = {mp[depth].lower(): mp[depth] for mp in matching if len(mp) > depth}
+                direct_here = sum(cnt for mp, cnt in matching if len(mp) == depth)
+                children = {mp[depth].lower(): mp[depth] for mp, _cnt in matching if len(mp) > depth}
                 if direct_here == 0 and len(children) == 1:
                     only_child_low, only_child_orig = next(iter(children.items()))
-                    deeper_grandchildren = any(len(mp) > depth + 1 for mp in matching if len(mp) > depth and mp[depth].lower() == only_child_low)
+                    deeper_grandchildren = any(
+                        len(mp) > depth + 1
+                        for mp, _cnt in matching
+                        if len(mp) > depth and mp[depth].lower() == only_child_low
+                    )
                     if deeper_grandchildren:
                         p_parts = (*p_parts, only_child_orig)
                         continue
@@ -1985,11 +2105,11 @@ class LibraryDatabase:
         depth = len(p_parts)
         child_counts: Counter[str] = Counter()
         child_display: dict[str, str] = {}
-        for mp in matching:
+        for mp, cnt in matching:
             if len(mp) > depth:
                 seg = mp[depth]
                 key = seg.lower()
-                child_counts[key] += 1
+                child_counts[key] += cnt
                 if key not in child_display:
                     child_display[key] = seg
 
@@ -2020,12 +2140,19 @@ class LibraryDatabase:
     def reconcile_library_paths(self) -> dict[str, int]:
         """Reconcile active library models against disk & NAS/removable root reachability."""
         overrides = self.list_storage_overrides()
+        overrides_low = [
+            (str(ov.get("prefix") or "").strip(), str(ov.get("prefix") or "").strip().lower(), str(ov.get("tier") or "").lower())
+            for ov in overrides
+            if str(ov.get("prefix") or "").strip()
+        ]
         with self._lock:
             rows = self._conn.execute(
                 "SELECT id, path, drive, storage_tier, is_offline FROM models WHERE is_missing = 0"
             ).fetchall()
 
         root_cache: dict[str, bool] = {}
+        file_exists_cache: dict[str, bool] = {}
+        dir_files_cache: dict[str, set[str] | None] = {}
 
         def _is_root_reachable(root_str: str) -> bool:
             key = root_str.lower()
@@ -2036,6 +2163,43 @@ class LibraryDatabase:
                     root_cache[key] = False
             return root_cache[key]
 
+        def _check_file_exists(disk_str: str) -> bool:
+            norm_disk = os.path.normpath(disk_str)
+            disk_key = norm_disk.lower()
+            cached = file_exists_cache.get(disk_key)
+            if cached is not None:
+                return cached
+
+            parent_dir = os.path.dirname(norm_disk)
+            fname_low = os.path.basename(norm_disk).lower()
+            if not parent_dir or not fname_low:
+                try:
+                    ok = Path(norm_disk).is_file()
+                except OSError:
+                    ok = False
+                file_exists_cache[disk_key] = ok
+                return ok
+
+            parent_key = parent_dir.lower()
+            if parent_key not in dir_files_cache:
+                try:
+                    names: set[str] = set()
+                    with os.scandir(parent_dir) as it:
+                        for entry in it:
+                            try:
+                                if entry.is_file():
+                                    names.add(entry.name.lower())
+                            except OSError:
+                                continue
+                    dir_files_cache[parent_key] = names
+                except OSError:
+                    dir_files_cache[parent_key] = None
+
+            dir_files = dir_files_cache[parent_key]
+            ok = (dir_files is not None) and (fname_low in dir_files)
+            file_exists_cache[disk_key] = ok
+            return ok
+
         checked = 0
         online = 0
         offline = 0
@@ -2045,22 +2209,25 @@ class LibraryDatabase:
         for r in rows:
             checked += 1
             mid = int(r["id"])
+            old_offline = int(r["is_offline"] or 0)
             raw_path = str(r["path"])
             tier = str(r["storage_tier"] or "local").lower()
-            disk_file = split_archive_path(raw_path)[0] if is_virtual_archive_path(raw_path) else Path(raw_path)
+            sep_idx = raw_path.find("::")
+            disk_str = raw_path[:sep_idx] if sep_idx != -1 else raw_path
 
             # Resolve effective storage root (honoring custom storage_locations prefixes first)
             root_str = ""
             low_raw = raw_path.lower()
-            for ov in overrides:
-                pref = str(ov.get("prefix") or "").strip()
-                if pref and low_raw.startswith(pref.lower()):
+            for pref, pref_low, ov_tier in overrides_low:
+                if low_raw.startswith(pref_low):
                     root_str = pref
-                    tier = str(ov.get("tier") or tier).lower()
+                    if ov_tier:
+                        tier = ov_tier
                     break
             if not root_str:
-                if disk_file.anchor:
-                    root_str = disk_file.anchor
+                drv_part = os.path.splitdrive(disk_str)[0]
+                if drv_part:
+                    root_str = f"{drv_part}\\" if not drv_part.endswith("\\") else drv_part
                 elif r["drive"]:
                     drv = str(r["drive"])
                     root_str = f"{drv}\\" if len(drv) == 2 and drv[1] == ":" else drv
@@ -2068,28 +2235,29 @@ class LibraryDatabase:
             root_ok = _is_root_reachable(root_str) if root_str else True
             if not root_ok and tier in ("nas", "removable"):
                 offline += 1
-                updates.append((1, 0, mid))  # is_offline=1, is_missing=0
+                new_offline, new_missing = 1, 0
             else:
-                try:
-                    exists_ok = disk_file.is_file()
-                except OSError:
-                    exists_ok = False
-                if exists_ok:
+                if _check_file_exists(disk_str):
                     online += 1
-                    updates.append((0, 0, mid))
+                    new_offline, new_missing = 0, 0
                 else:
                     missing += 1
-                    updates.append((0, 1, mid))
+                    new_offline, new_missing = 0, 1
+
+            if new_offline != old_offline or new_missing != 0:
+                updates.append((new_offline, new_missing, mid))
 
         if updates:
             with self._lock:
-                for is_off, is_miss, mid in updates:
-                    self._conn.execute(
-                        "UPDATE models SET is_offline = ?, is_missing = ? WHERE id = ?",
-                        (is_off, is_miss, mid),
-                    )
-                    if is_miss:
-                        self._sync_fts_row_unlocked(mid)
+                self._conn.executemany(
+                    "UPDATE models SET is_offline = ?, is_missing = ? WHERE id = ?",
+                    updates,
+                )
+                missing_ids = [mid for _off, is_miss, mid in updates if is_miss]
+                for i in range(0, len(missing_ids), 900):
+                    chunk = missing_ids[i : i + 900]
+                    ph = ",".join("?" for _ in chunk)
+                    self._conn.execute(f"DELETE FROM models_fts WHERE rowid IN ({ph})", tuple(chunk))
                 self._invalidate_caches()
                 self._conn.commit()
             if missing > 0:
@@ -2101,6 +2269,62 @@ class LibraryDatabase:
             "offline": offline,
             "missing": missing,
         }
+
+    def get_models_light_for_analytics(self, limit: int = 200_000) -> list[dict[str, Any]]:
+        """Return lightweight active model rows for analytics/storage breakdowns."""
+        lim = max(1, int(limit or 200_000))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    id, path, drive, storage_tier, filename, ext, family,
+                    size_bytes, mtime_ns, theme, theme_locked, project_name, project_root,
+                    dim_x, dim_y, dim_z, volume_cm3, area_cm2, is_offline
+                FROM models
+                WHERE is_missing = 0
+                LIMIT ?
+                """,
+                (lim,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            raw_p = str(r["path"] or "")
+            sep_idx = raw_p.find("::")
+            disk_str = raw_p[:sep_idx] if sep_idx != -1 else raw_p
+            out.append({
+                "id": int(r["id"]),
+                "path": raw_p,
+                "parent_dir": os.path.dirname(disk_str),
+                "drive": str(r["drive"] or ""),
+                "storage_tier": str(r["storage_tier"] or "local"),
+                "filename": str(r["filename"] or ""),
+                "ext": str(r["ext"] or ""),
+                "family": str(r["family"] or ""),
+                "size_bytes": int(r["size_bytes"] or 0),
+                "mtime_ns": int(r["mtime_ns"] or 0),
+                "theme": str(r["theme"] or ""),
+                "theme_locked": int(r["theme_locked"] or 0),
+                "project_name": str(r["project_name"] or ""),
+                "project_root": str(r["project_root"] or ""),
+                "dim_x": float(r["dim_x"] or 0.0),
+                "dim_y": float(r["dim_y"] or 0.0),
+                "dim_z": float(r["dim_z"] or 0.0),
+                "volume_cm3": float(r["volume_cm3"] or 0.0),
+                "area_cm2": float(r["area_cm2"] or 0.0),
+                "is_offline": bool(r["is_offline"]),
+            })
+        return out
+
+    def clear_preview_glb_paths(self) -> int:
+        """Clear cached preview GLB paths from all models and invalidate caches."""
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE models SET preview_glb_path = '' WHERE preview_glb_path != ''"
+            )
+            changed = int(cur.rowcount or 0)
+            self._invalidate_caches()
+            self._conn.commit()
+        return changed
 
     # Smart Views CRUD
     def list_smart_views(self) -> list[dict[str, Any]]:

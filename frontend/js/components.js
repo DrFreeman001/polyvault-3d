@@ -529,9 +529,14 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
         ${g.items
           .map((it) => {
             const tr = it.storage_tier || "local";
+            const isReadOnlyDup = Boolean(it.is_archive_entry || it.can_quarantine === false);
+            const readOnlyLabel = it.is_archive_entry ? t("v252_dup_readonly_archive") : t("v252_dup_readonly_offline");
+            const readOnlyTip = it.is_archive_entry ? t("v252_dup_readonly_archive_tip") : t("v252_dup_readonly_offline_tip");
             const keepHtml = it.recommended_keep
               ? `<span class="keep-badge" title="${escapeHtml(t(it.keep_reason_key || "dup_reason_structured"))}">${escapeHtml(t("dup_recommended_keep"))}</span>`
-              : `<button class="btn-danger-sm" data-quarantine-id="${it.id}">${escapeHtml(t("dup_quarantine_btn"))}</button>`;
+              : isReadOnlyDup
+                ? `<span class="tag-chip" title="${escapeHtml(readOnlyTip)}">${escapeHtml(readOnlyLabel)}</span>`
+                : `<button class="btn-danger-sm" data-quarantine-id="${it.id}">${escapeHtml(t("dup_quarantine_btn"))}</button>`;
             return `
           <div class="dup-item-row">
             <div style="min-width:0;flex:1;">
@@ -554,6 +559,15 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
     })
     .join("");
 
+  const truncatedBanner = dups.truncated_groups
+    ? `<div class="panel-card" style="margin-bottom:12px;padding:10px 14px;font-size:12.5px;color:var(--text-secondary);">ℹ️ ${escapeHtml(
+        t("v252_dup_truncated_banner", {
+          shown: dups.shown_groups ?? exactGroups.length,
+          total: dups.total_groups ?? exactGroups.length,
+        })
+      )}</div>`
+    : "";
+
   return `
     <div class="section-header">
       <div>
@@ -563,6 +577,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
       ${strategyBar}
     </div>
     ${tabsBar}
+    ${truncatedBanner}
     ${groupsHtml}
   `;
 }

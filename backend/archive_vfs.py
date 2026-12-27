@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
@@ -120,14 +122,14 @@ def _run_hidden(cmd: list[str], timeout: int = 30) -> subprocess.CompletedProces
     )
 
 
-def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
-    """List (posix_path, size) for files inside .7z/.rar using 7z.exe -slt or bsdtar fallback."""
+def _list_7z_all_entries_with_crc(archive_path: Path) -> list[tuple[str, int, int]]:
+    """List (posix_path, size, crc32_int) for files inside .7z/.rar using 7z.exe -slt or bsdtar fallback."""
     seven_z = find_7z_executable()
     if seven_z:
         try:
             proc = _run_hidden([seven_z, "l", "-slt", "-sccUTF-8", "--", str(archive_path)], timeout=25)
             if proc.returncode == 0:
-                entries: list[tuple[str, int]] = []
+                entries: list[tuple[str, int, int]] = []
                 in_items = False
                 cur: dict[str, str] = {}
 
@@ -140,8 +142,15 @@ def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
                         sz = int(cur.get("Size", "0") or "0")
                     except ValueError:
                         sz = 0
+                    raw_crc = cur.get("CRC", "").strip()
+                    crc_int = 0
+                    if raw_crc and len(raw_crc) <= 8:
+                        try:
+                            crc_int = int(raw_crc, 16) & 0xFFFFFFFF
+                        except ValueError:
+                            crc_int = 0
                     if p and not is_folder and not is_link and _is_safe_archive_member(p):
-                        entries.append((p, sz))
+                        entries.append((p, sz, crc_int))
 
                 for line in proc.stdout.splitlines():
                     s = line.strip()
@@ -182,12 +191,17 @@ def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
                         continue
                     norm_name = raw_name.replace("\\", "/").lstrip("/")
                     if _is_safe_archive_member(norm_name):
-                        entries.append((norm_name, int(size_str)))
+                        entries.append((norm_name, int(size_str), 0))
                 return entries
         except (OSError, subprocess.SubprocessError):
             pass
 
     return []
+
+
+def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
+    """List (posix_path, size) for files inside .7z/.rar using 7z.exe -slt or bsdtar fallback."""
+    return [(p, sz) for p, sz, _crc in _list_7z_all_entries_with_crc(archive_path)]
 
 
 def list_archive_3d_entries_with_crc(
@@ -198,7 +212,7 @@ def list_archive_3d_entries_with_crc(
     """List (member, uncompressed_size, crc32_int) for 3D entries inside .zip, .7z, or .rar.
 
     For .zip archives, reads CRC-32 directly from the central directory with zero decompression.
-    For .7z and .rar archives, crc32_int is 0.
+    For .7z and .rar archives, reads CRC-32 from `7z l -slt` headers with zero decompression (0 on bsdtar fallback).
     """
     norm_exts = {
         ext.lower() if ext.startswith(".") else f".{ext.lower()}"
@@ -227,14 +241,63 @@ def list_archive_3d_entries_with_crc(
         return results
 
     if ext in (".7z", ".rar"):
-        for name, size in _list_7z_all_entries(archive_path):
+        for name, size, crc_int in _list_7z_all_entries_with_crc(archive_path):
             if size <= 0 or size > max_entry_bytes:
                 continue
             if _matches_3d_entry(name, norm_exts):
-                results.append((name, size, 0))
+                results.append((name, size, crc_int))
         return results
 
     return []
+
+
+def stream_zip_members_blake2b(
+    archive_path: Path,
+    members: list[tuple[int, str]],
+    cancel_event: threading.Event | None = None,
+) -> list[tuple[int, str]]:
+    """Open a .zip archive ONCE and stream requested (model_id, member) entries into BLAKE2b-256 in memory."""
+    if not members or (cancel_event is not None and cancel_event.is_set()):
+        return []
+    results: list[tuple[int, str]] = []
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = zf.namelist()
+            name_set = set(names)
+            lower_map = {n.replace("\\", "/").lower(): n for n in names}
+            for model_id, member in members:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                member_norm = str(member or "").replace("\\", "/").lstrip("/")
+                if not _is_safe_archive_member(member_norm):
+                    continue
+                target = (
+                    member_norm
+                    if member_norm in name_set
+                    else (member if member in name_set else lower_map.get(member_norm.lower()))
+                )
+                if target is None:
+                    continue
+                try:
+                    h = hashlib.blake2b(digest_size=32)
+                    aborted = False
+                    with zf.open(target, "r") as src:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                aborted = True
+                                break
+                            chunk = src.read(262144)
+                            if not chunk:
+                                break
+                            h.update(chunk)
+                    if aborted:
+                        break
+                    results.append((int(model_id), h.hexdigest()))
+                except (OSError, KeyError, zipfile.BadZipFile, RuntimeError, ValueError):
+                    continue
+    except (OSError, zipfile.BadZipFile):
+        return results
+    return results
 
 
 def list_archive_3d_entries(

@@ -166,6 +166,9 @@ export const api = {
     ),
   checkSystemUpdate: (edition = "general") =>
     requestJSON(`/api/system/update-check?edition=${encodeURIComponent(edition)}`),
+  getCacheStats: () => requestJSON("/api/system/cache-stats"),
+  purgePreviewCache: () =>
+    requestJSON("/api/system/purge-preview-cache", { method: "POST", body: JSON.stringify({}) }),
 
   getCollections: () => requestJSON("/api/collections"),
   createCollection: (payload) => requestJSON("/api/collections", { method: "POST", body: JSON.stringify(payload) }),

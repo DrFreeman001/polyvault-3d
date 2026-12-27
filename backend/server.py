@@ -493,7 +493,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     })
             elif path == "/api/ai/suggest-rules":
                 suggest_fn = getattr(_ai_classifier_mod, "suggest_rules_from_locked_models", None)
-                models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                light_fn = getattr(self.server.db, "get_models_light_for_analytics", None)
+                models = (
+                    light_fn(limit=200_000)
+                    if callable(light_fn)
+                    else self.server.db.query_models({"limit": 10000}).get("items", [])
+                )
                 existing = {str(r.get("pattern") or "").strip().lower() for r in self.server.db.list_rules()}
                 suggestions = suggest_fn(models, existing_patterns=existing) if callable(suggest_fn) else []
                 self._send_json({"suggestions": suggestions, "total": len(suggestions)})
@@ -516,7 +521,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/kits":
                 material = qs.get("material", ["PLA"])[0] or "PLA"
                 infill_pct = float(qs.get("infill_pct", ["15"])[0] or 15.0)
-                models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                light_fn = getattr(self.server.db, "get_models_light_for_analytics", None)
+                models = (
+                    light_fn(limit=200_000)
+                    if callable(light_fn)
+                    else self.server.db.query_models({"limit": 10000}).get("items", [])
+                )
                 kits_fn = _optional_attr("backend.production_kits", "build_production_kits_summary")
                 if callable(kits_fn):
                     kits = kits_fn(models, material=material, infill_pct=infill_pct)
@@ -568,7 +578,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 profile = qs.get("profile", ["lossless"])[0] or "lossless"
                 plan_fn = getattr(_draco_engine_mod, "plan_nas_cold_draco_campaign", None)
                 if callable(plan_fn):
-                    models = self.server.db.query_models({"limit": 10000}).get("items", [])
+                    light_fn = getattr(self.server.db, "get_models_light_for_analytics", None)
+                    models = (
+                        light_fn(limit=200_000)
+                        if callable(light_fn)
+                        else self.server.db.query_models({"limit": 10000}).get("items", [])
+                    )
                     self._send_json(
                         plan_fn(
                             models,
@@ -589,6 +604,39 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         "model_ids": [],
                         "candidates": [],
                     })
+            elif path == "/api/system/cache-stats":
+                def _scan_dir_stats(target_dir: Path) -> tuple[int, int]:
+                    count = 0
+                    total_bytes = 0
+                    if target_dir.is_dir():
+                        try:
+                            with os.scandir(target_dir) as it:
+                                for entry in it:
+                                    try:
+                                        if entry.is_file(follow_symlinks=False):
+                                            count += 1
+                                            total_bytes += int(entry.stat(follow_symlinks=False).st_size)
+                                    except OSError:
+                                        pass
+                        except OSError:
+                            pass
+                    return count, total_bytes
+
+                n1, b1 = _scan_dir_stats(Path(self.server.scanner.cache_dir))
+                n2, b2 = _scan_dir_stats(Path(self.server.scanner.thumbs_dir))
+                db_path = Path(self.server.db.db_path)
+                try:
+                    b3 = int(db_path.stat().st_size) if db_path.is_file() else 0
+                except OSError:
+                    b3 = 0
+                self._send_json({
+                    "ok": True,
+                    "preview_cache_files": n1,
+                    "preview_cache_bytes": b1,
+                    "thumbnails_files": n2,
+                    "thumbnails_bytes": b2,
+                    "db_size_bytes": b3,
+                })
             elif path == "/api/system/update-check":
                 edition = qs.get("edition", ["general"])[0] or "general"
                 check_fn = _optional_attr("backend.auto_updater", "check_github_update")
@@ -1074,14 +1122,18 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         try:
             if path == "/api/scan/start":
+                dedup_only = bool(body.get("dedup_only", False))
                 if body.get("scan_all_drives"):
                     drives = [d["root"] for d in list_system_drives() if d.get("accessible")]
                     paths = drives
                 else:
                     paths = [str(p) for p in body.get("paths", []) if str(p).strip()]
+                if dedup_only and not paths:
+                    paths = ["[Phase 3 Dedup]"]
                 if not paths:
                     self._send_json({"error": "Aucun disque ou dossier sélectionné"}, HTTPStatus.BAD_REQUEST)
                     return
+                scan_sig_params = inspect.signature(self.server.scanner.start_scan).parameters
                 scan_kwargs: dict[str, Any] = {
                     "paths": paths,
                     "force_reindex": bool(body.get("force_reindex", False)),
@@ -1089,10 +1141,38 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     "hydrate_cloud": bool(body.get("hydrate_cloud", False)),
                     "dicom_filter_mode": str(body.get("dicom_filter_mode") or "all"),
                 }
-                if "fast_catalog" in inspect.signature(self.server.scanner.start_scan).parameters:
+                if "fast_catalog" in scan_sig_params:
                     scan_kwargs["fast_catalog"] = bool(body.get("fast_catalog", False))
+                if "dedup_only" in scan_sig_params:
+                    scan_kwargs["dedup_only"] = dedup_only
                 state = self.server.scanner.start_scan(**scan_kwargs)
                 self._send_json(state)
+            elif path == "/api/system/purge-preview-cache":
+                cache_dir = Path(self.server.scanner.cache_dir)
+                deleted_n = 0
+                freed_b = 0
+                if cache_dir.is_dir():
+                    try:
+                        with os.scandir(cache_dir) as it:
+                            for entry in it:
+                                try:
+                                    if not entry.is_file(follow_symlinks=False):
+                                        continue
+                                    low_name = entry.name.lower()
+                                    if not (low_name.endswith(".glb") or low_name.endswith(".pc.json")):
+                                        continue
+                                    fsize = int(entry.stat(follow_symlinks=False).st_size)
+                                    os.unlink(entry.path)
+                                    deleted_n += 1
+                                    freed_b += fsize
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
+                clear_fn = getattr(self.server.db, "clear_preview_glb_paths", None)
+                if callable(clear_fn):
+                    clear_fn()
+                self._send_json({"ok": True, "deleted_files": deleted_n, "freed_bytes": freed_b})
             elif path == "/api/scan/pause":
                 pause_fn = getattr(self.server.scanner, "pause", None)
                 state = pause_fn() if callable(pause_fn) else self.server.scanner.get_status()

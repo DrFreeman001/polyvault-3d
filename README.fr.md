@@ -32,6 +32,12 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.5.2
+- **Déduplication Turbo Phase 3 par CRC d'Archive & Streaming ZIP** : la lecture directe des `CRC-32` dans les archives `.7z` solides (`7z l -slt`) et `.zip` élimine instantanément les fausses collisions de taille STL binaire (`84 + 50×N` octets) sans aucune extraction, les vrais doublons `.zip` sont hachés en `BLAKE2b-256` en flux mémoire, et les archives `.7z`/`.rar` solides > 2 Go sont différées en toute sécurité sans déclencher d'extraction en arrière-plan.
+- **Bouton Déduplication Phase 3 Autonome en 1 Clic** : lancez uniquement la Phase 3 `BLAKE2b-256` (`dedup_only=True`) depuis la fenêtre de scan ou la vue Doublons avec progression en direct (`dedup_processed / dedup_total`, débit et ETA).
+- **Optimisations SQLite Post-Scan 150 000+ Modèles** : `recompute_duplicates()` différentiel, `get_duplicates_summary()` sans aucun appel `stat()` réseau avec badges lecture seule pour les entrées d'archive et bandeau de troncature, `reconcile_library_paths()` avec cache de dossiers, résumés de projets SQL mis en cache et requêtes analytiques allégées.
+- **Purge du Cache Aperçus GLB en 1 Clic** : affichage de la taille du cache dans la barre latérale (`GET /api/system/cache-stats`) et nettoyage instantané des fichiers `.glb` / `.pc.json` (`POST /api/system/purge-preview-cache`).
+
 ### Nouveautés v2.5
 - **Piles Projets & Survol 4 Angles WebP** : regroupez les dossiers multi-pièces en cartes empilées (`#btn-group-stacks`, badge `×N`) et explorez 4 angles au survol grâce aux sprites `hover-sprite.webp` générés en passe unique.
 - **Pack Visuel Produit & Turntable 360° WebP Animé** : exportez en 1 clic depuis l'inspecteur 3D une archive `.zip` complète (`hero_iso.webp`, `hero_iso.png`, `quad_views.webp`, `turntable_360.webp` animé et `product_spec.json`).

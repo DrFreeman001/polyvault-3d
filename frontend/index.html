@@ -97,7 +97,9 @@
           <div class="v25-sys-actions">
             <button id="btn-sys-backup" class="mini-btn full-width" data-i18n="v25_backup_btn">💾 Sauvegarde SQLite (.db.gz)</button>
             <div id="sys-backup-status" class="v25-sys-meta" hidden></div>
-            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v2.5.1)</button>
+            <button id="btn-sys-purge-glb" class="mini-btn full-width" data-i18n="v252_sys_purge_glb_btn">🧹 Purger cache 3D (.glb)</button>
+            <div id="sys-cache-status" class="v25-sys-meta" hidden></div>
+            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v2.5.2)</button>
             <div id="sys-update-badge" class="v25-update-badge" hidden></div>
           </div>
         </div>
@@ -650,6 +652,7 @@
       <div class="dialog-body">
         <div class="scan-quick-cta">
           <button id="btn-scan-all-drives" class="btn-primary" data-i18n="scan_all_btn">⚡ Scanner tous les disques du PC</button>
+          <button id="btn-scan-dedup-only" class="btn-secondary" data-i18n="v252_scan_dedup_only_btn">🧬 Phase 3 — Déduplication seule</button>
           <label class="check-inline">
             <input type="checkbox" id="chk-force-reindex" />
             <span data-i18n="scan_force">Forcer la ré-analyse complète</span>
