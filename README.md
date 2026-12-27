@@ -32,6 +32,12 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.5.2
+- **Turbo Phase 3 Archive-CRC & Streaming-ZIP Deduplication**: Real `CRC-32` extraction from solid `.7z` (`7z l -slt`) and `.zip` central directories eliminates false Binary STL size collisions (`84 + 50×N` bytes) with zero extraction, while true `.zip` duplicates stream directly into `BLAKE2b-256` in memory and >2 GB solid `.7z`/`.rar` archives are safely deferred without triggering background extraction storms.
+- **1-Click Standalone Phase 3 Dedup**: Run `BLAKE2b-256` deduplication independently (`dedup_only=True`) from the Scan modal or Duplicates toolbar with live `dedup_processed / dedup_total`, throughput, and ETA telemetry.
+- **150k+ Post-Scan SQLite Optimizations**: Differential `recompute_duplicates()`, zero-`stat()` `get_duplicates_summary()` with read-only badges for archive entries and truncated-group banners, directory-cached `reconcile_library_paths()`, cached SQL project summaries, and lightweight analytics queries.
+- **1-Click GLB Preview Cache Purge**: Live sidebar cache footprint (`GET /api/system/cache-stats`) with instant `.glb` / `.pc.json` preview cache cleanup (`POST /api/system/purge-preview-cache`).
+
 ### What's New in v2.5
 - **Project Stacks & 4-Angle WebP Hover Scrub**: Collapse multi-part project folders into stacked cards (`#btn-group-stacks`, `×N` badge) and scrub 4-angle studio renders smoothly via single-pass `hover-sprite.webp` strips.
 - **Product Visual Pack & 360° Animated WebP Turntable**: Export a ready-to-share `.zip` pack (`hero_iso.webp`, `hero_iso.png`, `quad_views.webp`, animated `turntable_360.webp`, and `product_spec.json`) in 1 click from the 3D Studio inspector.

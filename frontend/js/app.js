@@ -1555,7 +1555,10 @@ async function triggerScan(payload) {
   document.getElementById("scan-status-label").textContent = t("scan_running");
   setCancelButtonsState(false);
   setPauseButtonState(false, false);
-  updateScanPhaseStepper({ status: "scanning", phase: "walking", phase_index: 1 });
+  const initialPhase = payload?.dedup_only
+    ? { status: "scanning", phase: "deduplicating", phase_index: 3 }
+    : { status: "scanning", phase: "walking", phase_index: 1 };
+  updateScanPhaseStepper(initialPhase);
   await api.startScan(payload);
   pollScanStatus();
 }
@@ -1590,16 +1593,27 @@ function pollScanStatus() {
 
       const processed = Number(st.processed_3d || 0);
       const totalToProcess = Number(st.total_to_process || 0);
+      const dedupProcessed = Number(st.dedup_processed || 0);
+      const dedupTotal = Number(st.dedup_total || 0);
+      const isDedupPhase = st.phase === "deduplicating" && dedupTotal > 0;
       const etaStr = formatEta(st.eta_sec);
       const mps = Number(st.models_per_sec || 0);
-      const mpsSuffix = st.phase === "indexing" && mps > 0 ? ` · ${mps.toFixed(1)} mod/s` : "";
+      const mpsSuffix =
+        (st.phase === "indexing" || isDedupPhase) && mps > 0 ? ` · ${mps.toFixed(1)} mod/s` : "";
       const etaEl = document.getElementById("scan-eta-counter");
       if (etaEl) {
-        if (totalToProcess > 0) {
+        if (isDedupPhase) {
           etaEl.hidden = false;
-          etaEl.textContent = (etaStr
-            ? t("scan_processed_eta", { processed, total: totalToProcess, eta: etaStr })
-            : t("scan_processed_only", { processed, total: totalToProcess })) + mpsSuffix;
+          etaEl.textContent =
+            t("v252_dup_phase3_progress", { processed: dedupProcessed, total: dedupTotal }) +
+            mpsSuffix +
+            (etaStr ? ` · ETA ${etaStr}` : "");
+        } else if (totalToProcess > 0) {
+          etaEl.hidden = false;
+          etaEl.textContent =
+            (etaStr
+              ? t("scan_processed_eta", { processed, total: totalToProcess, eta: etaStr })
+              : t("scan_processed_only", { processed, total: totalToProcess })) + mpsSuffix;
         } else {
           etaEl.hidden = true;
           etaEl.textContent = "";
@@ -1638,7 +1652,9 @@ function pollScanStatus() {
               : isPaused
                 ? t("scan_paused")
                 : activeText;
-          const bannerMsg = `${prefix} ${statusPart} · ${clockText} · ${st.matched_3d} 3D${etaStr ? ` · ETA ${etaStr}` : ""}`;
+          const bannerMsg = isDedupPhase
+            ? `${prefix} ${t("v252_dup_phase3_progress", { processed: dedupProcessed, total: dedupTotal })}${mpsSuffix}${etaStr ? ` · ETA ${etaStr}` : ""}`
+            : `${prefix} ${statusPart} · ${clockText} · ${st.matched_3d} 3D${etaStr ? ` · ETA ${etaStr}` : ""}`;
           if (liveBannerText) liveBannerText.textContent = bannerMsg;
           else liveBanner.textContent = bannerMsg;
         } else {
@@ -1674,9 +1690,11 @@ function pollScanStatus() {
       const pct =
         st.status === "completed"
           ? 100
-          : totalToProcess > 0
-            ? Math.min(98, Math.max(5, Math.round((processed / totalToProcess) * 100)))
-            : Math.min(92, Math.max(18, (st.indexed_new + st.skipped_unchanged) * 5));
+          : isDedupPhase
+            ? Math.min(99, Math.max(2, Math.round((dedupProcessed / dedupTotal) * 100)))
+            : totalToProcess > 0
+              ? Math.min(98, Math.max(5, Math.round((processed / totalToProcess) * 100)))
+              : Math.min(92, Math.max(18, (st.indexed_new + st.skipped_unchanged) * 5));
       document.getElementById("scan-progress-fill").style.width = `${pct}%`;
       document.getElementById("scan-recent-list").innerHTML = (st.recent_discoveries || [])
         .map((r) => `<span class="tag-chip">${escapeHtml(r.filename)} → ${escapeHtml(translateTheme(r.theme))}</span>`)
@@ -2216,6 +2234,11 @@ function bindEvents() {
       state.folder_prefix = stackCard.dataset.stackFolder || "";
       state.showFolders = true;
       refreshCurrentView();
+      return;
+    }
+    if (e.target.id === "btn-dup-run-phase3") {
+      openScanModal();
+      triggerScan({ dedup_only: true, paths: [] }).catch((err) => showToast(err.message));
       return;
     }
     if (e.target.id === "btn-dup-auto-quarantine") {
@@ -2850,6 +2873,9 @@ function bindEvents() {
       hydrate_cloud: document.getElementById("chk-hydrate-cloud").checked,
       fast_catalog: Boolean(document.getElementById("chk-fast-catalog")?.checked),
     });
+  });
+  document.getElementById("btn-scan-dedup-only")?.addEventListener("click", () => {
+    triggerScan({ dedup_only: true, paths: [] }).catch((err) => showToast(err.message));
   });
   document.getElementById("btn-scan-selected").addEventListener("click", () => {
     const customPath = document.getElementById("scan-custom-path").value.trim();
@@ -3706,8 +3732,9 @@ function enhanceDuplicatesViewV25(gallery, dupRes) {
            .join("")}
        </div>`
     : `<div class="v25-drive-chips"></div>`;
+  const phase3BtnHtml = `<button id="btn-dup-run-phase3" class="btn-secondary">${escapeHtml(t("v252_dup_run_phase3_btn"))}</button>`;
   const autoBtnHtml = `<button id="btn-dup-auto-quarantine" class="btn-primary" ${autoIds.length ? "" : "disabled"} title="${escapeHtml(autoIds.length ? "" : t("v25_dup_auto_quarantine_none"))}">${escapeHtml(t("v25_dup_auto_quarantine_btn", { n: autoIds.length }))}</button>`;
-  bar.innerHTML = `${chipsHtml}<div>${autoBtnHtml}</div>`;
+  bar.innerHTML = `${chipsHtml}<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">${phase3BtnHtml}${autoBtnHtml}</div>`;
 
   const header = gallery.querySelector(".section-header");
   if (header && header.nextSibling) {
@@ -3931,6 +3958,42 @@ function initV25Features() {
     }
   });
 
+  const refreshCacheStatsMeta = async () => {
+    const meta = document.getElementById("sys-cache-status");
+    if (!meta) return;
+    try {
+      const res = await api.getCacheStats();
+      meta.hidden = false;
+      meta.textContent = t("v252_sys_cache_meta", {
+        cache_n: Number(res.preview_cache_files || 0),
+        cache_size: formatBytes(res.preview_cache_bytes || 0),
+        thumb_size: formatBytes(res.thumbnails_bytes || 0),
+        db_size: formatBytes(res.db_size_bytes || 0),
+      });
+    } catch {
+      // ignore startup cache stats failure
+    }
+  };
+
+  document.getElementById("btn-sys-purge-glb")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-sys-purge-glb");
+    btn.disabled = true;
+    try {
+      const res = await api.purgePreviewCache();
+      showToast(
+        t("v252_sys_purge_done", {
+          n: Number(res.deleted_files || 0),
+          size: formatBytes(res.freed_bytes || 0),
+        })
+      );
+      await refreshCacheStatsMeta();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById("btn-sys-update-check")?.addEventListener("click", async () => {
     const badge = document.getElementById("sys-update-badge");
     if (!badge) return;
@@ -3942,17 +4005,19 @@ function initV25Features() {
         badge.textContent = t("v25_update_available", { ver: res.latest_version });
       } else if (res.ok) {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "2.5.0" });
+        badge.textContent = t("v25_update_up_to_date", { ver: res.current_version || "2.5.2" });
       } else {
         badge.className = "v25-update-badge";
-        badge.textContent = t("v25_update_offline", { ver: res.current_version || "2.5.0" });
+        badge.textContent = t("v25_update_offline", { ver: res.current_version || "2.5.2" });
       }
     } catch {
       badge.hidden = false;
       badge.className = "v25-update-badge";
-      badge.textContent = t("v25_update_offline", { ver: "2.5.0" });
+      badge.textContent = t("v25_update_offline", { ver: "2.5.2" });
     }
   });
+
+  refreshCacheStatsMeta();
 
   api
     .getCatalogBackups()
