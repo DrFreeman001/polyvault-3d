@@ -135,7 +135,7 @@ def try_forward_to_running_server(data_dir: Path, target_path: Path, mode: str =
             method="POST",
             headers={"Content-Type": "application/json", "X-PolyVault-Token": token},
         )
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             target_hash = str(data.get("target_hash") or "#view=models")
             return f"{base_url}/{target_hash}"
@@ -219,6 +219,13 @@ def main() -> None:
             if not args.no_browser:
                 _open_desktop_window(forwarded_url)
             return
+        # Ne jamais démarrer un second serveur doublon si une instance répond déjà sur ce data_dir.
+        running_url = try_get_running_server_url(data_dir)
+        if running_url:
+            fallback_hash = "#view=models&draco=1" if cli_mode == "draco" else "#view=models"
+            if not args.no_browser:
+                _open_desktop_window(f"{running_url}/{fallback_hash}")
+            return
     elif not args.seed_only:
         running_url = try_get_running_server_url(data_dir)
         if running_url:
@@ -237,17 +244,20 @@ def main() -> None:
     if cli_path_raw:
         cli_target = Path(cli_path_raw).resolve()
         if cli_target.exists():
-            scan_root = cli_target.parent if cli_target.is_file() else cli_target
-            server.scanner.scan_sync([str(scan_root)])
             if cli_target.is_file():
-                found = server.db.query_models({"folder_prefix": str(cli_target), "limit": 5})
-                mid = int(found["items"][0]["id"]) if found["items"] else None
+                mid = server.scanner.index_single_file(cli_target)
+                if mid is None:
+                    found = server.db.query_models({"folder_prefix": str(cli_target), "limit": 5})
+                    mid = int(found["items"][0]["id"]) if found["items"] else None
                 if cli_mode == "draco" and mid is not None:
                     initial_hash = f"/#view=models&draco=1&select={mid}"
                 elif mid is not None:
                     initial_hash = f"/#model={mid}"
-            elif cli_mode == "draco":
-                initial_hash = "/#view=models&draco=1"
+                elif cli_mode == "draco":
+                    initial_hash = "/#view=models&draco=1"
+            else:
+                server.scanner.start_scan([str(cli_target)], fast_catalog=True)
+                initial_hash = "/#view=models&draco=1" if cli_mode == "draco" else "/#view=models"
     elif not args.no_demo_seed and server.db.get_sidebar_facets()["total_models"] == 0:
         demo_dir = (data_dir / "demo_models") if getattr(sys, "frozen", False) else (bundle_root / "demo_models")
         if not demo_dir.exists() or not any(demo_dir.rglob("*")):

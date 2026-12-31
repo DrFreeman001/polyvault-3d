@@ -69,7 +69,13 @@ def get_context_menu_status(registry_root: str = DEFAULT_REGISTRY_ROOT) -> dict[
     checked = [
         f"{registry_root}\\SystemFileAssociations\\{ext}\\shell\\{_OPEN_KEY}\\command"
         for ext in OPEN_EXTENSIONS
-    ] + [f"{registry_root}\\Directory\\shell\\{_OPEN_KEY}\\command"]
+    ] + [
+        f"{registry_root}\\SystemFileAssociations\\{ext}\\shell\\{_DRACO_KEY}\\command"
+        for ext in DRACO_COMPRESS_EXTENSIONS
+    ] + [
+        f"{registry_root}\\Directory\\shell\\{_OPEN_KEY}\\command",
+        f"{registry_root}\\Directory\\shell\\{_DRACO_KEY}\\command",
+    ]
 
     found = 0
     for sub in checked:
@@ -114,6 +120,7 @@ def install_context_menu(
     for ext in DRACO_COMPRESS_EXTENSIONS:
         _write_verb(f"{registry_root}\\SystemFileAssociations\\{ext}\\shell\\{_DRACO_KEY}", draco_label, draco_cmd)
     _write_verb(f"{registry_root}\\Directory\\shell\\{_OPEN_KEY}", open_label, open_cmd)
+    _write_verb(f"{registry_root}\\Directory\\shell\\{_DRACO_KEY}", draco_label, draco_cmd)
 
     return get_context_menu_status(registry_root=registry_root)
 
@@ -128,5 +135,6 @@ def uninstall_context_menu(registry_root: str = DEFAULT_REGISTRY_ROOT) -> dict[s
     for ext in DRACO_COMPRESS_EXTENSIONS:
         _delete_tree_hkcu(winreg, f"{registry_root}\\SystemFileAssociations\\{ext}\\shell\\{_DRACO_KEY}")
     _delete_tree_hkcu(winreg, f"{registry_root}\\Directory\\shell\\{_OPEN_KEY}")
+    _delete_tree_hkcu(winreg, f"{registry_root}\\Directory\\shell\\{_DRACO_KEY}")
 
     return get_context_menu_status(registry_root=registry_root)

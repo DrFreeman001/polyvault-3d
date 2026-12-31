@@ -2285,18 +2285,19 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Chemin introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 if target_path.is_file():
-                    self.server.scanner.scan_sync([str(target_path.parent)])
-                    found = self.server.db.query_models({"folder_prefix": str(target_path), "limit": 5})
-                    mid = int(found["items"][0]["id"]) if found["items"] else None
+                    mid = self.server.scanner.index_single_file(target_path)
+                    if mid is None:
+                        found = self.server.db.query_models({"folder_prefix": str(target_path), "limit": 5})
+                        mid = int(found["items"][0]["id"]) if found["items"] else None
                     if mode == "draco" and mid is not None:
                         target_hash = f"#view=models&draco=1&select={mid}"
                     elif mid is not None:
                         target_hash = f"#model={mid}"
                     else:
-                        target_hash = "#view=models"
+                        target_hash = "#view=models&draco=1" if mode == "draco" else "#view=models"
                     self._send_json({"ok": True, "model_id": mid, "target_hash": target_hash})
                 else:
-                    self.server.scanner.scan_sync([str(target_path)])
+                    self.server.scanner.start_scan([str(target_path)], fast_catalog=True)
                     target_hash = "#view=models&draco=1" if mode == "draco" else "#view=models"
                     self._send_json({"ok": True, "model_id": None, "target_hash": target_hash})
             elif path.startswith("/api/models/") and path.endswith("/reveal"):

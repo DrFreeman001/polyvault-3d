@@ -5,7 +5,7 @@
   #define AppName "PolyVault 3D"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.7.3"
+  #define AppVersion "2.7.4"
 #endif
 #ifndef OutputBaseName
   #define OutputBaseName "PolyVault3D-" + AppVersion + "-setup"
@@ -102,27 +102,52 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.drc\shell\polyvault
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\polyvault3d.open"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuOpen}"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\polyvault3d.open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --open-path ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stl\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.obj\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.ply\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.ply\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.ply\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\polyvault3d.open"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuOpen}"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\polyvault3d.open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --open-path ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.step\shell\polyvault3d.open"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuOpen}"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.step\shell\polyvault3d.open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --open-path ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.step\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.step\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.step\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stp\shell\polyvault3d.open"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuOpen}"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stp\shell\polyvault3d.open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --open-path ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stp\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stp\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.stp\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\Directory\shell\polyvault3d.open"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuOpen}"; Tasks: contextmenu; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Directory\shell\polyvault3d.open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --open-path ""%1"""; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\polyvault3d.draco"; ValueType: string; ValueName: ""; ValueData: "{cm:MenuDraco}"; Tasks: contextmenu; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Directory\shell\polyvault3d.draco"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\PolyVault3D.exe"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\Directory\shell\polyvault3d.draco\command"; ValueType: string; ValueName: ""; ValueData: """{app}\PolyVault3D.exe"" --compress-draco ""%1"""; Tasks: contextmenu
 
-; Native Explorer 3D Thumbnail Provider COM Registration (HKCU)
+; Native Explorer 3D Thumbnail Provider COM Registration (HKCU, skips ShellEx when Explorer Draco STEP Preview is active)
 Root: HKCU; Subkey: "Software\PolyVault3D\ThumbProvider"; ValueType: string; ValueName: "CommandPrefix"; ValueData: """{app}\PolyVault3D.exe"""; Tasks: explorerthumbs; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; ValueType: string; ValueName: ""; ValueData: "PolyVault 3D Explorer Thumbnail Provider"; Tasks: explorerthumbs; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: "{app}\PolyVaultThumbProvider.dll"; Tasks: explorerthumbs
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}\InprocServer32"; ValueType: string; ValueName: "ThreadingModel"; ValueData: "Apartment"; Tasks: explorerthumbs
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.drc\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.step\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.stp\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3mf\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.stl\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.drc\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Check: not HasExplorerDracoPreview; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.step\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Check: not HasExplorerDracoPreview; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.stp\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Check: not HasExplorerDracoPreview; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.3mf\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Check: not HasExplorerDracoPreview; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.stl\ShellEx\{{E357FCCD-A995-4576-B01F-234630154E96}"; ValueType: string; ValueName: ""; ValueData: "{{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"; Tasks: explorerthumbs; Check: not HasExplorerDracoPreview; Flags: uninsdeletekey
 #endif
 
 [Run]
 Filename: "{app}\PolyVault3D.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function HasExplorerDracoPreview: Boolean;
+begin
+  Result := RegKeyExists(HKCU, 'Software\Classes\CLSID\{47E7A10B-10E8-4648-A385-849CBAB949F0}\InprocServer32');
+end;

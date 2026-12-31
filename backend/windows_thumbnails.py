@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 THUMB_PROVIDER_CLSID = "{8E64D3A1-7F42-4B9E-A5C1-3D9F2E8B4C70}"
+EXPLORER_DRACO_PREVIEW_CLSID = "{47E7A10B-10E8-4648-A385-849CBAB949F0}"
 ITHUMBNAILPROVIDER_IID = "{E357FCCD-A995-4576-B01F-234630154E96}"
 
 THUMB_EXTENSIONS: tuple[str, ...] = (
@@ -84,6 +85,25 @@ def _notify_shell_assoc_changed() -> None:
         pass
 
 
+def _is_companion_preview_installed(registry_root: str = DEFAULT_REGISTRY_ROOT) -> bool:
+    """Return True if sibling explorer-draco-step-preview (thumbnails + Alt+P 3D preview) is registered."""
+    if os.name != "nt":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            f"{registry_root}\\CLSID\\{EXPLORER_DRACO_PREVIEW_CLSID}\\InprocServer32",
+            0,
+            winreg.KEY_READ,
+        ) as k:
+            dll_val, _ = winreg.QueryValueEx(k, "")
+            return bool(str(dll_val or "").strip())
+    except OSError:
+        return False
+
+
 def get_thumbnail_provider_status(
     *,
     registry_root: str = DEFAULT_REGISTRY_ROOT,
@@ -94,6 +114,7 @@ def get_thumbnail_provider_status(
         return {
             "supported": False,
             "installed": False,
+            "companion_installed": False,
             "dll_available": False,
             "dll_path": "",
             "registered_count": 0,
@@ -101,6 +122,7 @@ def get_thumbnail_provider_status(
         }
     import winreg
 
+    companion_installed = _is_companion_preview_installed(registry_root)
     clsid_registered = False
     try:
         with winreg.OpenKey(
@@ -127,6 +149,7 @@ def get_thumbnail_provider_status(
     return {
         "supported": True,
         "installed": bool(clsid_registered and found > 0),
+        "companion_installed": companion_installed,
         "dll_available": dll is not None,
         "dll_path": str(dll) if dll else "",
         "registered_count": found,
@@ -140,6 +163,7 @@ def install_thumbnail_provider(
     config_subkey: str = DEFAULT_CONFIG_SUBKEY,
     project_root: Path | None = None,
     dll_path: Path | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     if os.name != "nt":
         return get_thumbnail_provider_status(registry_root=registry_root, project_root=project_root)
@@ -150,6 +174,8 @@ def install_thumbnail_provider(
         raise FileNotFoundError(
             "PolyVaultThumbProvider.dll introuvable — exécutez tools/build_thumb_provider.ps1 d'abord"
         )
+
+    companion_active = _is_companion_preview_installed(registry_root) and not force
 
     clsid_key = f"{registry_root}\\CLSID\\{THUMB_PROVIDER_CLSID}"
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, clsid_key) as k:
@@ -163,6 +189,14 @@ def install_thumbnail_provider(
 
     for ext in THUMB_EXTENSIONS:
         sub = f"{registry_root}\\SystemFileAssociations\\{ext}\\ShellEx\\{ITHUMBNAILPROVIDER_IID}"
+        if companion_active:
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub, 0, winreg.KEY_READ) as ek:
+                    existing, _ = winreg.QueryValueEx(ek, "")
+                if str(existing).upper() == EXPLORER_DRACO_PREVIEW_CLSID.upper():
+                    continue
+            except OSError:
+                pass
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, sub) as ek:
             winreg.SetValueEx(ek, "", 0, winreg.REG_SZ, THUMB_PROVIDER_CLSID)
 

@@ -1811,6 +1811,71 @@ class ScanManager:
         )
         return self.get_status()
 
+    def index_single_file(self, file_path: Path | str) -> int | None:
+        """Index a single 3D file immediately (< 50 ms) without scanning its parent directory."""
+        try:
+            target = Path(file_path).resolve()
+            if not target.is_file():
+                return None
+            st = target.stat()
+        except OSError:
+            return None
+
+        path_str = str(target)
+        sz = int(st.st_size)
+        mtime_ns = int(st.st_mtime_ns)
+
+        existing = self.db.get_model_by_path(path_str)
+        if (
+            existing is not None
+            and int(existing.get("size_bytes") or 0) == sz
+            and int(existing.get("mtime_ns") or 0) == mtime_ns
+            and not int(existing.get("is_missing") or 0)
+        ):
+            return int(existing["id"])
+
+        ext = resolve_3d_extension(target.name) or target.suffix.lower()
+        if ext not in SUPPORTED_EXTENSIONS or not is_valid_3d_file(target):
+            return int(existing["id"]) if existing is not None else None
+
+        try:
+            parsed = parse_3d_file(target, cache_glb_path=None, bulk_scan=True)
+            cache_key = _path_cache_key(target)
+            thumb_path = self.thumbs_dir / f"{cache_key}.png"
+            generate_model_thumbnail(
+                parsed,
+                thumb_path,
+                size=_BULK_THUMB_SIZE,
+                prefer_embedded=True,
+                fast_save=True,
+                max_tris=_BULK_THUMB_MAX_TRIS,
+            )
+            c_hash: str | None = None
+            if 0 < sz <= 64 * 1024 * 1024:
+                c_hash = _compute_file_blake2b_full(target)
+            sinfo = detect_storage_info(path_str)
+            custom_rules = self.db.list_classification_rules() if hasattr(self.db, "list_classification_rules") else []
+            res = _build_indexed_result(
+                path_str=path_str,
+                scan_root_str=str(target.parent),
+                sz=sz,
+                mtime_ns=mtime_ns,
+                file_tier=sinfo["tier"],
+                disp_name=target.name,
+                ext=ext,
+                parsed=parsed,
+                c_hash=c_hash,
+                thumb_path_str=str(thumb_path),
+                preview_glb_str="",
+                thumb_pending=0,
+                custom_rules=custom_rules,
+            )
+            self.db.upsert_models_batch([(res["record"], res["auto_tags"])])
+            row = self.db.get_model_by_path(path_str)
+            return int(row["id"]) if row is not None else None
+        except Exception:
+            return int(existing["id"]) if existing is not None else None
+
     def scan_folder_quick(self, folder_path: str) -> dict[str, Any]:
         """Trigger an incremental rescan for a watched folder when the scanner is idle."""
         clean = str(folder_path or "").strip()

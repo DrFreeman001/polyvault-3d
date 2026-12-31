@@ -190,12 +190,68 @@ def test_draco_estimate_compress_keep_replace_and_cli_bridge(tmp_path: Path) -> 
         assert any(t["name"] == "cnc-verified" for t in updated_stl["tags"])
         assert any(c["id"] == col["id"] for c in updated_stl["collections"])
 
-        # 6. CLI session forwarding (--open-path)
+        # 6. CLI session forwarding (--open-path & --compress-draco single-file fast path)
         fwd_url = try_forward_to_running_server(data_dir, mf_path, mode="open")
         assert fwd_url is not None and f"#model={mf_m['id']}" in fwd_url
+
+        # New unindexed file in a folder with a sibling: --compress-draco indexes ONLY the clicked file
+        solo_dir = tmp_path / "solo_click"
+        solo_dir.mkdir()
+        clicked_stl = solo_dir / "clicked.stl"
+        unclicked_stl = solo_dir / "sibling_ignored.stl"
+        trimesh.creation.box(extents=(12.0, 12.0, 12.0)).export(clicked_stl)
+        trimesh.creation.box(extents=(18.0, 10.0, 10.0)).export(unclicked_stl)
+        draco_fwd = try_forward_to_running_server(data_dir, clicked_stl, mode="draco")
+        assert draco_fwd is not None and "#view=models&draco=1&select=" in draco_fwd
+        assert server.db.get_model_by_path(str(clicked_stl.resolve())) is not None
+        assert server.db.get_model_by_path(str(unclicked_stl.resolve())) is None
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_windows_thumbnail_companion_coexistence_isolated(tmp_path: Path) -> None:
+    if os.name != "nt":
+        return
+    import winreg
+
+    from backend.windows_thumbnails import (
+        EXPLORER_DRACO_PREVIEW_CLSID,
+        ITHUMBNAILPROVIDER_IID,
+        install_thumbnail_provider,
+        uninstall_thumbnail_provider,
+    )
+
+    test_root = r"Software\PolyVault3DTest_ThumbCompanion_Isolated\Classes"
+    test_cfg = r"Software\PolyVault3DTest_ThumbCompanion_Isolated\ThumbProvider"
+    dummy_dll = tmp_path / "PolyVaultThumbProvider.dll"
+    dummy_dll.write_bytes(b"MZ")
+    try:
+        # Simulate explorer-draco-step-preview registered on .step
+        with winreg.CreateKey(
+            winreg.HKEY_CURRENT_USER,
+            f"{test_root}\\CLSID\\{EXPLORER_DRACO_PREVIEW_CLSID}\\InprocServer32",
+        ) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, r"C:\Fake\DracoPreview.dll")
+        step_sub = f"{test_root}\\SystemFileAssociations\\.step\\ShellEx\\{ITHUMBNAILPROVIDER_IID}"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, step_sub) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, EXPLORER_DRACO_PREVIEW_CLSID)
+
+        st = install_thumbnail_provider(
+            registry_root=test_root,
+            config_subkey=test_cfg,
+            dll_path=dummy_dll,
+        )
+        assert st["companion_installed"] is True
+        # .step ShellEx must remain owned by explorer-draco-step-preview!
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, step_sub, 0, winreg.KEY_READ) as k:
+            val, _ = winreg.QueryValueEx(k, "")
+        assert val.upper() == EXPLORER_DRACO_PREVIEW_CLSID.upper()
+    finally:
+        uninstall_thumbnail_provider(registry_root=test_root, config_subkey=test_cfg)
+        from backend.windows_thumbnails import _delete_tree_hkcu
+
+        _delete_tree_hkcu(winreg, r"Software\PolyVault3DTest_ThumbCompanion_Isolated")
 
 
 def test_windows_hkcu_context_menu_isolated() -> None:

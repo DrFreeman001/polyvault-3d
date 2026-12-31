@@ -4496,6 +4496,7 @@ function handleCliHashRoutes() {
   const modelId = Number(params.get("model") || 0);
   const selId = Number(params.get("select") || 0);
   if (selId > 0) {
+    state.selectedIds.clear();
     state.selectedIds.add(selId);
     updateBatchBar();
   }
@@ -4929,3 +4930,6 @@ api.getScanStatus()
   })
   .catch(() => {});
 refreshCurrentView().then(handleCliHashRoutes);
+window.addEventListener("hashchange", () => {
+  handleCliHashRoutes();
+});
