@@ -6,7 +6,10 @@ import base64
 import gzip
 import io
 import json
+import math
+import os
 import re
+import secrets
 import struct
 import tempfile
 import xml.etree.ElementTree as ET
@@ -72,6 +75,35 @@ class ParsedModel:
 _STL_BINARY_DTYPE = np.dtype([("n", "<f4", (3,)), ("v", "<f4", (3, 3)), ("attr", "<u2")])
 _XML_META_RE = re.compile(r'<metadata\b[^>]*\bname\s*=\s*"([^"]+)"[^>]*>([^<]*)</metadata>', re.I)
 _XML_OBJ_NAME_RE = re.compile(r'<object\b[^>]*\bname\s*=\s*"([^"]+)"', re.I)
+_RESERVED_EXTRA_META_KEYS: frozenset[str] = frozenset({
+    "quarantined_to",
+    "quarantined_original_path",
+    "is_offline",
+    "repaired_from_id",
+    "print_audit",
+    "draco_retired_via",
+    "draco_quarantine_path",
+    "draco_profile",
+    "draco_quality",
+    "draco_converted_from",
+    "draco_source_id",
+    "draco_compressed_id",
+    "ai_classification",
+    "ai_description",
+    "ai_tags",
+    "execution_required",
+    "large_file_deferred",
+    "slicer_3mf",
+    "object_names",
+})
+
+
+def _safe_3mf_meta_key(raw_key: str) -> str:
+    cleaned = str(raw_key or "").strip()
+    low = cleaned.lower()
+    if low in _RESERVED_EXTRA_META_KEYS or low.startswith(("quarantined_", "draco_", "repaired_", "print_audit")):
+        return f"3mf_meta_{cleaned}"
+    return cleaned
 
 
 def _compute_tris_metrics_fast(tris: np.ndarray) -> tuple[tuple[float, float, float], float, float]:
@@ -132,6 +164,34 @@ def _parse_stl_bulk_fast(raw: bytes, parsed: ParsedModel) -> ParsedModel | None:
     return parsed
 
 
+def _extract_scene_transformed_meshes(scene: trimesh.Scene) -> list[trimesh.Trimesh]:
+    """Traverse scene.graph.nodes_geometry applying node transforms; require non-empty finite faces."""
+    meshes: list[trimesh.Trimesh] = []
+    nodes = list(scene.graph.nodes_geometry)
+    if nodes:
+        for node_name in nodes:
+            transform, geom_name = scene.graph[node_name]
+            geom = scene.geometry.get(geom_name)
+            if not isinstance(geom, trimesh.Trimesh) or len(geom.vertices) == 0 or len(geom.faces) == 0:
+                continue
+            m_copy = geom.copy()
+            if transform is not None and not np.allclose(transform, np.eye(4)):
+                m_copy.apply_transform(transform)
+            verts = np.asarray(m_copy.vertices, dtype=np.float64)
+            if len(verts) == 0 or not np.all(np.isfinite(verts)):
+                continue
+            meshes.append(m_copy)
+    else:
+        for geom in scene.geometry.values():
+            if not isinstance(geom, trimesh.Trimesh) or len(geom.vertices) == 0 or len(geom.faces) == 0:
+                continue
+            verts = np.asarray(geom.vertices, dtype=np.float64)
+            if len(verts) == 0 or not np.all(np.isfinite(verts)):
+                continue
+            meshes.append(geom)
+    return meshes
+
+
 def _finalize_scene_metrics(
     parsed: ParsedModel,
     scene: trimesh.Scene,
@@ -141,51 +201,56 @@ def _finalize_scene_metrics(
     fast_metrics: bool = False,
     drop_scene: bool = False,
 ) -> ParsedModel:
-    meshes = [g for g in scene.geometry.values() if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0]
-    if not meshes:
-        return parsed
-
-    parsed.can_render_3d = True
-    parsed.body_count = len(meshes)
-    parsed.vertex_count = int(sum(len(m.vertices) for m in meshes))
-    parsed.face_count = int(sum(len(m.faces) for m in meshes))
-
     if fast_metrics:
-        gmin = np.array([np.inf, np.inf, np.inf], dtype=np.float32)
-        gmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float32)
-        total_area_mm2 = 0.0
-        total_vol_mm3 = 0.0
-        preview_chunks: list[np.ndarray] = []
-        preview_colors: list[np.ndarray] = []
-        max_preview = 10_000
-        total_faces = max(1, parsed.face_count)
-        stride = max(1, total_faces // max_preview)
-
         nodes = list(scene.graph.nodes_geometry)
+        node_items: list[tuple[Any, trimesh.Trimesh]] = []
         if nodes:
-            node_items = []
             for node_name in nodes:
                 transform, geom_name = scene.graph[node_name]
                 geom = scene.geometry.get(geom_name)
                 if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0 and len(geom.faces) > 0:
                     node_items.append((transform, geom))
         else:
-            node_items = [(None, m) for m in meshes if len(m.faces) > 0]
+            for geom in scene.geometry.values():
+                if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0 and len(geom.faces) > 0:
+                    node_items.append((None, geom))
+
+        if not node_items:
+            return parsed
+
+        gmin = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+        gmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+        total_area_mm2 = 0.0
+        total_vol_mm3 = 0.0
+        total_verts = 0
+        total_faces_cnt = 0
+        valid_bodies = 0
+        preview_chunks: list[np.ndarray] = []
+        preview_colors: list[np.ndarray] = []
+        max_preview = 10_000
+        est_faces = max(1, int(sum(len(g.faces) for _, g in node_items)))
+        stride = max(1, est_faces // max_preview)
 
         for transform, geom in node_items:
             verts = np.asarray(geom.vertices, dtype=np.float32)
             if transform is not None and not np.allclose(transform, np.eye(4)):
                 verts = np.asarray(trimesh.transformations.transform_points(verts, transform), dtype=np.float32)
+            if not np.all(np.isfinite(verts)):
+                continue
             faces = np.asarray(geom.faces, dtype=np.int64)
             if len(faces) == 0:
                 continue
             tris = verts[faces]
-            pts = tris.reshape(-1, 3)
+            pts = tris.reshape(-1, 3).astype(np.float64)
             m_min = pts.min(axis=0)
             m_max = pts.max(axis=0)
-            if np.all(np.isfinite(m_min)) and np.all(np.isfinite(m_max)):
-                gmin = np.minimum(gmin, m_min)
-                gmax = np.maximum(gmax, m_max)
+            if not (np.all(np.isfinite(m_min)) and np.all(np.isfinite(m_max))):
+                continue
+            gmin = np.minimum(gmin, m_min)
+            gmax = np.maximum(gmax, m_max)
+            valid_bodies += 1
+            total_verts += len(verts)
+            total_faces_cnt += len(faces)
             _, a_mm2, v_mm3 = _compute_tris_metrics_fast(tris)
             total_area_mm2 += a_mm2
             total_vol_mm3 += v_mm3
@@ -209,21 +274,30 @@ def _finalize_scene_metrics(
             if fcol is not None and not np.all(fcol == 0):
                 preview_colors.append(fcol)
 
-        if np.all(np.isfinite(gmin)) and np.all(np.isfinite(gmax)):
-            extents = gmax - gmin
-            parsed.dim_x = round(float(extents[0]), 2)
-            parsed.dim_y = round(float(extents[1]), 2)
-            parsed.dim_z = round(float(extents[2]), 2)
+        if valid_bodies == 0 or not (np.all(np.isfinite(gmin)) and np.all(np.isfinite(gmax))):
+            return parsed
+
+        extents = gmax - gmin
+        if not np.all(np.isfinite(extents)):
+            return parsed
+
+        parsed.can_render_3d = True
+        parsed.body_count = valid_bodies
+        parsed.vertex_count = int(total_verts)
+        parsed.face_count = int(total_faces_cnt)
+        parsed.dim_x = round(float(extents[0]), 2)
+        parsed.dim_y = round(float(extents[1]), 2)
+        parsed.dim_z = round(float(extents[2]), 2)
 
         parsed.is_watertight = total_vol_mm3 > 1e-3
         parsed.volume_cm3 = (
             round(float(max(0.0, override_vol_cm3)), 3)
-            if override_vol_cm3 is not None
+            if override_vol_cm3 is not None and math.isfinite(override_vol_cm3)
             else round(max(0.0, total_vol_mm3) / 1000.0, 3)
         )
         parsed.area_cm2 = (
             round(float(max(0.0, override_area_cm2)), 3)
-            if override_area_cm2 is not None
+            if override_area_cm2 is not None and math.isfinite(override_area_cm2)
             else round(max(0.0, total_area_mm2) / 100.0, 3)
         )
         if preview_chunks:
@@ -234,31 +308,48 @@ def _finalize_scene_metrics(
         parsed.scene = None if drop_scene else scene
         return parsed
 
+    meshes = _extract_scene_transformed_meshes(scene)
+    if not meshes:
+        return parsed
+
+    gmin = np.array([np.inf, np.inf, np.inf], dtype=np.float64)
+    gmax = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float64)
+    for m in meshes:
+        b = m.bounds
+        if b is not None and b.shape == (2, 3) and np.all(np.isfinite(b)):
+            gmin = np.minimum(gmin, b[0])
+            gmax = np.maximum(gmax, b[1])
+    if not (np.all(np.isfinite(gmin)) and np.all(np.isfinite(gmax))):
+        return parsed
+    extents = gmax - gmin
+    if not np.all(np.isfinite(extents)):
+        return parsed
+
+    parsed.can_render_3d = True
+    parsed.body_count = len(meshes)
+    parsed.vertex_count = int(sum(len(m.vertices) for m in meshes))
+    parsed.face_count = int(sum(len(m.faces) for m in meshes))
     parsed.scene = scene
     parsed.is_watertight = all(bool(m.is_watertight) for m in meshes)
+    parsed.dim_x = round(float(extents[0]), 2)
+    parsed.dim_y = round(float(extents[1]), 2)
+    parsed.dim_z = round(float(extents[2]), 2)
 
-    try:
-        extents = scene.extents
-        if extents is not None and len(extents) == 3 and np.all(np.isfinite(extents)):
-            parsed.dim_x = round(float(extents[0]), 2)
-            parsed.dim_y = round(float(extents[1]), 2)
-            parsed.dim_z = round(float(extents[2]), 2)
-    except Exception:
-        pass
-
-    if override_vol_cm3 is not None:
+    if override_vol_cm3 is not None and math.isfinite(override_vol_cm3):
         parsed.volume_cm3 = round(float(max(0.0, override_vol_cm3)), 3)
     else:
         vol_mm3 = 0.0
         for m in meshes:
             try:
                 if m.is_watertight:
-                    vol_mm3 += abs(float(m.volume))
+                    v = abs(float(m.volume))
+                    if math.isfinite(v):
+                        vol_mm3 += v
             except Exception:
                 pass
         parsed.volume_cm3 = round(vol_mm3 / 1000.0, 3)
 
-    if override_area_cm2 is not None:
+    if override_area_cm2 is not None and math.isfinite(override_area_cm2):
         parsed.area_cm2 = round(float(max(0.0, override_area_cm2)), 3)
     else:
         area_mm2 = sum(float(m.area) for m in meshes if np.isfinite(m.area))
@@ -267,21 +358,48 @@ def _finalize_scene_metrics(
     return parsed
 
 
-def _finalize_point_cloud_metrics(parsed: ParsedModel, positions: np.ndarray, colors: np.ndarray | None, total_points: int | None = None) -> ParsedModel:
+def _finalize_point_cloud_metrics(
+    parsed: ParsedModel,
+    positions: np.ndarray,
+    colors: np.ndarray | None,
+    total_points: int | None = None,
+    *,
+    override_extents: tuple[float, float, float] | None = None,
+) -> ParsedModel:
     if positions is None or len(positions) == 0:
         return parsed
     pos = np.asarray(positions, dtype=np.float32)
     if pos.ndim != 2 or pos.shape[1] != 3:
         return parsed
 
+    finite_mask = np.isfinite(pos).all(axis=1)
+    if not np.any(finite_mask):
+        return parsed
+    if not np.all(finite_mask):
+        pos = pos[finite_mask]
+        if colors is not None:
+            c_arr = np.asarray(colors, dtype=np.uint8)
+            colors = c_arr[finite_mask] if len(c_arr) == len(finite_mask) else None
+
+    if len(pos) == 0:
+        return parsed
+
+    if override_extents is not None and all(math.isfinite(v) for v in override_extents):
+        extents = np.array(override_extents, dtype=np.float64)
+    else:
+        pos64 = pos.astype(np.float64)
+        mins = np.min(pos64, axis=0)
+        maxs = np.max(pos64, axis=0)
+        extents = maxs - mins
+        if not np.all(np.isfinite(extents)):
+            return parsed
+
     parsed.can_render_3d = True
     parsed.is_point_cloud = True
-    parsed.vertex_count = int(total_points if total_points is not None else len(pos))
+    eff_total = len(pos) if not np.all(finite_mask) else int(total_points if total_points is not None else len(pos))
+    parsed.vertex_count = eff_total
     parsed.face_count = 0
     parsed.body_count = 1
-    mins = np.min(pos, axis=0)
-    maxs = np.max(pos, axis=0)
-    extents = maxs - mins
     parsed.dim_x = round(float(extents[0]), 2)
     parsed.dim_y = round(float(extents[1]), 2)
     parsed.dim_z = round(float(extents[2]), 2)
@@ -549,7 +667,7 @@ def _extract_3mf_extras(source: Path | io.BytesIO) -> tuple[bytes | None, dict[s
                         for elem in root.iter():
                             tag = elem.tag.split("}")[-1].lower()
                             if tag == "metadata" and elem.attrib.get("name") and elem.text:
-                                meta[elem.attrib["name"]] = elem.text.strip()[:120]
+                                meta[_safe_3mf_meta_key(elem.attrib["name"])] = elem.text.strip()[:120]
                             elif tag == "object" and elem.attrib.get("name"):
                                 obj_names.append(elem.attrib["name"])
                         if obj_names:
@@ -560,7 +678,7 @@ def _extract_3mf_extras(source: Path | io.BytesIO) -> tuple[bytes | None, dict[s
                             head_xml = mfh.read(262_144).decode("utf-8", errors="ignore")
                         for m_name, m_val in _XML_META_RE.findall(head_xml):
                             if m_name and m_val.strip():
-                                meta[m_name] = m_val.strip()[:120]
+                                meta[_safe_3mf_meta_key(m_name)] = m_val.strip()[:120]
                         obj_names = _XML_OBJ_NAME_RE.findall(head_xml)
                         if obj_names:
                             meta["object_names"] = obj_names[:20]
@@ -908,45 +1026,114 @@ def _parse_gcode_lines(lines: list[str], parsed: ParsedModel, *, parse_toolpath:
     if not parse_toolpath:
         return parsed
 
-    # Parse extruding toolpath coordinates (stride-bounded for huge files)
+    # Parse extruding toolpath coordinates while tracking modal G90/G91/M82/M83/G92 state & full-res bounds on EVERY line
     x = y = z = e = 0.0
+    abs_xyz = True
+    abs_e = True
     pts: list[tuple[float, float, float]] = []
-    token_re = re.compile(r"([XYZE])([-+]?[0-9]*\.?[0-9]+)")
-    stride = max(1, len(lines) // 25_000) if len(lines) > 40_000 else 1
-    for idx, line in enumerate(lines):
-        if stride > 1 and (idx % stride) != 0:
-            continue
+    emitted_count = 0
+    min_x = min_y = min_z = math.inf
+    max_x = max_y = max_z = -math.inf
+    token_re = re.compile(r"([XYZE])([-+]?(?:\d+\.?\d*|\.\d+))")
+    emit_stride = max(1, len(lines) // 25_000) if len(lines) > 40_000 else 1
+
+    for line in lines:
         if not line or line[0] == ";":
             continue
         code = line.split(";", 1)[0].strip()
-        if not code.startswith(("G0 ", "G1 ")):
+        if not code:
             continue
+        cmd = code.split(None, 1)[0].upper()
+        if cmd == "G90":
+            abs_xyz = True
+            abs_e = True
+            continue
+        if cmd == "G91":
+            abs_xyz = False
+            abs_e = False
+            continue
+        if cmd == "M82":
+            abs_e = True
+            continue
+        if cmd == "M83":
+            abs_e = False
+            continue
+        if cmd == "G92":
+            for axis, val_s in token_re.findall(code):
+                val = float(val_s)
+                if not math.isfinite(val):
+                    continue
+                if axis == "X":
+                    x = val
+                elif axis == "Y":
+                    y = val
+                elif axis == "Z":
+                    z = val
+                elif axis == "E":
+                    e = val
+            continue
+        if cmd not in ("G0", "G1", "G00", "G01"):
+            continue
+
         nx, ny, nz, ne = x, y, z, e
+        de = 0.0
+        has_e = False
         for axis, val_s in token_re.findall(code):
             val = float(val_s)
+            if not math.isfinite(val):
+                continue
             if axis == "X":
-                nx = val
+                nx = val if abs_xyz else (x + val)
             elif axis == "Y":
-                ny = val
+                ny = val if abs_xyz else (y + val)
             elif axis == "Z":
-                nz = val
+                nz = val if abs_xyz else (z + val)
             elif axis == "E":
-                ne = val
-        if ne > e and (nx != x or ny != y or nz != z):
-            pts.append((nx, ny, nz))
+                has_e = True
+                if abs_e:
+                    de = val - e
+                    ne = val
+                else:
+                    de = val
+                    ne = e + val
+
+        if has_e and de > 0.0 and (nx != x or ny != y or nz != z):
+            if nx < min_x:
+                min_x = nx
+            if nx > max_x:
+                max_x = nx
+            if ny < min_y:
+                min_y = ny
+            if ny > max_y:
+                max_y = ny
+            if nz < min_z:
+                min_z = nz
+            if nz > max_z:
+                max_z = nz
+            if emit_stride == 1 or (emitted_count % emit_stride) == 0:
+                pts.append((nx, ny, nz))
+            emitted_count += 1
         x, y, z, e = nx, ny, nz, ne
 
     if pts:
         arr = np.array(pts, dtype=np.float32)
-        z_min, z_max = float(arr[:, 2].min()), float(arr[:, 2].max())
+        z_min = min_z if math.isfinite(min_z) else float(arr[:, 2].min())
+        z_max = max_z if math.isfinite(max_z) else float(arr[:, 2].max())
         z_norm = (arr[:, 2] - z_min) / max(z_max - z_min, 1e-4)
         # Warm orange -> cyan elevation gradient
         r = np.clip((1.0 - z_norm) * 245 + z_norm * 56, 0, 255).astype(np.uint8)
         g = np.clip((1.0 - z_norm) * 130 + z_norm * 205, 0, 255).astype(np.uint8)
         b = np.clip((1.0 - z_norm) * 40 + z_norm * 248, 0, 255).astype(np.uint8)
         colors = np.stack([r, g, b], axis=1)
-        parsed.extra_meta["toolpath_points"] = len(pts)
-        return _finalize_point_cloud_metrics(parsed, arr, colors, total_points=len(pts))
+        parsed.extra_meta["toolpath_points"] = emitted_count
+        full_extents = (
+            (max_x - min_x, max_y - min_y, max_z - min_z)
+            if (math.isfinite(min_x) and math.isfinite(max_x))
+            else None
+        )
+        return _finalize_point_cloud_metrics(
+            parsed, arr, colors, total_points=emitted_count, override_extents=full_extents
+        )
     return parsed
 
 
@@ -1181,13 +1368,18 @@ def _parse_point_cloud(path: Path, parsed: ParsedModel) -> ParsedModel:
             x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
         except ValueError:
             continue
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
         pts.append((x, y, z))
         if has_colors and len(parts) >= 6:
             try:
                 r, g, b = float(parts[3]), float(parts[4]), float(parts[5])
-                if max(r, g, b) <= 1.0:
-                    r, g, b = r * 255.0, g * 255.0, b * 255.0
-                cols.append((int(np.clip(r, 0, 255)), int(np.clip(g, 0, 255)), int(np.clip(b, 0, 255))))
+                if not (math.isfinite(r) and math.isfinite(g) and math.isfinite(b)):
+                    has_colors = False
+                else:
+                    if max(r, g, b) <= 1.0:
+                        r, g, b = r * 255.0, g * 255.0, b * 255.0
+                    cols.append((int(np.clip(r, 0, 255)), int(np.clip(g, 0, 255)), int(np.clip(b, 0, 255))))
             except ValueError:
                 has_colors = False
         else:
@@ -1324,17 +1516,42 @@ def export_preview_cache(parsed: ParsedModel, cache_glb_path: Path) -> Path | No
             return None
         glb_bytes = parsed.scene.export(file_type="glb")
         if glb_bytes:
-            cache_glb_path.write_bytes(glb_bytes)
+            tmp_path = cache_glb_path.with_name(f"{cache_glb_path.name}.{secrets.token_hex(6)}.tmp")
+            try:
+                tmp_path.write_bytes(glb_bytes)
+                os.replace(str(tmp_path), str(cache_glb_path))
+            finally:
+                try:
+                    if tmp_path.is_file():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
             return cache_glb_path
     if parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0:
         pc_path = cache_glb_path.with_suffix(".pc.json")
-        pos = np.round(parsed.point_cloud["positions"].astype(np.float32), 3).flatten().tolist()
+        pos_arr = np.asarray(parsed.point_cloud["positions"], dtype=np.float32)
+        finite_mask = np.isfinite(pos_arr).all(axis=1)
+        if not np.any(finite_mask):
+            return None
+        pos_arr = pos_arr[finite_mask]
         cols = parsed.point_cloud["colors"]
+        if cols is not None:
+            c_arr = np.asarray(cols, dtype=np.uint8)
+            cols = c_arr[finite_mask] if len(c_arr) == len(finite_mask) else None
         payload = {
-            "positions": pos,
+            "positions": np.round(pos_arr, 3).flatten().tolist(),
             "colors": cols.flatten().tolist() if cols is not None else None,
         }
-        pc_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp_pc = pc_path.with_name(f"{pc_path.name}.{secrets.token_hex(6)}.tmp")
+        try:
+            tmp_pc.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+            os.replace(str(tmp_pc), str(pc_path))
+        finally:
+            try:
+                if tmp_pc.is_file():
+                    tmp_pc.unlink()
+            except OSError:
+                pass
         return pc_path
     return None
 

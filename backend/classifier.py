@@ -28,7 +28,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Mécanique & Ingénierie CAO",
         label_en="Mechanical & CAD Engineering",
         icon="cog",
-        color="#f59e0b",
+        color="#d97706",
         keywords=(
             "engrenage", "gear", "bearing", "roulement", "bracket", "equerre", "support",
             "mount", "vis", "bolt", "nut", "ecrou", "screw", "shaft", "axe", "hinge",
@@ -44,7 +44,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Maison, Rangement & Atelier",
         label_en="Home, Storage & Workshop",
         icon="home",
-        color="#10b981",
+        color="#059669",
         keywords=(
             "gridfinity", "skadis", "ikea", "organizer", "organiseur", "rangement",
             "boite", "box", "tiroir", "drawer", "crochet", "hook", "etagere", "shelf",
@@ -58,7 +58,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Figurines, Personnages & Cosplay",
         label_en="Figurines, Characters & Cosplay",
         icon="sparkles",
-        color="#a855f7",
+        color="#9333ea",
         keywords=(
             "figurine", "miniature", "buste", "bust", "dragon", "statue", "character",
             "personnage", "warrior", "guerrier", "monster", "monstre", "cosplay",
@@ -72,7 +72,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Véhicules, Drones & Aéromodélisme",
         label_en="Vehicles, Drones & RC",
         icon="plane",
-        color="#38bdf8",
+        color="#0284c7",
         keywords=(
             "drone", "fpv", "quad", "quadcopter", "chassis", "frame", "helice",
             "propeller", "avion", "plane", "wing", "aile", "voiture", "car", "wheel",
@@ -85,7 +85,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Électronique, IoT & Informatique",
         label_en="Electronics, IoT & Computing",
         icon="cpu",
-        color="#06b6d4",
+        color="#0891b2",
         keywords=(
             "esp32", "arduino", "raspberry", "rpi", "pcb", "boitier", "enclosure",
             "clavier", "keyboard", "keycap", "ventilateur", "fan", "usb", "hdmi",
@@ -98,7 +98,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Architecture, Décors & Maquettes",
         label_en="Architecture, Scenery & Scale Models",
         icon="building",
-        color="#eab308",
+        color="#ca8a04",
         keywords=(
             "architecture", "maison", "house", "batiment", "building", "decor",
             "terrain", "dungeon", "donjon", "ruine", "meuble", "furniture", "diorama",
@@ -111,7 +111,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Jeux, Jouets & Modèles Articulés",
         label_en="Games, Toys & Articulated Models",
         icon="gamepad",
-        color="#ec4899",
+        color="#db2777",
         keywords=(
             "fidget", "articulated", "articule", "flexi", "puzzle", "jouet", "toy",
             "jeu", "game", "dice", "de", "chess", "echecs", "arcade", "retro",
@@ -123,7 +123,7 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="Scans 3D, Science & Médical",
         label_en="3D Scans, Science & Medical",
         icon="scan",
-        color="#14b8a6",
+        color="#0d9488",
         keywords=(
             "scan", "lidar", "photogrammetry", "photogrammetrie", "archeologie",
             "amphore", "artefact", "crane", "skull", "anatomie", "bone", "os",
@@ -137,12 +137,13 @@ BUILTIN_THEMES: list[ThemeDef] = [
         label_fr="À classer / Divers",
         label_en="Uncategorized / Misc",
         icon="layers",
-        color="#94a3b8",
+        color="#64748b",
         keywords=(),
     ),
 ]
 
 THEME_MAP: dict[str, ThemeDef] = {t.label_fr: t for t in BUILTIN_THEMES}
+THEME_COLORS: dict[str, str] = {t.label_fr: t.color for t in BUILTIN_THEMES}
 
 GENERIC_BUCKET_DIRS: frozenset[str] = frozenset({
     "stl", "stls", "step", "steps", "stp", "cad", "cao", "3mf", "gcode", "gcodes",

@@ -10,6 +10,7 @@ import importlib
 import inspect
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -24,7 +25,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from backend import __version__
 from backend import ai_classifier as _ai_classifier_mod
@@ -99,6 +100,22 @@ MIME_MAP: dict[str, str] = {
 
 
 _VALID_HOSTNAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$")
+_TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_SAFE_CSP_HEADER = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self' blob:; "
+    "font-src 'self' data:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "frame-ancestors 'self'"
+)
+
+
+class _MalformedJSONError(ValueError):
+    """Raised when an HTTP request body is not valid JSON."""
 
 
 def _optional_attr(module_name: str, attr_name: str) -> Any:
@@ -114,14 +131,32 @@ def _is_valid_lan_or_tailscale_host(host_only: str) -> bool:
     if not cleaned:
         return False
     bare = cleaned[1:-1] if cleaned.startswith("[") and cleaned.endswith("]") else cleaned
+    if not bare:
+        return False
+
+    raw_allowed = os.environ.get("POLYVAULT_ALLOWED_HOSTS", "")
+    if raw_allowed:
+        explicit = {item.strip().lower() for item in raw_allowed.split(",") if item.strip()}
+        if bare in explicit:
+            return True
+
     try:
-        ipaddress.ip_address(bare)
-        return True
+        ip = ipaddress.ip_address(bare)
+        if ip.is_loopback or ip.is_private or ip.is_link_local:
+            return True
+        if isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_CGNAT_NET:
+            return True
+        return False
     except ValueError:
         pass
-    if bare.endswith(".ts.net") or bare.endswith(".local") or bare.endswith(".lan"):
-        return bool(_VALID_HOSTNAME_RE.match(bare))
-    return bool(_VALID_HOSTNAME_RE.match(bare))
+
+    if not _VALID_HOSTNAME_RE.match(bare):
+        return False
+    if bare.endswith((".ts.net", ".local", ".lan", ".home.arpa")):
+        return True
+    if "." not in bare:
+        return True
+    return False
 
 
 def _fallback_estimate_filament_and_cost(
@@ -231,6 +266,8 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         self.active_clients: dict[str, float] = {}
         self.auto_exit_on_close: bool = False
         self._lifecycle_lock = threading.Lock()
+        self._parametric_locks_guard = threading.Lock()
+        self._parametric_locks: dict[int, threading.Lock] = {}
         self._session_file = self.data_dir / ".server_session.json"
         self.watcher = FolderWatchManager(
             get_folders_fn=lambda: [f["path"] for f in self.db.list_watched_folders() if f.get("enabled")],
@@ -241,6 +278,14 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
         self._write_session_file()
         self.watcher.start()
+
+    def get_parametric_lock(self, model_id: int) -> threading.Lock:
+        with self._parametric_locks_guard:
+            lk = self._parametric_locks.get(int(model_id))
+            if lk is None:
+                lk = threading.Lock()
+                self._parametric_locks[int(model_id)] = lk
+            return lk
 
     def _write_session_file(self) -> None:
         try:
@@ -278,19 +323,51 @@ class PolyVaultHTTPServer(ThreadingHTTPServer):
                 super().server_close()
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/Inf) with None so JSON is always RFC 8259 valid."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _is_derived_stale(derived_path: Path, model: dict[str, Any]) -> bool:
+    """Return True if derived asset does not exist or predates the model's current mtime_ns."""
+    try:
+        if not derived_path.is_file():
+            return True
+        src_mtime_ns = int(model.get("mtime_ns") or 0)
+        if src_mtime_ns > 0 and derived_path.stat().st_mtime_ns < src_mtime_ns:
+            return True
+    except OSError:
+        return True
+    return False
+
+
 class PolyVaultHandler(BaseHTTPRequestHandler):
     server: PolyVaultHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", _SAFE_CSP_HEADER)
+
     def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
-        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        body = json.dumps(_sanitize_json_value(data), ensure_ascii=False, allow_nan=False).encode("utf-8")
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
@@ -302,30 +379,71 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
             pass
 
     def _send_attachment(self, data: bytes, content_type: str, filename: str) -> None:
-        safe_name = filename.replace('"', "_")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        clean_name = "".join(ch for ch in str(filename or "download") if ord(ch) >= 0x20 and ord(ch) != 0x7F).strip()
+        if not clean_name:
+            clean_name = "download"
+        ascii_fallback = re.sub(r'[^A-Za-z0-9._ -]+', "_", clean_name).strip(" .") or "download"
+        utf8_name = quote(clean_name, safe="")
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_name}',
+            )
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length <= 0:
             return {}
         raw = self.rfile.read(min(length, 25 * 1024 * 1024))
-        try:
-            return json.loads(raw.decode("utf-8"))
-        except Exception:
+        if not raw.strip():
             return {}
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _MalformedJSONError(f"Corps JSON invalide: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise _MalformedJSONError("Le corps JSON doit être un objet")
+        return parsed
+
+    def _extract_request_host_only(self) -> str:
+        host_hdr = (self.headers.get("Host") or "").strip()
+        if not host_hdr:
+            return ""
+        if host_hdr.startswith("["):
+            bracket_end = host_hdr.find("]")
+            return host_hdr[: bracket_end + 1].lower() if bracket_end != -1 else host_hdr.lower()
+        if ":" in host_hdr:
+            return host_hdr.rsplit(":", 1)[0].lower()
+        return host_hdr.lower()
+
+    def _is_lan_exec_blocked(self) -> bool:
+        if os.environ.get("POLYVAULT_LAN_ALLOW_EXEC") == "1":
+            return False
+        client_ip = str(self.client_address[0] if self.client_address else "").strip()
+        if client_ip:
+            try:
+                if not ipaddress.ip_address(client_ip).is_loopback:
+                    return True
+            except ValueError:
+                return True
+        host_only = self._extract_request_host_only()
+        return host_only not in ("127.0.0.1", "localhost", "::1", "[::1]")
 
     def _enforce_request_security(self, *, mutating: bool, is_api: bool) -> bool:
         """Guard against DNS rebinding, cross-site requests, and CSRF on the HTTP server."""
@@ -756,17 +874,26 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         elif sub == "hover-sprite.webp":
             cache_key = Path(model["thumb_path"]).stem if model.get("thumb_path") else f"model_{model_id}"
             sprite_path = self.server.scanner.thumbs_dir / f"{cache_key}_hover4.webp"
-            if not sprite_path.is_file():
+            if _is_derived_stale(sprite_path, model):
                 gen_sprite = getattr(_thumbnails_mod, "generate_hover_sprite_webp", None)
                 if callable(gen_sprite):
+                    tmp_sprite = sprite_path.with_name(f"{sprite_path.stem}.{secrets.token_hex(6)}.tmp.webp")
                     try:
                         with materialize_model_path(model["path"]) as src:
                             parsed = parse_3d_file(src) if src.is_file() else None
                         if parsed is not None:
                             sprite_path.parent.mkdir(parents=True, exist_ok=True)
-                            gen_sprite(parsed, sprite_path)
+                            gen_sprite(parsed, tmp_sprite)
+                            if tmp_sprite.is_file():
+                                os.replace(str(tmp_sprite), str(sprite_path))
                     except (OSError, ValueError):
                         pass
+                    finally:
+                        try:
+                            if tmp_sprite.is_file():
+                                tmp_sprite.unlink()
+                        except OSError:
+                            pass
             if sprite_path.is_file():
                 self._send_bytes(sprite_path.read_bytes(), "image/webp", cache_control="private, max-age=3600")
             else:
@@ -809,15 +936,23 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         elif sub == "multiview.png":
             base_thumb = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
             mv_path = base_thumb.parent / f"{base_thumb.stem}_mv.png"
-            if not mv_path.is_file():
+            if _is_derived_stale(mv_path, model):
+                tmp_mv = mv_path.with_name(f"{mv_path.stem}.{secrets.token_hex(6)}.tmp.png")
                 try:
                     with materialize_model_path(model["path"]) as src:
                         parsed = parse_3d_file(src) if src.is_file() else None
                     if parsed is not None:
                         mv_path.parent.mkdir(parents=True, exist_ok=True)
-                        mv_path.write_bytes(render_multiview_sheet_png(parsed, size=512))
+                        tmp_mv.write_bytes(render_multiview_sheet_png(parsed, size=512))
+                        os.replace(str(tmp_mv), str(mv_path))
                 except (OSError, ValueError):
                     pass
+                finally:
+                    try:
+                        if tmp_mv.is_file():
+                            tmp_mv.unlink()
+                    except OSError:
+                        pass
             if mv_path.is_file():
                 self._send_bytes(mv_path.read_bytes(), "image/png", cache_control="no-cache")
             else:
@@ -834,15 +969,45 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 return
             self._send_attachment(data_bytes, mime_type, out_filename)
         elif sub == "preview.glb":
+            draft_id = (qs.get("draft", [""])[0] or "").strip()
+            if draft_id:
+                if not re.fullmatch(r"[0-9a-f]{8,32}", draft_id):
+                    self._send_json({"error": "Identifiant de brouillon invalide"}, HTTPStatus.BAD_REQUEST)
+                    return
+                draft_path = self.server.scanner.cache_dir / f"draft_{model_id}_{draft_id}.glb"
+                if draft_path.is_file():
+                    self._send_bytes(draft_path.read_bytes(), "model/gltf-binary", cache_control="no-store")
+                else:
+                    self._send_json({"error": "Aperçu brouillon indisponible"}, HTTPStatus.NOT_FOUND)
+                return
+
             gpath = Path(model["preview_glb_path"]) if model["preview_glb_path"] else None
-            if not gpath or not gpath.is_file() or gpath.suffix.lower() != ".glb":
-                gpath = self.server.scanner.cache_dir / f"model_{model_id}.glb"
+            need_regen = (
+                gpath is None
+                or gpath.suffix.lower() != ".glb"
+                or _is_derived_stale(gpath, model)
+            )
+            if need_regen:
+                target_glb = (
+                    gpath
+                    if (gpath is not None and gpath.suffix.lower() == ".glb")
+                    else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
+                )
+                regenerated: Path | None = None
                 try:
                     with materialize_model_path(model["path"]) as src:
                         if src.is_file():
-                            parse_3d_file(src, cache_glb_path=gpath)
+                            parsed_p = parse_3d_file(src, cache_glb_path=None)
+                            if parsed_p.can_render_3d:
+                                regenerated = export_preview_cache(parsed_p, target_glb)
                 except (OSError, ValueError):
-                    pass
+                    regenerated = None
+                if regenerated is not None and regenerated.is_file():
+                    gpath = regenerated
+                elif target_glb.is_file() and not _is_derived_stale(target_glb, model):
+                    gpath = target_glb
+                else:
+                    gpath = None
             if gpath and gpath.is_file():
                 self._send_bytes(gpath.read_bytes(), "model/gltf-binary", cache_control="private, max-age=300")
             else:
@@ -851,15 +1016,18 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             ppath = Path(model["preview_glb_path"]) if model["preview_glb_path"] else None
             if ppath and not str(ppath).endswith(".pc.json"):
                 ppath = ppath.with_suffix(".pc.json")
-            if not ppath or not ppath.is_file():
+            if ppath is None or _is_derived_stale(ppath, model):
                 base_glb = self.server.scanner.cache_dir / f"model_{model_id}.glb"
+                regenerated_pc: Path | None = None
                 try:
                     with materialize_model_path(model["path"]) as src:
                         if src.is_file():
-                            parse_3d_file(src, cache_glb_path=base_glb)
-                            ppath = base_glb.with_suffix(".pc.json")
+                            parsed_pc = parse_3d_file(src, cache_glb_path=None)
+                            if parsed_pc.can_render_3d:
+                                regenerated_pc = export_preview_cache(parsed_pc, base_glb)
                 except (OSError, ValueError):
-                    pass
+                    regenerated_pc = None
+                ppath = regenerated_pc if (regenerated_pc is not None and regenerated_pc.is_file()) else None
             if ppath and ppath.is_file():
                 self._send_bytes(ppath.read_bytes(), "application/json; charset=utf-8")
             else:
@@ -882,12 +1050,22 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         )
                         return
                     src_text = raw_bytes.decode("utf-8", errors="replace")
+                    source_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+                    if editable:
+                        try:
+                            mtime_ns_str = str(int(src.stat().st_mtime_ns))
+                        except OSError:
+                            mtime_ns_str = str(int(model.get("mtime_ns") or 0))
+                    else:
+                        mtime_ns_str = str(int(model.get("mtime_ns") or 0))
                 self._send_json({
                     "model_id": model_id,
                     "filename": model["filename"],
                     "ext": model["ext"],
                     "editable": editable,
                     "source_code": src_text,
+                    "source_sha256": source_sha256,
+                    "mtime_ns_str": mtime_ns_str,
                     "parameters": model.get("extra_meta", {}).get("parameters", []),
                 })
             except (OSError, ValueError) as exc:
@@ -917,7 +1095,11 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         if not self._enforce_request_security(mutating=True, is_api=True):
             return
         path = urlparse(self.path).path
-        body = self._read_json_body()
+        try:
+            body = self._read_json_body()
+        except _MalformedJSONError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         try:
             if path == "/api/scan/start":
                 dedup_only = bool(body.get("dedup_only", False))
@@ -1002,7 +1184,10 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 self._send_json(self.server.db.set_storage_override(prefix, tier, label))
             elif path == "/api/duplicates/quarantine":
                 ids = body.get("model_ids", [])
-                res = self.server.db.quarantine_models(ids, self.server.data_dir / "quarantine")
+                verify_dups = bool(body.get("verify_duplicates", True))
+                res = self.server.db.quarantine_models(
+                    ids, self.server.data_dir / "quarantine", verify_duplicates=verify_dups
+                )
                 self._send_json(res)
             elif path == "/api/duplicates/auto-quarantine":
                 strategy = str(body.get("strategy") or "nas_first").strip()
@@ -1011,7 +1196,9 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if not ids:
                     self._send_json({"ok": True, "strategy": strategy, "quarantined": 0, "model_ids": []})
                     return
-                res = self.server.db.quarantine_models(ids, self.server.data_dir / "quarantine")
+                res = self.server.db.quarantine_models(
+                    ids, self.server.data_dir / "quarantine", verify_duplicates=True
+                )
                 self._send_json({"ok": True, "strategy": strategy, "model_ids": ids, **res})
             elif path == "/api/duplicates/restore":
                 ids = [int(i) for i in body.get("model_ids", []) if str(i).isdigit()]
@@ -1022,6 +1209,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json({"ok": False, "restored": 0, "items": []})
             elif path == "/api/backups/create":
+                if body.get("dest_dir") and self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : dest_dir arbitraire bloqué sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 dest_dir = Path(str(body.get("dest_dir"))) if body.get("dest_dir") else (self.server.data_dir / "backups")
                 max_keep = max(1, min(50, int(body.get("max_keep") or 5)))
                 create_fn = _optional_attr("backend.backup_sync", "create_catalog_backup")
@@ -1035,6 +1228,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 m = self.server.db.get_model(model_id)
                 if not m:
                     self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                if body.get("output_dir") and self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : output_dir arbitraire bloqué sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
                     return
                 export_pack_fn = _optional_attr("backend.turntable_pack", "export_product_visual_pack")
                 if not callable(export_pack_fn):
@@ -1107,6 +1306,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                             HTTPStatus.FORBIDDEN,
                         )
                         return
+                    if self._is_lan_exec_blocked():
+                        self._send_json(
+                            {"error": "Refus de sécurité : exécution Python .pycad bloquée sur le réseau LAN (définir POLYVAULT_LAN_ALLOW_EXEC=1 pour autoriser)"},
+                            HTTPStatus.FORBIDDEN,
+                        )
+                        return
                     if not bool(body.get("confirm_execute", False)):
                         self._send_json(
                             {"error": "Confirmation explicite requise (confirm_execute=true) pour exécuter ce script Python"},
@@ -1147,6 +1352,17 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         )
                         return
 
+                pre_compile_mtime_ns: int | None = None
+                pre_source_sha256: str = ""
+                if not is_virtual_archive_path(m["path"]):
+                    try:
+                        disk_p = Path(m["path"])
+                        pre_compile_mtime_ns = int(disk_p.stat().st_mtime_ns)
+                        pre_source_sha256 = hashlib.sha256(disk_p.read_bytes()).hexdigest()
+                    except OSError:
+                        pre_compile_mtime_ns = None
+                        pre_source_sha256 = ""
+
                 with materialize_model_path(m["path"]) as src_path:
                     res = evaluate_parametric_file(
                         src_path,
@@ -1178,20 +1394,17 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     override_area_cm2=res.get("area_cm2"),
                 )
 
-                glb_path = (
-                    Path(m["preview_glb_path"])
-                    if m.get("preview_glb_path") and str(m["preview_glb_path"]).lower().endswith(".glb")
-                    else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
-                )
-                thumb_path = (
-                    Path(m["thumb_path"])
-                    if m.get("thumb_path")
-                    else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
-                )
-                export_preview_cache(parsed_param, glb_path)
-
-                # Unsaved live draft preview: return updated preview GLB & metrics without modifying disk/DB
+                # Unsaved live draft preview: export to isolated draft file without touching persistent GLB cache/DB
                 if source_code is not None and not save_to_disk:
+                    draft_token = secrets.token_hex(8)
+                    draft_glb_path = self.server.scanner.cache_dir / f"draft_{model_id}_{draft_token}.glb"
+                    exported_draft = export_preview_cache(parsed_param, draft_glb_path)
+                    if exported_draft is None or not exported_draft.is_file():
+                        self._send_json(
+                            {"ok": False, "error": "Échec de génération de l'aperçu GLB brouillon"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
                     preview_model = {
                         **m,
                         "vertex_count": parsed_param.vertex_count,
@@ -1203,12 +1416,16 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         "dim_z": parsed_param.dim_z,
                         "volume_cm3": parsed_param.volume_cm3,
                         "area_cm2": parsed_param.area_cm2,
-                        "preview_glb_path": str(glb_path),
+                        "preview_glb_path": str(exported_draft),
                         "extra_meta": extra_meta,
                     }
                     self._send_json({
                         "ok": True,
                         "saved": False,
+                        "draft_preview_id": draft_token,
+                        "preview_url": f"/api/models/{model_id}/preview.glb?draft={draft_token}",
+                        "source_sha256": pre_source_sha256,
+                        "mtime_ns_str": str(pre_compile_mtime_ns if pre_compile_mtime_ns is not None else int(m.get("mtime_ns") or 0)),
                         "parameters": res.get("parameters", []),
                         "volume_cm3": parsed_param.volume_cm3,
                         "area_cm2": parsed_param.area_cm2,
@@ -1219,45 +1436,172 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     })
                     return
 
-                if save_to_disk and isinstance(source_code, str):
-                    target_disk = Path(m["path"])
-                    tmp_file = target_disk.with_suffix(target_disk.suffix + f".pvtmp_{secrets.token_hex(4)}")
-                    tmp_file.write_text(source_code, encoding="utf-8")
-                    os.replace(str(tmp_file), str(target_disk))
-                    st_new = target_disk.stat()
-                    with self.server.db._lock:
-                        self.server.db._conn.execute(
-                            "UPDATE models SET size_bytes = ?, mtime_ns = ? WHERE id = ?",
-                            (int(st_new.st_size), int(st_new.st_mtime_ns), model_id),
-                        )
-                        self.server.db._conn.commit()
+                glb_path = (
+                    Path(m["preview_glb_path"])
+                    if m.get("preview_glb_path") and str(m["preview_glb_path"]).lower().endswith(".glb")
+                    else (self.server.scanner.cache_dir / f"model_{model_id}.glb")
+                )
+                thumb_path = (
+                    Path(m["thumb_path"])
+                    if m.get("thumb_path")
+                    else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                )
 
-                generate_model_thumbnail(parsed_param, thumb_path, size=512)
-                mv_cached = thumb_path.parent / f"{thumb_path.stem}_mv.png"
-                if mv_cached.is_file():
+                # Stage compiled GLB first so a failed export never modifies source on disk
+                staged_glb = glb_path.with_name(f"{glb_path.stem}.stage_{secrets.token_hex(6)}.glb")
+                exported_stage = export_preview_cache(parsed_param, staged_glb)
+                if exported_stage is None or not exported_stage.is_file():
+                    self._send_json(
+                        {"ok": False, "error": "Échec de génération de l'aperçu GLB"},
+                        HTTPStatus.BAD_REQUEST,
+                    )
+                    return
+
+                saved_source_sha256 = ""
+                saved_mtime_ns_str = str(int(m.get("mtime_ns") or 0))
+                try:
+                    with self.server.get_parametric_lock(model_id):
+                        if save_to_disk and isinstance(source_code, str):
+                            fresh_m = self.server.db.get_model(model_id)
+                            if not fresh_m:
+                                self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                                return
+                            target_disk = Path(fresh_m["path"])
+                            exp_mtime_raw = body.get("expected_mtime_ns")
+                            exp_sha_raw = body.get("expected_source_sha256")
+                            if exp_mtime_raw is not None:
+                                try:
+                                    cur_mtime_ns = int(target_disk.stat().st_mtime_ns) if target_disk.is_file() else int(fresh_m.get("mtime_ns") or 0)
+                                    if cur_mtime_ns != int(str(exp_mtime_raw).strip()):
+                                        self._send_json(
+                                            {"ok": False, "conflict": True, "error": "Le fichier source a été modifié entre-temps"},
+                                            HTTPStatus.CONFLICT,
+                                        )
+                                        return
+                                except (OSError, ValueError, TypeError):
+                                    self._send_json(
+                                        {"ok": False, "conflict": True, "error": "Conflit de version du fichier source"},
+                                        HTTPStatus.CONFLICT,
+                                    )
+                                    return
+                            if isinstance(exp_sha_raw, str) and exp_sha_raw.strip():
+                                try:
+                                    cur_sha = hashlib.sha256(target_disk.read_bytes()).hexdigest() if target_disk.is_file() else ""
+                                    if cur_sha != exp_sha_raw.strip().lower():
+                                        self._send_json(
+                                            {"ok": False, "conflict": True, "error": "Le contenu source a été modifié entre-temps"},
+                                            HTTPStatus.CONFLICT,
+                                        )
+                                        return
+                                except OSError:
+                                    self._send_json(
+                                        {"ok": False, "conflict": True, "error": "Conflit de contenu source"},
+                                        HTTPStatus.CONFLICT,
+                                    )
+                                    return
+
+                            src_encoded = source_code.encode("utf-8")
+                            saved_source_sha256 = hashlib.sha256(src_encoded).hexdigest()
+                            tmp_file = target_disk.with_suffix(target_disk.suffix + f".pvtmp_{secrets.token_hex(4)}")
+                            tmp_file.write_bytes(src_encoded)
+                            os.replace(str(tmp_file), str(target_disk))
+                            st_new = target_disk.stat()
+                            saved_mtime_ns_str = str(int(st_new.st_mtime_ns))
+                            with self.server.db._lock:
+                                self.server.db._conn.execute(
+                                    "UPDATE models SET size_bytes = ?, mtime_ns = ?, content_hash = NULL, duplicate_group = NULL WHERE id = ?",
+                                    (int(st_new.st_size), int(st_new.st_mtime_ns), model_id),
+                                )
+                                self.server.db._conn.commit()
+                                self.server.db._invalidate_caches()
+                            self.server.db.recompute_duplicates()
+
+                            # Publish staged GLB AFTER source write and align mtime >= source mtime_ns
+                            os.replace(str(staged_glb), str(glb_path))
+                            try:
+                                if glb_path.stat().st_mtime_ns < int(st_new.st_mtime_ns):
+                                    os.utime(str(glb_path), ns=(int(st_new.st_mtime_ns), int(st_new.st_mtime_ns)))
+                            except OSError:
+                                pass
+                        else:
+                            # Parameter-only persistent rebuild: fail closed (409) if source changed or unreadable during compile (P1-D)
+                            fresh_m = self.server.db.get_model(model_id)
+                            if not fresh_m:
+                                self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                                return
+                            if not is_virtual_archive_path(fresh_m["path"]):
+                                if pre_compile_mtime_ns is None or not pre_source_sha256:
+                                    self._send_json(
+                                        {"ok": False, "conflict": True, "error": "Impossible de vérifier l'état du fichier source"},
+                                        HTTPStatus.CONFLICT,
+                                    )
+                                    return
+                                try:
+                                    disk_now = Path(fresh_m["path"])
+                                    cur_disk_mtime = int(disk_now.stat().st_mtime_ns)
+                                    cur_disk_sha = hashlib.sha256(disk_now.read_bytes()).hexdigest()
+                                except OSError:
+                                    self._send_json(
+                                        {"ok": False, "conflict": True, "error": "Fichier source inaccessible pendant la publication"},
+                                        HTTPStatus.CONFLICT,
+                                    )
+                                    return
+                                if (
+                                    cur_disk_mtime != pre_compile_mtime_ns
+                                    or cur_disk_sha != pre_source_sha256
+                                    or int(fresh_m.get("mtime_ns") or 0) != int(m.get("mtime_ns") or 0)
+                                ):
+                                    self._send_json(
+                                        {"ok": False, "conflict": True, "error": "Le fichier source a changé pendant la compilation"},
+                                        HTTPStatus.CONFLICT,
+                                    )
+                                    return
+                                saved_source_sha256 = cur_disk_sha
+                                saved_mtime_ns_str = str(cur_disk_mtime)
+                            os.replace(str(staged_glb), str(glb_path))
+
+                        generate_model_thumbnail(parsed_param, thumb_path, size=512)
+                        for derived_stale in (
+                            thumb_path.parent / f"{thumb_path.stem}_mv.png",
+                            self.server.scanner.thumbs_dir / f"{thumb_path.stem}_hover4.webp",
+                        ):
+                            if derived_stale.is_file():
+                                try:
+                                    derived_stale.unlink()
+                                except OSError:
+                                    pass
+
+                        updated_model = self.server.db.update_model_geometry(
+                            model_id,
+                            vertex_count=parsed_param.vertex_count,
+                            face_count=parsed_param.face_count,
+                            body_count=parsed_param.body_count,
+                            is_watertight=parsed_param.is_watertight,
+                            is_point_cloud=parsed_param.is_point_cloud,
+                            dim_x=parsed_param.dim_x,
+                            dim_y=parsed_param.dim_y,
+                            dim_z=parsed_param.dim_z,
+                            volume_cm3=parsed_param.volume_cm3,
+                            area_cm2=parsed_param.area_cm2,
+                            can_render_3d=parsed_param.can_render_3d,
+                            thumb_path=str(thumb_path),
+                            preview_glb_path=str(glb_path),
+                            extra_meta=parsed_param.extra_meta,
+                        )
+                finally:
                     try:
-                        mv_cached.unlink()
+                        if staged_glb.is_file():
+                            staged_glb.unlink()
                     except OSError:
                         pass
-
-                updated_model = self.server.db.update_model_geometry(
-                    model_id,
-                    vertex_count=parsed_param.vertex_count,
-                    face_count=parsed_param.face_count,
-                    body_count=parsed_param.body_count,
-                    is_watertight=parsed_param.is_watertight,
-                    is_point_cloud=parsed_param.is_point_cloud,
-                    dim_x=parsed_param.dim_x,
-                    dim_y=parsed_param.dim_y,
-                    dim_z=parsed_param.dim_z,
-                    volume_cm3=parsed_param.volume_cm3,
-                    area_cm2=parsed_param.area_cm2,
-                    can_render_3d=parsed_param.can_render_3d,
-                    thumb_path=str(thumb_path),
-                    preview_glb_path=str(glb_path),
-                    extra_meta=parsed_param.extra_meta,
-                )
-                self._send_json({"ok": True, "saved": bool(save_to_disk), "model": updated_model})
+                resp_payload: dict[str, Any] = {
+                    "ok": True,
+                    "saved": bool(save_to_disk),
+                    "source_sha256": saved_source_sha256,
+                    "mtime_ns_str": saved_mtime_ns_str,
+                    "model": updated_model,
+                }
+                self._send_json(resp_payload)
             elif path == "/api/scan/cancel":
                 self._send_json(self.server.scanner.cancel())
             elif path == "/api/models/batch":
@@ -1296,6 +1640,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 target_root = str(body.get("target_root", "")).strip()
                 if not target_root:
                     self._send_json({"error": "Dossier cible requis"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if not bool(body.get("dry_run", True)) and self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : écriture dans target_root arbitraire bloquée sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
                     return
                 res = export_organized_library(
                     self.server.db,
@@ -1346,6 +1696,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
             elif path == "/api/library/reconcile":
                 self._send_json(self.server.db.reconcile_library_paths())
             elif path == "/api/integrations/config":
+                if self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : configuration d'exécutables externes bloquée sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else body
                 try:
                     apps = save_external_apps_config(self.server.data_dir / "integrations.json", overrides)
@@ -1353,6 +1709,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path == "/api/integrations/open":
+                if self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : lancement d'applications externes bloqué sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 app_id = str(body.get("app_id", "")).strip()
                 if not app_id:
                     self._send_json({"error": "Application cible requise"}, HTTPStatus.BAD_REQUEST)
@@ -1386,6 +1748,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 est = estimate_draco_savings(models, settings, sample=bool(body.get("sample", False)))
                 self._send_json(est)
             elif path == "/api/draco/compress":
+                if str(body.get("mirror_dir") or "").strip() and self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : mirror_dir arbitraire bloqué sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 scope = str(body.get("scope") or "selection").strip().lower()
                 model_ids = [int(i) for i in body.get("model_ids", []) if str(i).isdigit()]
                 drive = str(body.get("drive") or "").strip()
@@ -1530,6 +1898,12 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     preview_physical_organize(self.server.db, ids, Path(target_root), pattern=pattern)
                 )
             elif path == "/api/organizer/execute":
+                if self._is_lan_exec_blocked():
+                    self._send_json(
+                        {"error": "Refus de sécurité : réorganisation physique bloquée sur le réseau LAN"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 ids = body.get("model_ids", [])
                 target_root = str(body.get("target_root") or "").strip()
                 pattern = str(body.get("pattern") or "{project}/{theme}/{filename}").strip()
@@ -1626,7 +2000,11 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
         if not self._enforce_request_security(mutating=True, is_api=True):
             return
         path = urlparse(self.path).path
-        body = self._read_json_body()
+        try:
+            body = self._read_json_body()
+        except _MalformedJSONError as exc:
+            self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
         try:
             parts = [p for p in path.split("/") if p]
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "models" and parts[2].isdigit():

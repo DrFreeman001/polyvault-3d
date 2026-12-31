@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -447,7 +448,8 @@ def build_production_kits_summary(
         else:
             project_name = "Standalone"
 
-        kit_key = folder_path.lower() if folder_path else f"project:{project_name.lower()}"
+        norm_folder = folder_path.lower() if os.name == "nt" else folder_path
+        kit_key = norm_folder if norm_folder else f"project:{project_name.lower()}"
         drive = str(m.get("drive") or "").strip()
 
         if kit_key not in groups:

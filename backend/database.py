@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 import time
 from collections import Counter
@@ -19,16 +22,64 @@ from backend.formats import FORMAT_REGISTRY
 from backend.printers import check_printer_compatibility
 
 
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _escape_sql_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _normalize_path_for_prefix(path_str: str) -> str:
+    raw = str(path_str or "").strip()
+    if not raw:
+        return ""
+    sep = "\\" if os.name == "nt" else "/"
+    norm = raw.replace("/", sep).replace("\\", sep)
+    if os.name == "nt":
+        norm = norm.lower()
+    return norm
+
+
+def _path_matches_prefix(path_str: str, prefix: str) -> bool:
+    norm_path = _normalize_path_for_prefix(path_str)
+    norm_pref = _normalize_path_for_prefix(prefix)
+    if not norm_path or not norm_pref:
+        return False
+    sep = "\\" if os.name == "nt" else "/"
+    if norm_pref.endswith(sep):
+        return norm_path.startswith(norm_pref) or norm_path == norm_pref.rstrip(sep)
+    return norm_path == norm_pref or norm_path.startswith(norm_pref + sep)
+
+
+def _compute_file_blake2b(path: Path) -> str | None:
+    try:
+        h = hashlib.blake2b(digest_size=32)
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
 def compute_geo_hash(dim_x: float, dim_y: float, dim_z: float) -> str | None:
     """Compute orientation-invariant geometric bounding-box hash (0.1 mm resolution)."""
-    dims = sorted([float(dim_x or 0.0), float(dim_y or 0.0), float(dim_z or 0.0)])
+    dims = sorted([_finite_float(dim_x), _finite_float(dim_y), _finite_float(dim_z)])
     if dims[2] < 0.5:
         return None
     return f"g:{round(dims[0], 1)}:{round(dims[1], 1)}:{round(dims[2], 1)}"
 
 
 def _sorted_dims(dim_x: float, dim_y: float, dim_z: float) -> tuple[float, float, float]:
-    d = sorted((float(dim_x or 0.0), float(dim_y or 0.0), float(dim_z or 0.0)))
+    d = sorted((_finite_float(dim_x), _finite_float(dim_y), _finite_float(dim_z)))
     return (d[0], d[1], d[2])
 
 
@@ -46,12 +97,14 @@ class LibraryDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._quarantine_lock = threading.Lock()
         self._cache_version = 0
         self._facets_cache: tuple[int, dict[str, Any]] | None = None
         self._dashboard_cache: tuple[int, dict[str, Any]] | None = None
         self._projects_cache: tuple[int, list[dict[str, Any]]] | None = None
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.create_function("py_lower", 1, lambda s: s.lower() if isinstance(s, str) else s)
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA synchronous=NORMAL;")
@@ -310,17 +363,28 @@ class LibraryDatabase:
     def set_storage_override(self, prefix: str, tier: str, label: str = "") -> dict[str, str]:
         clean_prefix = prefix.strip()
         clean_tier = tier.strip().lower() if tier.strip().lower() in ("nas", "cloud", "local", "removable") else "local"
+        low_pref = clean_prefix.lower()
+        escaped_pref = _escape_sql_like(low_pref)
         with self._lock:
             self._conn.execute(
                 "INSERT INTO storage_locations (prefix, tier, label) VALUES (?, ?, ?) "
                 "ON CONFLICT(prefix) DO UPDATE SET tier=excluded.tier, label=excluded.label",
                 (clean_prefix, clean_tier, label.strip()),
             )
-            # Update already-indexed models matching this prefix immediately
-            self._conn.execute(
-                "UPDATE models SET storage_tier = ? WHERE LOWER(path) LIKE ?",
-                (clean_tier, f"{clean_prefix.lower()}%"),
-            )
+            # Update already-indexed models matching this component-aware prefix immediately (escaping LIKE wildcards)
+            if low_pref.endswith(("\\", "/")):
+                self._conn.execute(
+                    "UPDATE models SET storage_tier = ? WHERE py_lower(path) LIKE ? ESCAPE '\\'",
+                    (clean_tier, f"{escaped_pref}%"),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE models SET storage_tier = ? "
+                    "WHERE py_lower(path) = ? "
+                    "OR py_lower(path) LIKE ? ESCAPE '\\' "
+                    "OR py_lower(path) LIKE ? ESCAPE '\\'",
+                    (clean_tier, low_pref, f"{escaped_pref}\\\\%", f"{escaped_pref}/%"),
+                )
             self._invalidate_caches()
             self._conn.commit()
         return {"prefix": clean_prefix, "tier": clean_tier, "label": label.strip()}
@@ -415,6 +479,30 @@ class LibraryDatabase:
             for r in rows
         ]
 
+    def get_unhashed_models_for_dedup(self) -> list[tuple[int, str, int, int, str]]:
+        """Return active unhashed size-collision candidates including mtime_ns for guarded Phase 3 hashing."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, path, size_bytes, mtime_ns, storage_tier
+                FROM models
+                WHERE is_missing = 0
+                  AND content_hash IS NULL
+                  AND size_bytes > 0
+                  AND size_bytes IN (
+                      SELECT size_bytes
+                      FROM models
+                      WHERE is_missing = 0 AND size_bytes > 0
+                      GROUP BY size_bytes
+                      HAVING COUNT(*) >= 2
+                  )
+                """
+            ).fetchall()
+        return [
+            (int(r["id"]), str(r["path"]), int(r["size_bytes"]), int(r["mtime_ns"] or 0), str(r["storage_tier"] or "local"))
+            for r in rows
+        ]
+
     def get_hashed_sizes_set(self) -> set[int]:
         """Return distinct file sizes of active models that already have a content_hash."""
         with self._lock:
@@ -423,141 +511,160 @@ class LibraryDatabase:
             ).fetchall()
         return {int(r["size_bytes"]) for r in rows}
 
-    def set_content_hash(self, model_id: int, content_hash: str) -> None:
+    def get_model_fingerprints(self, model_ids: list[int]) -> dict[int, tuple[str, int, int]]:
+        """Return {model_id: (path, size_bytes, mtime_ns)} for conditional background hash updates."""
+        clean = list(dict.fromkeys(int(mid) for mid in model_ids if int(mid) > 0))
+        if not clean:
+            return {}
+        out: dict[int, tuple[str, int, int]] = {}
         with self._lock:
-            self._conn.execute("UPDATE models SET content_hash = ? WHERE id = ?", (content_hash, model_id))
-            self._invalidate_caches()
-            self._conn.commit()
+            for i in range(0, len(clean), 900):
+                chunk = clean[i : i + 900]
+                ph = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT id, path, size_bytes, mtime_ns FROM models WHERE id IN ({ph})",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    out[int(r["id"])] = (str(r["path"]), int(r["size_bytes"] or 0), int(r["mtime_ns"] or 0))
+        return out
 
-    def set_content_hashes_batch(self, pairs: list[tuple[int, str]]) -> None:
-        if not pairs:
-            return
+    def set_content_hash(
+        self,
+        model_id: int,
+        content_hash: str,
+        *,
+        expected_path: str | None = None,
+        expected_size: int | None = None,
+        expected_mtime: int | None = None,
+    ) -> bool:
+        conds = ["id = ?"]
+        params: list[Any] = [content_hash, int(model_id)]
+        if expected_path is not None:
+            conds.append("path = ?")
+            params.append(str(expected_path))
+        if expected_size is not None:
+            conds.append("size_bytes = ?")
+            params.append(int(expected_size))
+        if expected_mtime is not None:
+            conds.append("mtime_ns = ?")
+            params.append(int(expected_mtime))
         with self._lock:
-            self._conn.executemany(
-                "UPDATE models SET content_hash = ? WHERE id = ?",
-                [(str(h), int(mid)) for mid, h in pairs],
-            )
-            self._invalidate_caches()
-            self._conn.commit()
+            try:
+                cur = self._conn.execute(
+                    f"UPDATE models SET content_hash = ? WHERE {' AND '.join(conds)}",
+                    tuple(params),
+                )
+                updated = cur.rowcount > 0
+                self._conn.commit()
+                if updated:
+                    self._invalidate_caches()
+                return updated
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def set_content_hashes_batch(self, pairs: list[tuple[Any, ...]]) -> int:
+        if not pairs:
+            return 0
+        updated_count = 0
+        with self._lock:
+            try:
+                simple: list[tuple[str, int]] = []
+                guarded: list[tuple[str, int, str | None, int | None, int | None]] = []
+                for item in pairs:
+                    if len(item) >= 5:
+                        mid, h, exp_path, exp_size, exp_mtime = item[:5]
+                        guarded.append((str(h), int(mid), exp_path, exp_size, exp_mtime))
+                    else:
+                        mid, h = item[0], item[1]
+                        simple.append((str(h), int(mid)))
+                if simple:
+                    cur = self._conn.executemany(
+                        "UPDATE models SET content_hash = ? WHERE id = ?",
+                        simple,
+                    )
+                    updated_count += max(0, int(cur.rowcount or 0))
+                for h_val, mid, exp_path, exp_size, exp_mtime in guarded:
+                    conds = ["id = ?"]
+                    params: list[Any] = [h_val, mid]
+                    if exp_path is not None:
+                        conds.append("path = ?")
+                        params.append(str(exp_path))
+                    if exp_size is not None:
+                        conds.append("size_bytes = ?")
+                        params.append(int(exp_size))
+                    if exp_mtime is not None:
+                        conds.append("mtime_ns = ?")
+                        params.append(int(exp_mtime))
+                    cur = self._conn.execute(
+                        f"UPDATE models SET content_hash = ? WHERE {' AND '.join(conds)}",
+                        tuple(params),
+                    )
+                    updated_count += max(0, int(cur.rowcount or 0))
+                self._conn.commit()
+                if updated_count > 0:
+                    self._invalidate_caches()
+            except BaseException:
+                self._conn.rollback()
+                raise
+        return updated_count
+
+    def _detach_quarantined_path_collision_unlocked(self, row: sqlite3.Row) -> bool:
+        """If exact-path lookup hit a quarantined row, move it to a distinct internal path so restore metadata survives."""
+        if int(row["is_missing"] or 0) != 1:
+            return False
+        raw_meta = str(row["extra_meta_json"] or "")
+        if '"quarantined_to"' not in raw_meta:
+            return False
+        try:
+            meta = json.loads(raw_meta)
+            if not isinstance(meta, dict) or not meta.get("quarantined_to"):
+                return False
+        except Exception:
+            return False
+        qid = int(row["id"])
+        orig_path = str(row["path"])
+        meta.setdefault("quarantined_original_path", orig_path)
+        detached_path = f"__quarantined__::{qid}::{orig_path}"
+        self._conn.execute(
+            "UPDATE models SET path = ?, extra_meta_json = ? WHERE id = ?",
+            (detached_path, json.dumps(meta, ensure_ascii=False), qid),
+        )
+        self._sync_fts_row_unlocked(qid)
+        return True
 
     def upsert_model(self, record: dict[str, Any], auto_tags: list[str] | None = None) -> int:
         now = time.time()
-        geo_hash = compute_geo_hash(record["dim_x"], record["dim_y"], record["dim_z"])
-        dim_min, dim_mid, dim_max = _sorted_dims(record["dim_x"], record["dim_y"], record["dim_z"])
+        dim_x = _finite_float(record["dim_x"])
+        dim_y = _finite_float(record["dim_y"])
+        dim_z = _finite_float(record["dim_z"])
+        vol_cm3 = _finite_float(record["volume_cm3"])
+        area_cm2 = _finite_float(record["area_cm2"])
+        geo_hash = compute_geo_hash(dim_x, dim_y, dim_z)
+        dim_min, dim_mid, dim_max = _sorted_dims(dim_x, dim_y, dim_z)
         thumb_pending = int(record.get("thumb_pending", 0))
         with self._lock:
-            existing = self._conn.execute(
-                "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
-                "FROM models WHERE path = ?",
-                (record["path"],),
-            ).fetchone()
-
-            # Moved-file BLAKE2b-256 auto-relinking: preserve ID, favorites, notes, locks, tags & collections
-            if existing is None and record.get("content_hash"):
+            self._conn.execute("SAVEPOINT pv_upsert_one")
+            try:
                 existing = self._conn.execute(
-                    "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
-                    "FROM models WHERE is_missing = 1 AND size_bytes = ? AND content_hash = ? LIMIT 1",
-                    (int(record["size_bytes"]), str(record["content_hash"])),
-                ).fetchone()
-
-            if existing:
-                model_id = int(existing["id"])
-                theme = existing["theme"] if existing["theme_locked"] else record["theme"]
-                theme_color = existing["theme_color"] if existing["theme_locked"] else record["theme_color"]
-                project_name = existing["project_name"] if existing["project_locked"] else record["project_name"]
-                project_root = existing["project_root"] if existing["project_locked"] else record["project_root"]
-
-                self._conn.execute(
-                    """
-                    UPDATE models SET
-                        path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
-                        content_hash=COALESCE(?, content_hash), geo_hash=?,
-                        theme=?, theme_color=?, project_name=?, project_root=?,
-                        vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
-                        dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
-                        can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
-                        indexed_at=?, is_missing=0, is_offline=0, thumb_pending=?
-                    WHERE id=?
-                    """,
-                    (
-                        record["path"], record["drive"], record.get("storage_tier", "local"),
-                        record["filename"], record["ext"], record["family"],
-                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
-                        theme, theme_color, project_name, project_root,
-                        record["vertex_count"], record["face_count"], record["body_count"],
-                        int(record["is_watertight"]), int(record["is_point_cloud"]),
-                        record["dim_x"], record["dim_y"], record["dim_z"],
-                        dim_min, dim_mid, dim_max,
-                        record["volume_cm3"], record["area_cm2"],
-                        int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
-                        json.dumps(record.get("extra_meta", {}), ensure_ascii=False),
-                        now, thumb_pending, model_id,
-                    ),
-                )
-            else:
-                cur = self._conn.execute(
-                    """
-                    INSERT INTO models (
-                        path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash, geo_hash,
-                        theme, theme_color, project_name, project_root,
-                        vertex_count, face_count, body_count, is_watertight, is_point_cloud,
-                        dim_x, dim_y, dim_z, dim_min, dim_mid, dim_max, volume_cm3, area_cm2,
-                        can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at, is_missing, is_offline, thumb_pending
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
-                    """,
-                    (
-                        record["path"], record["drive"], record.get("storage_tier", "local"),
-                        record["filename"], record["ext"], record["family"],
-                        record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
-                        record["theme"], record["theme_color"], record["project_name"], record["project_root"],
-                        record["vertex_count"], record["face_count"], record["body_count"],
-                        int(record["is_watertight"]), int(record["is_point_cloud"]),
-                        record["dim_x"], record["dim_y"], record["dim_z"],
-                        dim_min, dim_mid, dim_max,
-                        record["volume_cm3"], record["area_cm2"],
-                        int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
-                        json.dumps(record.get("extra_meta", {}), ensure_ascii=False), now, thumb_pending,
-                    ),
-                )
-                model_id = int(cur.lastrowid)
-
-            if auto_tags is not None:
-                self._conn.execute("DELETE FROM model_tags WHERE model_id = ? AND is_auto = 1", (model_id,))
-                for tname in auto_tags:
-                    self._attach_tag_unlocked(model_id, tname, is_auto=1)
-
-            self._sync_fts_row_unlocked(model_id)
-            self._invalidate_caches()
-            self._conn.commit()
-            return model_id
-
-    def upsert_models_batch(
-        self, items: list[tuple[dict[str, Any], list[str] | None]]
-    ) -> tuple[int, int, list[int]]:
-        if not items:
-            return (0, 0, [])
-        now = time.time()
-        inserted_new = 0
-        updated = 0
-        model_ids: list[int] = []
-        tag_cache: dict[str, int] = {}
-
-        with self._lock:
-            for record, auto_tags in items:
-                geo_hash = compute_geo_hash(record["dim_x"], record["dim_y"], record["dim_z"])
-                dim_min, dim_mid, dim_max = _sorted_dims(record["dim_x"], record["dim_y"], record["dim_z"])
-                thumb_pending = int(record.get("thumb_pending", 0))
-
-                existing = self._conn.execute(
-                    "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
+                    "SELECT id, path, size_bytes, mtime_ns, content_hash, duplicate_group, "
+                    "is_missing, extra_meta_json, "
+                    "theme, theme_color, theme_locked, project_name, project_root, project_locked "
                     "FROM models WHERE path = ?",
                     (record["path"],),
                 ).fetchone()
+                if existing is not None and self._detach_quarantined_path_collision_unlocked(existing):
+                    existing = None
 
+                # Moved-file BLAKE2b-256 auto-relinking: exclude quarantined records
                 if existing is None and record.get("content_hash"):
                     existing = self._conn.execute(
-                        "SELECT id, theme, theme_color, theme_locked, project_name, project_root, project_locked "
-                        "FROM models WHERE is_missing = 1 AND size_bytes = ? AND content_hash = ? LIMIT 1",
+                        "SELECT id, path, size_bytes, mtime_ns, content_hash, duplicate_group, "
+                        "is_missing, extra_meta_json, "
+                        "theme, theme_color, theme_locked, project_name, project_root, project_locked "
+                        "FROM models WHERE is_missing = 1 AND size_bytes = ? AND content_hash = ? "
+                        "AND COALESCE(extra_meta_json, '') NOT LIKE '%\"quarantined_to\"%' LIMIT 1",
                         (int(record["size_bytes"]), str(record["content_hash"])),
                     ).fetchone()
 
@@ -568,11 +675,32 @@ class LibraryDatabase:
                     project_name = existing["project_name"] if existing["project_locked"] else record["project_name"]
                     project_root = existing["project_root"] if existing["project_locked"] else record["project_root"]
 
+                    same_path = str(existing["path"]) == str(record["path"])
+                    same_fp = (
+                        same_path
+                        and int(existing["size_bytes"] or 0) == int(record["size_bytes"])
+                        and int(existing["mtime_ns"] or 0) == int(record["mtime_ns"])
+                    )
+                    incoming_hash = record.get("content_hash")
+                    if incoming_hash is not None:
+                        new_hash: str | None = str(incoming_hash)
+                        new_dup_group = (
+                            existing["duplicate_group"]
+                            if (same_fp and new_hash == existing["content_hash"])
+                            else None
+                        )
+                    elif same_fp:
+                        new_hash = existing["content_hash"]
+                        new_dup_group = existing["duplicate_group"]
+                    else:
+                        new_hash = None
+                        new_dup_group = None
+
                     self._conn.execute(
                         """
                         UPDATE models SET
                             path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
-                            content_hash=COALESCE(?, content_hash), geo_hash=?,
+                            content_hash=?, duplicate_group=?, geo_hash=?,
                             theme=?, theme_color=?, project_name=?, project_root=?,
                             vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
                             dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
@@ -583,24 +711,18 @@ class LibraryDatabase:
                         (
                             record["path"], record["drive"], record.get("storage_tier", "local"),
                             record["filename"], record["ext"], record["family"],
-                            record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
+                            record["size_bytes"], record["mtime_ns"], new_hash, new_dup_group, geo_hash,
                             theme, theme_color, project_name, project_root,
                             record["vertex_count"], record["face_count"], record["body_count"],
                             int(record["is_watertight"]), int(record["is_point_cloud"]),
-                            record["dim_x"], record["dim_y"], record["dim_z"],
+                            dim_x, dim_y, dim_z,
                             dim_min, dim_mid, dim_max,
-                            record["volume_cm3"], record["area_cm2"],
+                            vol_cm3, area_cm2,
                             int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                             json.dumps(record.get("extra_meta", {}), ensure_ascii=False),
                             now, thumb_pending, model_id,
                         ),
                     )
-                    if auto_tags is not None:
-                        self._conn.execute("DELETE FROM model_tags WHERE model_id = ? AND is_auto = 1", (model_id,))
-                        for tname in auto_tags:
-                            self._attach_tag_unlocked(model_id, tname, is_auto=1, tag_cache=tag_cache)
-                    self._sync_fts_row_unlocked(model_id)
-                    updated += 1
                 else:
                     cur = self._conn.execute(
                         """
@@ -619,43 +741,195 @@ class LibraryDatabase:
                             record["theme"], record["theme_color"], record["project_name"], record["project_root"],
                             record["vertex_count"], record["face_count"], record["body_count"],
                             int(record["is_watertight"]), int(record["is_point_cloud"]),
-                            record["dim_x"], record["dim_y"], record["dim_z"],
+                            dim_x, dim_y, dim_z,
                             dim_min, dim_mid, dim_max,
-                            record["volume_cm3"], record["area_cm2"],
+                            vol_cm3, area_cm2,
                             int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
                             json.dumps(record.get("extra_meta", {}), ensure_ascii=False), now, thumb_pending,
                         ),
                     )
                     model_id = int(cur.lastrowid)
-                    clean_tags: list[str] = []
-                    if auto_tags:
-                        seen_tags: set[str] = set()
-                        for tname in auto_tags:
-                            clean = tname.strip()
-                            if clean and clean not in seen_tags:
-                                seen_tags.add(clean)
-                                clean_tags.append(clean)
-                                self._attach_tag_unlocked(model_id, clean, is_auto=1, tag_cache=tag_cache)
-                    self._conn.execute(
-                        "INSERT INTO models_fts(rowid, filename, project_name, theme, ext, path, notes, tags_text) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            model_id,
-                            record["filename"] or "",
-                            record["project_name"] or "",
-                            record["theme"] or "",
-                            record["ext"] or "",
-                            record["path"] or "",
-                            "",
-                            " ".join(clean_tags),
-                        ),
-                    )
-                    inserted_new += 1
 
-                model_ids.append(model_id)
+                if auto_tags is not None:
+                    self._conn.execute("DELETE FROM model_tags WHERE model_id = ? AND is_auto = 1", (model_id,))
+                    for tname in auto_tags:
+                        self._attach_tag_unlocked(model_id, tname, is_auto=1)
 
-            self._invalidate_caches()
-            self._conn.commit()
+                self._sync_fts_row_unlocked(model_id)
+                self._conn.execute("RELEASE SAVEPOINT pv_upsert_one")
+                self._conn.commit()
+                self._invalidate_caches()
+                return model_id
+            except BaseException:
+                self._conn.execute("ROLLBACK TO SAVEPOINT pv_upsert_one")
+                self._conn.execute("RELEASE SAVEPOINT pv_upsert_one")
+                raise
+
+    def upsert_models_batch(
+        self, items: list[tuple[dict[str, Any], list[str] | None]]
+    ) -> tuple[int, int, list[int]]:
+        if not items:
+            return (0, 0, [])
+        now = time.time()
+        inserted_new = 0
+        updated = 0
+        model_ids: list[int] = []
+        tag_cache: dict[str, int] = {}
+
+        with self._lock:
+            self._conn.execute("SAVEPOINT pv_upsert_batch")
+            try:
+                for record, auto_tags in items:
+                    dim_x = _finite_float(record["dim_x"])
+                    dim_y = _finite_float(record["dim_y"])
+                    dim_z = _finite_float(record["dim_z"])
+                    vol_cm3 = _finite_float(record["volume_cm3"])
+                    area_cm2 = _finite_float(record["area_cm2"])
+                    geo_hash = compute_geo_hash(dim_x, dim_y, dim_z)
+                    dim_min, dim_mid, dim_max = _sorted_dims(dim_x, dim_y, dim_z)
+                    thumb_pending = int(record.get("thumb_pending", 0))
+
+                    existing = self._conn.execute(
+                        "SELECT id, path, size_bytes, mtime_ns, content_hash, duplicate_group, "
+                        "is_missing, extra_meta_json, "
+                        "theme, theme_color, theme_locked, project_name, project_root, project_locked "
+                        "FROM models WHERE path = ?",
+                        (record["path"],),
+                    ).fetchone()
+                    if existing is not None and self._detach_quarantined_path_collision_unlocked(existing):
+                        existing = None
+
+                    if existing is None and record.get("content_hash"):
+                        existing = self._conn.execute(
+                            "SELECT id, path, size_bytes, mtime_ns, content_hash, duplicate_group, "
+                            "is_missing, extra_meta_json, "
+                            "theme, theme_color, theme_locked, project_name, project_root, project_locked "
+                            "FROM models WHERE is_missing = 1 AND size_bytes = ? AND content_hash = ? "
+                            "AND COALESCE(extra_meta_json, '') NOT LIKE '%\"quarantined_to\"%' LIMIT 1",
+                            (int(record["size_bytes"]), str(record["content_hash"])),
+                        ).fetchone()
+
+                    if existing:
+                        model_id = int(existing["id"])
+                        theme = existing["theme"] if existing["theme_locked"] else record["theme"]
+                        theme_color = existing["theme_color"] if existing["theme_locked"] else record["theme_color"]
+                        project_name = existing["project_name"] if existing["project_locked"] else record["project_name"]
+                        project_root = existing["project_root"] if existing["project_locked"] else record["project_root"]
+
+                        same_path = str(existing["path"]) == str(record["path"])
+                        same_fp = (
+                            same_path
+                            and int(existing["size_bytes"] or 0) == int(record["size_bytes"])
+                            and int(existing["mtime_ns"] or 0) == int(record["mtime_ns"])
+                        )
+                        incoming_hash = record.get("content_hash")
+                        if incoming_hash is not None:
+                            new_hash: str | None = str(incoming_hash)
+                            new_dup_group = (
+                                existing["duplicate_group"]
+                                if (same_fp and new_hash == existing["content_hash"])
+                                else None
+                            )
+                        elif same_fp:
+                            new_hash = existing["content_hash"]
+                            new_dup_group = existing["duplicate_group"]
+                        else:
+                            new_hash = None
+                            new_dup_group = None
+
+                        self._conn.execute(
+                            """
+                            UPDATE models SET
+                                path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                                content_hash=?, duplicate_group=?, geo_hash=?,
+                                theme=?, theme_color=?, project_name=?, project_root=?,
+                                vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
+                                dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                                can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
+                                indexed_at=?, is_missing=0, is_offline=0, thumb_pending=?
+                            WHERE id=?
+                            """,
+                            (
+                                record["path"], record["drive"], record.get("storage_tier", "local"),
+                                record["filename"], record["ext"], record["family"],
+                                record["size_bytes"], record["mtime_ns"], new_hash, new_dup_group, geo_hash,
+                                theme, theme_color, project_name, project_root,
+                                record["vertex_count"], record["face_count"], record["body_count"],
+                                int(record["is_watertight"]), int(record["is_point_cloud"]),
+                                dim_x, dim_y, dim_z,
+                                dim_min, dim_mid, dim_max,
+                                vol_cm3, area_cm2,
+                                int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
+                                json.dumps(record.get("extra_meta", {}), ensure_ascii=False),
+                                now, thumb_pending, model_id,
+                            ),
+                        )
+                        if auto_tags is not None:
+                            self._conn.execute("DELETE FROM model_tags WHERE model_id = ? AND is_auto = 1", (model_id,))
+                            for tname in auto_tags:
+                                self._attach_tag_unlocked(model_id, tname, is_auto=1, tag_cache=tag_cache)
+                        self._sync_fts_row_unlocked(model_id)
+                        updated += 1
+                    else:
+                        cur = self._conn.execute(
+                            """
+                            INSERT INTO models (
+                                path, drive, storage_tier, filename, ext, family, size_bytes, mtime_ns, content_hash, geo_hash,
+                                theme, theme_color, project_name, project_root,
+                                vertex_count, face_count, body_count, is_watertight, is_point_cloud,
+                                dim_x, dim_y, dim_z, dim_min, dim_mid, dim_max, volume_cm3, area_cm2,
+                                can_render_3d, thumb_path, preview_glb_path, extra_meta_json, indexed_at, is_missing, is_offline, thumb_pending
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                            """,
+                            (
+                                record["path"], record["drive"], record.get("storage_tier", "local"),
+                                record["filename"], record["ext"], record["family"],
+                                record["size_bytes"], record["mtime_ns"], record.get("content_hash"), geo_hash,
+                                record["theme"], record["theme_color"], record["project_name"], record["project_root"],
+                                record["vertex_count"], record["face_count"], record["body_count"],
+                                int(record["is_watertight"]), int(record["is_point_cloud"]),
+                                dim_x, dim_y, dim_z,
+                                dim_min, dim_mid, dim_max,
+                                vol_cm3, area_cm2,
+                                int(record["can_render_3d"]), record["thumb_path"], record["preview_glb_path"],
+                                json.dumps(record.get("extra_meta", {}), ensure_ascii=False), now, thumb_pending,
+                            ),
+                        )
+                        model_id = int(cur.lastrowid)
+                        clean_tags: list[str] = []
+                        if auto_tags:
+                            seen_tags: set[str] = set()
+                            for tname in auto_tags:
+                                clean = tname.strip()
+                                if clean and clean not in seen_tags:
+                                    seen_tags.add(clean)
+                                    clean_tags.append(clean)
+                                    self._attach_tag_unlocked(model_id, clean, is_auto=1, tag_cache=tag_cache)
+                        self._conn.execute(
+                            "INSERT INTO models_fts(rowid, filename, project_name, theme, ext, path, notes, tags_text) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                model_id,
+                                record["filename"] or "",
+                                record["project_name"] or "",
+                                record["theme"] or "",
+                                record["ext"] or "",
+                                record["path"] or "",
+                                "",
+                                " ".join(clean_tags),
+                            ),
+                        )
+                        inserted_new += 1
+
+                    model_ids.append(model_id)
+
+                self._conn.execute("RELEASE SAVEPOINT pv_upsert_batch")
+                self._conn.commit()
+                self._invalidate_caches()
+            except BaseException:
+                self._conn.execute("ROLLBACK TO SAVEPOINT pv_upsert_batch")
+                self._conn.execute("RELEASE SAVEPOINT pv_upsert_batch")
+                raise
         return (inserted_new, updated, model_ids)
 
     # Archive cache & lazy thumbnail queue APIs
@@ -769,19 +1043,37 @@ class LibraryDatabase:
         return [self._hydrate_row(r) for r in selected_rows]
 
     def complete_pending_thumbnail(
-        self, model_id: int, *, geometry_patch: dict[str, Any] | None = None
-    ) -> None:
+        self,
+        model_id: int,
+        *,
+        geometry_patch: dict[str, Any] | None = None,
+        content_hash: str | None = None,
+        expected_path: str | None = None,
+        expected_size: int | None = None,
+        expected_mtime: int | None = None,
+    ) -> bool:
         mid = int(model_id)
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, dim_x, dim_y, dim_z, extra_meta_json FROM models WHERE id = ?",
+                "SELECT id, path, size_bytes, mtime_ns, content_hash, dim_x, dim_y, dim_z, extra_meta_json "
+                "FROM models WHERE id = ?",
                 (mid,),
             ).fetchone()
             if not row:
-                return
+                return False
+            if expected_path is not None and str(row["path"]) != str(expected_path):
+                return False
+            if expected_size is not None and int(row["size_bytes"] or 0) != int(expected_size):
+                return False
+            if expected_mtime is not None and int(row["mtime_ns"] or 0) != int(expected_mtime):
+                return False
 
             sets: list[str] = ["thumb_pending = 0"]
             vals: list[Any] = []
+
+            if content_hash and not row["content_hash"]:
+                sets.append("content_hash = ?")
+                vals.append(str(content_hash))
 
             if geometry_patch:
                 int_fields = ("vertex_count", "face_count", "body_count")
@@ -800,16 +1092,16 @@ class LibraryDatabase:
                 for k in float_fields:
                     if k in geometry_patch and geometry_patch[k] is not None:
                         sets.append(f"{k} = ?")
-                        vals.append(float(geometry_patch[k]))
+                        vals.append(_finite_float(geometry_patch[k]))
                 for k in str_fields:
                     if k in geometry_patch and geometry_patch[k] is not None:
                         sets.append(f"{k} = ?")
                         vals.append(str(geometry_patch[k]))
 
                 if any(k in geometry_patch for k in ("dim_x", "dim_y", "dim_z")):
-                    dx = float(geometry_patch.get("dim_x", row["dim_x"]) or 0.0)
-                    dy = float(geometry_patch.get("dim_y", row["dim_y"]) or 0.0)
-                    dz = float(geometry_patch.get("dim_z", row["dim_z"]) or 0.0)
+                    dx = _finite_float(geometry_patch.get("dim_x", row["dim_x"]))
+                    dy = _finite_float(geometry_patch.get("dim_y", row["dim_y"]))
+                    dz = _finite_float(geometry_patch.get("dim_z", row["dim_z"]))
                     dim_min, dim_mid, dim_max = _sorted_dims(dx, dy, dz)
                     geo_hash = compute_geo_hash(dx, dy, dz)
                     sets.extend(["dim_min = ?", "dim_mid = ?", "dim_max = ?", "geo_hash = ?"])
@@ -826,10 +1118,31 @@ class LibraryDatabase:
                     sets.append("extra_meta_json = ?")
                     vals.append(json.dumps(merged, ensure_ascii=False))
 
+            conds = ["id = ?"]
             vals.append(mid)
-            self._conn.execute(f"UPDATE models SET {', '.join(sets)} WHERE id = ?", tuple(vals))
-            self._invalidate_caches()
-            self._conn.commit()
+            if expected_path is not None:
+                conds.append("path = ?")
+                vals.append(str(expected_path))
+            if expected_size is not None:
+                conds.append("size_bytes = ?")
+                vals.append(int(expected_size))
+            if expected_mtime is not None:
+                conds.append("mtime_ns = ?")
+                vals.append(int(expected_mtime))
+
+            try:
+                cur = self._conn.execute(
+                    f"UPDATE models SET {', '.join(sets)} WHERE {' AND '.join(conds)}",
+                    tuple(vals),
+                )
+                updated = cur.rowcount > 0
+                self._conn.commit()
+                if updated:
+                    self._invalidate_caches()
+                return updated
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def count_pending_thumbnails(self) -> int:
         with self._lock:
@@ -856,56 +1169,99 @@ class LibraryDatabase:
         thumb_path: str,
         preview_glb_path: str,
         extra_meta: dict[str, Any],
+        expected_path: str | None = None,
+        expected_size: int | None = None,
+        expected_mtime: int | None = None,
     ) -> dict[str, Any] | None:
-        geo_hash = compute_geo_hash(dim_x, dim_y, dim_z)
-        dim_min, dim_mid, dim_max = _sorted_dims(dim_x, dim_y, dim_z)
+        dx = _finite_float(dim_x)
+        dy = _finite_float(dim_y)
+        dz = _finite_float(dim_z)
+        vol = _finite_float(volume_cm3)
+        area = _finite_float(area_cm2)
+        geo_hash = compute_geo_hash(dx, dy, dz)
+        dim_min, dim_mid, dim_max = _sorted_dims(dx, dy, dz)
         with self._lock:
-            row = self._conn.execute("SELECT id FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            row = self._conn.execute(
+                "SELECT id, path, size_bytes, mtime_ns FROM models WHERE id = ?",
+                (int(model_id),),
+            ).fetchone()
             if not row:
                 return None
-            self._conn.execute(
-                """
-                UPDATE models SET
-                    geo_hash=?, vertex_count=?, face_count=?, body_count=?,
-                    is_watertight=?, is_point_cloud=?,
-                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
-                    can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?
-                WHERE id=?
-                """,
-                (
-                    geo_hash,
-                    int(vertex_count),
-                    int(face_count),
-                    int(body_count),
-                    int(is_watertight),
-                    int(is_point_cloud),
-                    float(dim_x),
-                    float(dim_y),
-                    float(dim_z),
-                    dim_min,
-                    dim_mid,
-                    dim_max,
-                    float(volume_cm3),
-                    float(area_cm2),
-                    int(can_render_3d),
-                    thumb_path,
-                    preview_glb_path,
-                    json.dumps(extra_meta, ensure_ascii=False),
-                    int(model_id),
-                ),
-            )
-            self._invalidate_caches()
-            self._conn.commit()
+            if expected_path is not None and str(row["path"]) != str(expected_path):
+                return None
+            if expected_size is not None and int(row["size_bytes"] or 0) != int(expected_size):
+                return None
+            if expected_mtime is not None and int(row["mtime_ns"] or 0) != int(expected_mtime):
+                return None
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE models SET
+                        geo_hash=?, vertex_count=?, face_count=?, body_count=?,
+                        is_watertight=?, is_point_cloud=?,
+                        dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                        can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?
+                    WHERE id=?
+                    """,
+                    (
+                        geo_hash,
+                        int(vertex_count),
+                        int(face_count),
+                        int(body_count),
+                        int(is_watertight),
+                        int(is_point_cloud),
+                        dx,
+                        dy,
+                        dz,
+                        dim_min,
+                        dim_mid,
+                        dim_max,
+                        vol,
+                        area,
+                        int(can_render_3d),
+                        thumb_path,
+                        preview_glb_path,
+                        json.dumps(extra_meta, ensure_ascii=False),
+                        int(model_id),
+                    ),
+                )
+                self._conn.commit()
+                self._invalidate_caches()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return self.get_model(int(model_id))
 
-    def replace_model_with_draco(self, model_id: int, new_record: dict[str, Any]) -> dict[str, Any] | None:
+    def replace_model_with_draco(
+        self,
+        model_id: int,
+        new_record: dict[str, Any],
+        *,
+        expected_path: str | None = None,
+        expected_size: int | None = None,
+        expected_mtime: int | None = None,
+    ) -> dict[str, Any] | None:
         """Replace a model's file in-place with its verified .drc version, preserving user metadata & links."""
         now = time.time()
-        geo_hash = compute_geo_hash(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
-        dim_min, dim_mid, dim_max = _sorted_dims(new_record["dim_x"], new_record["dim_y"], new_record["dim_z"])
+        dx = _finite_float(new_record["dim_x"])
+        dy = _finite_float(new_record["dim_y"])
+        dz = _finite_float(new_record["dim_z"])
+        vol = _finite_float(new_record["volume_cm3"])
+        area = _finite_float(new_record["area_cm2"])
+        geo_hash = compute_geo_hash(dx, dy, dz)
+        dim_min, dim_mid, dim_max = _sorted_dims(dx, dy, dz)
         with self._lock:
-            row = self._conn.execute("SELECT id, extra_meta_json FROM models WHERE id = ?", (int(model_id),)).fetchone()
+            row = self._conn.execute(
+                "SELECT id, path, size_bytes, mtime_ns, extra_meta_json FROM models WHERE id = ?",
+                (int(model_id),),
+            ).fetchone()
             if not row:
+                return None
+            if expected_path is not None and str(row["path"]) != str(expected_path):
+                return None
+            if expected_size is not None and int(row["size_bytes"] or 0) != int(expected_size):
+                return None
+            if expected_mtime is not None and int(row["mtime_ns"] or 0) != int(expected_mtime):
                 return None
             try:
                 existing_meta = json.loads(row["extra_meta_json"] or "{}")
@@ -914,35 +1270,48 @@ class LibraryDatabase:
             except Exception:
                 existing_meta = {}
             merged_meta = {**existing_meta, **dict(new_record.get("extra_meta") or {})}
-            self._conn.execute(
-                """
-                UPDATE models SET
-                    path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
-                    content_hash=?, geo_hash=?,
-                    vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
-                    dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
-                    can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
-                    indexed_at=?, is_missing=0, is_offline=0
-                WHERE id=?
-                """,
-                (
-                    new_record["path"], new_record["drive"], new_record.get("storage_tier", "local"),
-                    new_record["filename"], new_record["ext"], new_record["family"],
-                    int(new_record["size_bytes"]), int(new_record["mtime_ns"]),
-                    new_record.get("content_hash"), geo_hash,
-                    int(new_record["vertex_count"]), int(new_record["face_count"]), int(new_record["body_count"]),
-                    int(new_record["is_watertight"]), int(new_record["is_point_cloud"]),
-                    float(new_record["dim_x"]), float(new_record["dim_y"]), float(new_record["dim_z"]),
-                    dim_min, dim_mid, dim_max,
-                    float(new_record["volume_cm3"]), float(new_record["area_cm2"]),
-                    int(new_record["can_render_3d"]), new_record["thumb_path"], new_record["preview_glb_path"],
-                    json.dumps(merged_meta, ensure_ascii=False), now, int(model_id),
-                ),
-            )
-            self._sync_fts_row_unlocked(int(model_id))
-            self._invalidate_caches()
-            self._conn.commit()
-        return self.get_model(int(model_id))
+            self._conn.execute("SAVEPOINT pv_draco_replace")
+            try:
+                self._conn.execute(
+                    """
+                    UPDATE models SET
+                        path=?, drive=?, storage_tier=?, filename=?, ext=?, family=?, size_bytes=?, mtime_ns=?,
+                        content_hash=?, duplicate_group=NULL, geo_hash=?,
+                        vertex_count=?, face_count=?, body_count=?, is_watertight=?, is_point_cloud=?,
+                        dim_x=?, dim_y=?, dim_z=?, dim_min=?, dim_mid=?, dim_max=?, volume_cm3=?, area_cm2=?,
+                        can_render_3d=?, thumb_path=?, preview_glb_path=?, extra_meta_json=?,
+                        indexed_at=?, is_missing=0, is_offline=0
+                    WHERE id=?
+                    """,
+                    (
+                        new_record["path"], new_record["drive"], new_record.get("storage_tier", "local"),
+                        new_record["filename"], new_record["ext"], new_record["family"],
+                        int(new_record["size_bytes"]), int(new_record["mtime_ns"]),
+                        new_record.get("content_hash"), geo_hash,
+                        int(new_record["vertex_count"]), int(new_record["face_count"]), int(new_record["body_count"]),
+                        int(new_record["is_watertight"]), int(new_record["is_point_cloud"]),
+                        dx, dy, dz,
+                        dim_min, dim_mid, dim_max,
+                        vol, area,
+                        int(new_record["can_render_3d"]), new_record["thumb_path"], new_record["preview_glb_path"],
+                        json.dumps(merged_meta, ensure_ascii=False), now, int(model_id),
+                    ),
+                )
+                self._sync_fts_row_unlocked(int(model_id))
+                self._conn.execute("RELEASE SAVEPOINT pv_draco_replace")
+                self._conn.commit()
+                self._invalidate_caches()
+            except BaseException:
+                self._conn.execute("ROLLBACK TO SAVEPOINT pv_draco_replace")
+                self._conn.execute("RELEASE SAVEPOINT pv_draco_replace")
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+        try:
+            hydrated = self.get_model(int(model_id))
+            return hydrated if hydrated is not None else {"id": int(model_id), "path": new_record["path"]}
+        except Exception:
+            return {"id": int(model_id), "path": new_record["path"]}
 
     def patch_model_extra_meta(self, model_id: int, patch: dict[str, Any]) -> None:
         with self._lock:
@@ -1120,9 +1489,9 @@ class LibraryDatabase:
                   )
                 """
             )
+            self._conn.commit()
             if cur1.rowcount > 0 or cur2.rowcount > 0:
                 self._invalidate_caches()
-                self._conn.commit()
             row = self._conn.execute(
                 "SELECT COUNT(*) AS c FROM models WHERE is_missing = 0 AND duplicate_group IS NOT NULL"
             ).fetchone()
@@ -1205,8 +1574,17 @@ class LibraryDatabase:
             where.append("UPPER(m.drive) = UPPER(?)")
             params.append(filters["drive"])
         if filters.get("folder_prefix"):
-            where.append("LOWER(m.path) LIKE ?")
-            params.append(f"{str(filters['folder_prefix']).lower()}%")
+            raw_fp = str(filters["folder_prefix"]).strip()
+            low_fp = raw_fp.lower()
+            esc_fp = _escape_sql_like(low_fp)
+            if low_fp.endswith(("\\", "/")):
+                where.append("py_lower(m.path) LIKE ? ESCAPE '\\'")
+                params.append(f"{esc_fp}%")
+            else:
+                where.append(
+                    "(py_lower(m.path) = ? OR py_lower(m.path) LIKE ? ESCAPE '\\' OR py_lower(m.path) LIKE ? ESCAPE '\\')"
+                )
+                params.extend([low_fp, f"{esc_fp}\\\\%", f"{esc_fp}/%"])
         if filters.get("ext"):
             ext_val = str(filters["ext"]).lower()
             if not ext_val.startswith("."):
@@ -1697,33 +2075,111 @@ class LibraryDatabase:
             "strategy": strategy,
         }
 
-    def quarantine_models(self, model_ids: list[int], quarantine_dir: Path) -> dict[str, Any]:
+    def quarantine_models(
+        self,
+        model_ids: list[int],
+        quarantine_dir: Path,
+        *,
+        verify_duplicates: bool = False,
+    ) -> dict[str, Any]:
         """Safely move selected redundant copies to quarantine folder and hide from active index."""
         qdir = Path(quarantine_dir)
         qdir.mkdir(parents=True, exist_ok=True)
         moved = 0
         items: list[dict[str, str]] = []
-        for mid in model_ids:
-            m = self.get_model(int(mid))
-            if not m:
-                continue
-            src = Path(m["path"])
-            if not src.is_file():
-                continue
-            dest = qdir / f"{m['id']}_{src.name}"
-            shutil.move(str(src), str(dest))
-            with self._lock:
-                meta = dict(m.get("extra_meta", {}))
-                meta["quarantined_to"] = str(dest)
-                self._conn.execute(
-                    "UPDATE models SET is_missing = 1, duplicate_group = NULL, extra_meta_json = ? WHERE id = ?",
-                    (json.dumps(meta, ensure_ascii=False), int(mid)),
-                )
-                self._sync_fts_row_unlocked(int(mid))
-                self._invalidate_caches()
-                self._conn.commit()
-            moved += 1
-            items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
+        with self._quarantine_lock:
+            for mid in model_ids:
+                m = self.get_model(int(mid))
+                if not m:
+                    continue
+                src = Path(m["path"])
+                if not src.is_file():
+                    continue
+
+                if verify_duplicates:
+                    try:
+                        st_now = src.stat()
+                    except OSError:
+                        continue
+                    if int(st_now.st_size) != int(m.get("size_bytes") or 0):
+                        continue
+                    expected_hash = str(m.get("content_hash") or "")
+                    dup_group = str(m.get("duplicate_group") or "")
+                    if not expected_hash or not dup_group:
+                        continue
+                    actual_hash = _compute_file_blake2b(src)
+                    if actual_hash != expected_hash:
+                        continue
+                    # Ensure at least one other live copy on disk still matches size & hash
+                    with self._lock:
+                        peers = self._conn.execute(
+                            "SELECT id, path, size_bytes FROM models "
+                            "WHERE is_missing = 0 AND duplicate_group = ? AND id != ?",
+                            (dup_group, int(mid)),
+                        ).fetchall()
+                    keeper_verified = False
+                    for peer in peers:
+                        p_str = str(peer["path"] or "")
+                        if "::" in p_str:
+                            continue
+                        peer_p = Path(p_str)
+                        try:
+                            if not peer_p.is_file():
+                                continue
+                            if os.path.samefile(src, peer_p):
+                                continue
+                            if int(peer_p.stat().st_size) != int(st_now.st_size):
+                                continue
+                        except OSError:
+                            continue
+                        if _compute_file_blake2b(peer_p) == expected_hash:
+                            keeper_verified = True
+                            break
+                    if not keeper_verified:
+                        continue
+
+                idx = 0
+                while True:
+                    dest = qdir / (f"{m['id']}_{src.name}" if idx == 0 else f"{m['id']}_{src.stem}_{idx}{src.suffix}")
+                    try:
+                        fd = os.open(str(dest), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                        os.close(fd)
+                        break
+                    except FileExistsError:
+                        idx += 1
+
+                shutil.move(str(src), str(dest))
+                try:
+                    with self._lock:
+                        self._conn.execute("SAVEPOINT pv_quarantine_one")
+                        try:
+                            meta = dict(m.get("extra_meta", {}))
+                            meta["quarantined_to"] = str(dest)
+                            meta.setdefault("quarantined_original_path", str(m["path"]))
+                            self._conn.execute(
+                                "UPDATE models SET is_missing = 1, duplicate_group = NULL, extra_meta_json = ? WHERE id = ?",
+                                (json.dumps(meta, ensure_ascii=False), int(mid)),
+                            )
+                            self._sync_fts_row_unlocked(int(mid))
+                            self._conn.execute("RELEASE SAVEPOINT pv_quarantine_one")
+                            self._conn.commit()
+                            self._invalidate_caches()
+                        except BaseException:
+                            self._conn.execute("ROLLBACK TO SAVEPOINT pv_quarantine_one")
+                            self._conn.execute("RELEASE SAVEPOINT pv_quarantine_one")
+                            if self._conn.in_transaction:
+                                self._conn.rollback()
+                            raise
+                except BaseException:
+                    # Compensate filesystem move if DB update failed
+                    try:
+                        if dest.is_file() and not src.exists():
+                            shutil.move(str(dest), str(src))
+                    except OSError:
+                        pass
+                    raise
+                moved += 1
+                items.append({"model_id": str(mid), "from": str(src), "to": str(dest)})
         self.recompute_duplicates()
         return {"quarantined": moved, "items": items}
 
@@ -1750,6 +2206,7 @@ class LibraryDatabase:
             q_to = str(meta.get("quarantined_to") or "")
             if not q_to:
                 continue
+            orig_path = str(meta.get("quarantined_original_path") or r["path"])
             try:
                 exists = Path(q_to).is_file()
             except OSError:
@@ -1757,7 +2214,7 @@ class LibraryDatabase:
             result.append({
                 "id": int(r["id"]),
                 "filename": str(r["filename"]),
-                "original_path": str(r["path"]),
+                "original_path": orig_path,
                 "quarantined_to": q_to,
                 "drive": str(r["drive"]),
                 "size_bytes": int(r["size_bytes"] or 0),
@@ -1785,7 +2242,8 @@ class LibraryDatabase:
             except OSError:
                 continue
 
-            target = Path(str(m["path"]))
+            orig_target_str = str(meta.get("quarantined_original_path") or m["path"])
+            target = Path(orig_target_str)
             target.parent.mkdir(parents=True, exist_ok=True)
             dest = target
             if dest.exists():
@@ -1797,6 +2255,7 @@ class LibraryDatabase:
 
             shutil.move(str(q_src), str(dest))
             meta.pop("quarantined_to", None)
+            meta.pop("quarantined_original_path", None)
             with self._lock:
                 self._conn.execute(
                     """
@@ -2140,8 +2599,8 @@ class LibraryDatabase:
     def reconcile_library_paths(self) -> dict[str, int]:
         """Reconcile active library models against disk & NAS/removable root reachability."""
         overrides = self.list_storage_overrides()
-        overrides_low = [
-            (str(ov.get("prefix") or "").strip(), str(ov.get("prefix") or "").strip().lower(), str(ov.get("tier") or "").lower())
+        overrides_clean = [
+            (str(ov.get("prefix") or "").strip(), str(ov.get("tier") or "").lower())
             for ov in overrides
             if str(ov.get("prefix") or "").strip()
         ]
@@ -2151,11 +2610,12 @@ class LibraryDatabase:
             ).fetchall()
 
         root_cache: dict[str, bool] = {}
-        file_exists_cache: dict[str, bool] = {}
-        dir_files_cache: dict[str, set[str] | None] = {}
+        file_status_cache: dict[str, str] = {}
+        # Value is (set[str], had_entry_error) on successful listing, "absent" if parent dir missing, or None on error
+        dir_files_cache: dict[str, tuple[set[str], bool] | str | None] = {}
 
         def _is_root_reachable(root_str: str) -> bool:
-            key = root_str.lower()
+            key = root_str.lower() if os.name == "nt" else root_str
             if key not in root_cache:
                 try:
                     root_cache[key] = Path(root_str).exists()
@@ -2163,48 +2623,73 @@ class LibraryDatabase:
                     root_cache[key] = False
             return root_cache[key]
 
-        def _check_file_exists(disk_str: str) -> bool:
+        def _stat_file_state(norm_disk: str) -> str:
+            try:
+                st = os.stat(norm_disk)
+                return "present" if stat.S_ISREG(st.st_mode) else "absent"
+            except (FileNotFoundError, NotADirectoryError):
+                return "absent"
+            except OSError:
+                return "unknown"
+
+        def _check_file_state(disk_str: str) -> str:
             norm_disk = os.path.normpath(disk_str)
-            disk_key = norm_disk.lower()
-            cached = file_exists_cache.get(disk_key)
+            disk_key = norm_disk.lower() if os.name == "nt" else norm_disk
+            cached = file_status_cache.get(disk_key)
             if cached is not None:
                 return cached
 
             parent_dir = os.path.dirname(norm_disk)
-            fname_low = os.path.basename(norm_disk).lower()
-            if not parent_dir or not fname_low:
-                try:
-                    ok = Path(norm_disk).is_file()
-                except OSError:
-                    ok = False
-                file_exists_cache[disk_key] = ok
-                return ok
+            fname = os.path.basename(norm_disk)
+            fname_key = fname.lower() if os.name == "nt" else fname
+            if not parent_dir or not fname_key:
+                state = _stat_file_state(norm_disk)
+                file_status_cache[disk_key] = state
+                return state
 
-            parent_key = parent_dir.lower()
+            parent_key = parent_dir.lower() if os.name == "nt" else parent_dir
             if parent_key not in dir_files_cache:
                 try:
                     names: set[str] = set()
+                    had_entry_err = False
                     with os.scandir(parent_dir) as it:
                         for entry in it:
                             try:
                                 if entry.is_file():
-                                    names.add(entry.name.lower())
+                                    names.add(entry.name.lower() if os.name == "nt" else entry.name)
                             except OSError:
+                                had_entry_err = True
                                 continue
-                    dir_files_cache[parent_key] = names
+                    dir_files_cache[parent_key] = (names, had_entry_err)
+                except (FileNotFoundError, NotADirectoryError):
+                    dir_files_cache[parent_key] = "absent"
                 except OSError:
                     dir_files_cache[parent_key] = None
 
             dir_files = dir_files_cache[parent_key]
-            ok = (dir_files is not None) and (fname_low in dir_files)
-            file_exists_cache[disk_key] = ok
-            return ok
+            if isinstance(dir_files, tuple):
+                names_set, had_err = dir_files
+                if fname_key in names_set:
+                    state = "present"
+                elif had_err:
+                    state = _stat_file_state(norm_disk)
+                else:
+                    state = "absent"
+            elif dir_files == "absent":
+                state = "absent"
+            else:
+                # Directory listing failed with permission/transient error: fall back to direct stat, preserve unknown
+                state = _stat_file_state(norm_disk)
+
+            file_status_cache[disk_key] = state
+            return state
 
         checked = 0
         online = 0
         offline = 0
         missing = 0
-        updates: list[tuple[int, int, int]] = []
+        unknown = 0
+        updates: list[tuple[int, int, int, str]] = []
 
         for r in rows:
             checked += 1
@@ -2217,9 +2702,8 @@ class LibraryDatabase:
 
             # Resolve effective storage root (honoring custom storage_locations prefixes first)
             root_str = ""
-            low_raw = raw_path.lower()
-            for pref, pref_low, ov_tier in overrides_low:
-                if low_raw.startswith(pref_low):
+            for pref, ov_tier in overrides_clean:
+                if _path_matches_prefix(raw_path, pref):
                     root_str = pref
                     if ov_tier:
                         tier = ov_tier
@@ -2237,30 +2721,37 @@ class LibraryDatabase:
                 offline += 1
                 new_offline, new_missing = 1, 0
             else:
-                if _check_file_exists(disk_str):
+                fstate = _check_file_state(disk_str)
+                if fstate == "present":
                     online += 1
                     new_offline, new_missing = 0, 0
+                elif fstate == "unknown":
+                    unknown += 1
+                    new_offline, new_missing = old_offline, 0
                 else:
                     missing += 1
                     new_offline, new_missing = 0, 1
 
             if new_offline != old_offline or new_missing != 0:
-                updates.append((new_offline, new_missing, mid))
+                updates.append((new_offline, new_missing, mid, raw_path))
 
         if updates:
+            transitioned_missing: list[int] = []
             with self._lock:
-                self._conn.executemany(
-                    "UPDATE models SET is_offline = ?, is_missing = ? WHERE id = ?",
-                    updates,
-                )
-                missing_ids = [mid for _off, is_miss, mid in updates if is_miss]
-                for i in range(0, len(missing_ids), 900):
-                    chunk = missing_ids[i : i + 900]
+                for new_off, new_miss, mid, expected_p in updates:
+                    cur = self._conn.execute(
+                        "UPDATE models SET is_offline = ?, is_missing = ? WHERE id = ? AND path = ?",
+                        (new_off, new_miss, mid, expected_p),
+                    )
+                    if new_miss and cur.rowcount > 0:
+                        transitioned_missing.append(mid)
+                for i in range(0, len(transitioned_missing), 900):
+                    chunk = transitioned_missing[i : i + 900]
                     ph = ",".join("?" for _ in chunk)
                     self._conn.execute(f"DELETE FROM models_fts WHERE rowid IN ({ph})", tuple(chunk))
                 self._invalidate_caches()
                 self._conn.commit()
-            if missing > 0:
+            if transitioned_missing:
                 self.recompute_duplicates()
 
         return {
@@ -2268,6 +2759,7 @@ class LibraryDatabase:
             "online": online,
             "offline": offline,
             "missing": missing,
+            "unknown": unknown,
         }
 
     def get_models_light_for_analytics(self, limit: int = 200_000) -> list[dict[str, Any]]:

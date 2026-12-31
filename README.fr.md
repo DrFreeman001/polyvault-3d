@@ -32,6 +32,12 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.6.0
+- **Refonte Artistique & UI Astra + Opus 5.6 (WCAG 2.2 AA 62/62)** : palette studio sombre affinée validant 62/62 contrôles de contraste WCAG 2.2 AA, hiérarchie visuelle des cartes plus nette, barre d'outils plus ergonomique et mise en page responsive sans troncature.
+- **Miniatures Studio RGBA Transparentes** : rendu des miniatures PNG/WebP sur fond alpha transparent afin que chaque pièce 3D s'intègre naturellement sur les cartes de la galerie.
+- **Studio 3D `Z-up → Y-up` Redressé & WebGL2 Zéro-Fuite** : redressement automatique des maillages CAO/STL `Z-up` en `Y-up` et libération déterministe des géométries/matériaux/textures WebGL2 pour éliminer toute fuite mémoire GPU lors des longues sessions.
+- **Durcissement LAN / DNS-Rebinding / RCE & Garde-fous Disque** : validation renforcée Host/Origin, protections anti-RCE, quarantaine de doublons protégée par `samefile`, garde-fous Draco sur lecteurs mappés, correctif `mesh_doctor` et budget anti-DoS OpenSCAD.
+
 ### Nouveautés v2.5.2
 - **Déduplication Turbo Phase 3 par CRC d'Archive & Streaming ZIP** : la lecture directe des `CRC-32` dans les archives `.7z` solides (`7z l -slt`) et `.zip` élimine instantanément les fausses collisions de taille STL binaire (`84 + 50×N` octets) sans aucune extraction, les vrais doublons `.zip` sont hachés en `BLAKE2b-256` en flux mémoire, et les archives `.7z`/`.rar` solides > 2 Go sont différées en toute sécurité sans déclencher d'extraction en arrière-plan.
 - **Bouton Déduplication Phase 3 Autonome en 1 Clic** : lancez uniquement la Phase 3 `BLAKE2b-256` (`dedup_only=True`) depuis la fenêtre de scan ou la vue Doublons avec progression en direct (`dedup_processed / dedup_total`, débit et ETA).

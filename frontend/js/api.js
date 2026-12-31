@@ -4,6 +4,10 @@ function getApiToken() {
   return document.querySelector('meta[name="polyvault-token"]')?.content || "";
 }
 
+export function isAbortError(err) {
+  return Boolean(err && (err.name === "AbortError" || err.code === 20));
+}
+
 async function requestJSON(url, options = {}) {
   const token = getApiToken();
   const headers = {
@@ -23,16 +27,23 @@ async function requestJSON(url, options = {}) {
     data = { raw: text };
   }
   if (!resp.ok) {
-    throw new Error(data.error || `Erreur HTTP ${resp.status}`);
+    const err = new Error(data.error || `HTTP ${resp.status}`);
+    err.status = resp.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
 
+function signalOpts(reqOpts) {
+  return reqOpts && reqOpts.signal ? { signal: reqOpts.signal } : {};
+}
+
 export const api = {
-  getDashboard: () => requestJSON("/api/dashboard"),
-  getDrives: () => requestJSON("/api/drives"),
-  getPrinters: () => requestJSON("/api/printers"),
-  getFormats: () => requestJSON("/api/formats"),
+  getDashboard: (reqOpts) => requestJSON("/api/dashboard", signalOpts(reqOpts)),
+  getDrives: (reqOpts) => requestJSON("/api/drives", signalOpts(reqOpts)),
+  getPrinters: (reqOpts) => requestJSON("/api/printers", signalOpts(reqOpts)),
+  getFormats: (reqOpts) => requestJSON("/api/formats", signalOpts(reqOpts)),
   setStorageTier: (payload) => requestJSON("/api/storage/tiers", { method: "POST", body: JSON.stringify(payload) }),
   getAiConfig: () => requestJSON("/api/ai/config"),
   saveAiConfig: (payload) => requestJSON("/api/ai/config", { method: "POST", body: JSON.stringify(payload) }),
@@ -52,12 +63,12 @@ export const api = {
       body: JSON.stringify({ model_ids: modelIds }),
     }),
 
-  getFolders: (drive = "", prefix = "") => {
+  getFolders: (drive = "", prefix = "", reqOpts) => {
     const qs = new URLSearchParams();
     if (drive) qs.set("drive", drive);
     if (prefix) qs.set("prefix", prefix);
     const q = qs.toString();
-    return requestJSON(q ? `/api/folders?${q}` : "/api/folders");
+    return requestJSON(q ? `/api/folders?${q}` : "/api/folders", signalOpts(reqOpts));
   },
 
   getSmartViews: () => requestJSON("/api/smart-views"),
@@ -79,16 +90,17 @@ export const api = {
       body: JSON.stringify({ app_id: appId, model_ids: modelIds }),
     }),
 
-  getParametricSource: (id) => requestJSON("/api/models/" + id + "/parametric-source"),
-  rebuildParametric: (id, parameters, confirmExecute = false, extra = {}) =>
+  getParametricSource: (id, reqOpts) => requestJSON("/api/models/" + id + "/parametric-source", signalOpts(reqOpts)),
+  rebuildParametric: (id, parameters, confirmExecute = false, extra = {}, reqOpts) =>
     requestJSON("/api/models/" + id + "/parametric", {
       method: "POST",
       body: JSON.stringify({ parameters, confirm_execute: Boolean(confirmExecute), ...extra }),
+      ...signalOpts(reqOpts),
     }),
   getConvertUrl: (id, target) =>
     "/api/models/" + id + "/convert?target=" + encodeURIComponent(target),
 
-  queryModels: (params = {}) => {
+  queryModels: (params = {}, reqOpts) => {
     const qs = new URLSearchParams();
     const allowedKeys = [
       "q",
@@ -117,9 +129,9 @@ export const api = {
         qs.set(k, v === true ? "true" : String(v));
       }
     }
-    return requestJSON(`/api/models?${qs.toString()}`);
+    return requestJSON(`/api/models?${qs.toString()}`, signalOpts(reqOpts));
   },
-  getModel: (id) => requestJSON(`/api/models/${id}`),
+  getModel: (id, reqOpts) => requestJSON(`/api/models/${id}`, signalOpts(reqOpts)),
   patchModel: (id, payload) => requestJSON(`/api/models/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   batchModels: (modelIds, action, payload) =>
     requestJSON("/api/models/batch", {
@@ -133,20 +145,21 @@ export const api = {
     }),
   revealModel: (id) => requestJSON(`/api/models/${id}/reveal`, { method: "POST", body: JSON.stringify({}) }),
 
-  getProjects: () => requestJSON("/api/projects"),
-  getDuplicates: (strategy = "nas_first") =>
-    requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}&include_near=1`),
+  getProjects: (reqOpts) => requestJSON("/api/projects", signalOpts(reqOpts)),
+  getDuplicates: (strategy = "nas_first", reqOpts) =>
+    requestJSON(`/api/duplicates?strategy=${encodeURIComponent(strategy)}&include_near=1`, signalOpts(reqOpts)),
   quarantineDuplicates: (modelIds) =>
     requestJSON("/api/duplicates/quarantine", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
-  getQuarantinedModels: () => requestJSON("/api/duplicates/quarantine"),
+  getQuarantinedModels: (reqOpts) => requestJSON("/api/duplicates/quarantine", signalOpts(reqOpts)),
   autoQuarantineDuplicates: (strategy = "nas_first") =>
     requestJSON("/api/duplicates/auto-quarantine", { method: "POST", body: JSON.stringify({ strategy }) }),
   restoreQuarantinedModels: (modelIds) =>
     requestJSON("/api/duplicates/restore", { method: "POST", body: JSON.stringify({ model_ids: modelIds }) }),
 
-  getModelCostEstimate: (id, { material = "PLA", infill_pct = 15 } = {}) =>
+  getModelCostEstimate: (id, { material = "PLA", infill_pct = 15 } = {}, reqOpts) =>
     requestJSON(
-      `/api/models/${id}/cost-estimate?material=${encodeURIComponent(material)}&infill_pct=${encodeURIComponent(infill_pct)}`
+      `/api/models/${id}/cost-estimate?material=${encodeURIComponent(material)}&infill_pct=${encodeURIComponent(infill_pct)}`,
+      signalOpts(reqOpts)
     ),
   exportVisualPack: (id, payload = {}) =>
     requestJSON(`/api/models/${id}/visual-pack`, { method: "POST", body: JSON.stringify(payload) }),
@@ -195,7 +208,7 @@ export const api = {
   setExplorerThumbs: (action) =>
     requestJSON("/api/integrations/explorer-thumbnails", { method: "POST", body: JSON.stringify({ action }) }),
 
-  getPrintAudit: (id) => requestJSON(`/api/models/${id}/print-audit`),
+  getPrintAudit: (id, reqOpts) => requestJSON(`/api/models/${id}/print-audit`, signalOpts(reqOpts)),
   repairModelMesh: (id, targetExt = ".stl") =>
     requestJSON(`/api/models/${id}/repair`, { method: "POST", body: JSON.stringify({ target_ext: targetExt }) }),
 

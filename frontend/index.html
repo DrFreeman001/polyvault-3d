@@ -16,45 +16,139 @@
   </script>
 </head>
 <body>
+  <svg id="pv3d-icon-sprite" aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden">
+    <defs>
+      <symbol id="icon-dashboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/>
+      </symbol>
+      <symbol id="icon-cube" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2.5 20.5 7.4v9.2L12 21.5 3.5 16.6V7.4L12 2.5Z"/><path d="M3.5 7.4 12 12.2l8.5-4.8"/><path d="M12 12.2v9.3"/>
+      </symbol>
+      <symbol id="icon-projects" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7a2 2 0 0 1 2-2h4.5l2 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+      </symbol>
+      <symbol id="icon-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 7a2 2 0 0 1 2-2h4.2l1.8 2H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+      </symbol>
+      <symbol id="icon-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2.5 15.1 8.8 22 9.8 17 14.6 18.2 21.5 12 18.2 5.8 21.5 7 14.6 2 9.8 8.9 8.8 12 2.5"/>
+      </symbol>
+      <symbol id="icon-star-filled" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 2.5 15.1 8.8 22 9.8 17 14.6 18.2 21.5 12 18.2 5.8 21.5 7 14.6 2 9.8 8.9 8.8 12 2.5"/>
+      </symbol>
+      <symbol id="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+      </symbol>
+      <symbol id="icon-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/>
+      </symbol>
+      <symbol id="icon-grid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="3" width="7" height="7" rx="1.2"/><rect x="14" y="3" width="7" height="7" rx="1.2"/><rect x="3" y="14" width="7" height="7" rx="1.2"/><rect x="14" y="14" width="7" height="7" rx="1.2"/>
+      </symbol>
+      <symbol id="icon-list" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>
+      </symbol>
+      <symbol id="icon-theme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16Z" fill="currentColor"/>
+      </symbol>
+      <symbol id="icon-command" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z"/>
+      </symbol>
+      <symbol id="icon-printer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6 9V3h12v6"/><rect x="6" y="14" width="12" height="7" rx="1"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/>
+      </symbol>
+      <symbol id="icon-compress" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>
+      </symbol>
+      <symbol id="icon-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 3v3M20.5 4.5h-3M5 17v3M6.5 18.5h-3"/>
+      </symbol>
+      <symbol id="icon-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/>
+      </symbol>
+      <symbol id="icon-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 6h16M4 12h16M4 18h16"/>
+      </symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M18 6 6 18M6 6l12 12"/>
+      </symbol>
+      <symbol id="icon-database" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>
+      </symbol>
+      <symbol id="icon-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/>
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/><path d="M21 3v5h-5"/>
+      </symbol>
+      <symbol id="icon-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3 4 6.5v5.3c0 4.6 3.4 8.7 8 9.7 4.6-1 8-5.1 8-9.7V6.5L12 3Z"/>
+      </symbol>
+      <symbol id="icon-cloud" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M17.5 19H7a4.5 4.5 0 0 1-.5-9A6 6 0 0 1 18 11a4 4 0 0 1-.5 8Z"/>
+      </symbol>
+      <symbol id="icon-usb" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3v14M8 7l4-4 4 4M7 11h2v3l3 2M17 10a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm0 3v1l-5 3"/><circle cx="12" cy="19" r="2"/>
+      </symbol>
+      <symbol id="icon-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>
+      </symbol>
+      <symbol id="icon-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+      </symbol>
+      <symbol id="icon-calendar" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18"/>
+      </symbol>
+      <symbol id="icon-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/>
+      </symbol>
+      <symbol id="icon-layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="12 3 21 8 12 13 3 8 12 3"/><polyline points="3 12.5 12 17.5 21 12.5"/><polyline points="3 17 12 22 21 17"/>
+      </symbol>
+    </defs>
+  </svg>
+
   <div id="app" class="app-shell">
     <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
 
-    <aside class="sidebar" data-zone="sidebar" aria-label="Navigation">
+    <aside class="sidebar" data-zone="sidebar" data-i18n-aria-label="aria_nav_sidebar" aria-label="Navigation">
       <div class="brand-header">
         <div class="brand-logo" aria-hidden="true">
           <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
-            <polygon points="16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5" stroke="#38bdf8" stroke-width="2.2" fill="rgba(56,189,248,0.14)"/>
-            <polyline points="3,9.5 16,17 29,9.5" stroke="#38bdf8" stroke-width="1.8"/>
-            <line x1="16" y1="17" x2="16" y2="30" stroke="#6366f1" stroke-width="2"/>
+            <polygon points="16,2 29,9.5 29,22.5 16,30 3,22.5 3,9.5" stroke="var(--accent)" stroke-width="2.2" fill="var(--accent-glow)"/>
+            <polyline points="3,9.5 16,17 29,9.5" stroke="var(--accent)" stroke-width="1.8"/>
+            <line x1="16" y1="17" x2="16" y2="30" stroke="var(--accent-2)" stroke-width="2"/>
           </svg>
         </div>
         <div class="brand-text">
           <span class="brand-title">PolyVault 3D</span>
           <span class="brand-sub" data-i18n="brand_sub">Bibliothèque Studio</span>
         </div>
-        <button id="btn-close-sidebar" class="icon-btn mobile-only" aria-label="Fermer le menu">✕</button>
+        <button id="btn-close-sidebar" type="button" class="icon-btn mobile-only" data-i18n-aria-label="aria_close_sidebar" aria-label="Fermer le menu">
+          <svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg>
+        </button>
       </div>
 
       <nav class="sidebar-scroll">
         <div class="nav-section">
           <div class="nav-label" data-i18n="nav_main">Vues principales</div>
-          <button class="nav-item active" data-view="dashboard" role="tab">
-            <span class="nav-icon">◈</span><span data-i18n="nav_dashboard">Tableau de bord</span>
+          <button type="button" class="nav-item active" data-view="dashboard" aria-current="page">
+            <span class="nav-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-dashboard"/></svg></span><span data-i18n="nav_dashboard">Tableau de bord</span>
           </button>
-          <button class="nav-item" data-view="models" role="tab">
-            <span class="nav-icon">⬡</span><span data-i18n="nav_models">Tous les modèles</span>
+          <button type="button" class="nav-item" data-view="models">
+            <span class="nav-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-cube"/></svg></span><span data-i18n="nav_models">Tous les modèles</span>
             <span class="nav-count" id="count-all">0</span>
           </button>
-          <button class="nav-item" data-view="projects" role="tab">
-            <span class="nav-icon">◫</span><span data-i18n="nav_projects">Projets détectés</span>
+          <button type="button" class="nav-item" data-view="projects">
+            <span class="nav-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-projects"/></svg></span><span data-i18n="nav_projects">Projets détectés</span>
             <span class="nav-count" id="count-projects">0</span>
           </button>
-          <button class="nav-item" data-view="favorites" role="tab">
-            <span class="nav-icon">★</span><span data-i18n="nav_favorites">Favoris</span>
+          <button type="button" class="nav-item" data-view="favorites">
+            <span class="nav-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-star"/></svg></span><span data-i18n="nav_favorites">Favoris</span>
             <span class="nav-count" id="count-favorites">0</span>
           </button>
-          <button class="nav-item" data-view="duplicates" role="tab">
-            <span class="nav-icon">⧉</span><span data-i18n="nav_duplicates">Doublons</span>
+          <button type="button" class="nav-item" data-view="duplicates">
+            <span class="nav-icon"><svg class="ui-icon" aria-hidden="true"><use href="#icon-copy"/></svg></span><span data-i18n="nav_duplicates">Doublons</span>
             <span class="nav-count badge-warn" id="count-duplicates">0</span>
           </button>
         </div>
@@ -95,11 +189,11 @@
         <div class="nav-section v25-sys-panel">
           <div class="nav-label" data-i18n="v25_sys_maintenance">Système &amp; Maintenance</div>
           <div class="v25-sys-actions">
-            <button id="btn-sys-backup" class="mini-btn full-width" data-i18n="v25_backup_btn">💾 Sauvegarde SQLite (.db.gz)</button>
+            <button id="btn-sys-backup" type="button" class="mini-btn full-width sys-action-btn"><svg class="ui-icon" aria-hidden="true"><use href="#icon-database"/></svg><span data-i18n="v25_backup_btn">Sauvegarde SQLite (.db.gz)</span></button>
             <div id="sys-backup-status" class="v25-sys-meta" hidden></div>
-            <button id="btn-sys-purge-glb" class="mini-btn full-width" data-i18n="v252_sys_purge_glb_btn">🧹 Purger cache 3D (.glb)</button>
+            <button id="btn-sys-purge-glb" type="button" class="mini-btn full-width sys-action-btn"><svg class="ui-icon" aria-hidden="true"><use href="#icon-trash"/></svg><span data-i18n="v252_sys_purge_glb_btn">Purger cache 3D (.glb)</span></button>
             <div id="sys-cache-status" class="v25-sys-meta" hidden></div>
-            <button id="btn-sys-update-check" class="mini-btn full-width" data-i18n="v25_update_check_btn">🔄 Vérifier mises à jour (v2.5.2)</button>
+            <button id="btn-sys-update-check" type="button" class="mini-btn full-width sys-action-btn"><svg class="ui-icon" aria-hidden="true"><use href="#icon-refresh"/></svg><span data-i18n="v25_update_check_btn">Vérifier mises à jour (v2.6.0)</span></button>
             <div id="sys-update-badge" class="v25-update-badge" hidden></div>
           </div>
         </div>
@@ -108,52 +202,106 @@
 
     <div class="workspace">
       <header class="topbar" data-zone="topbar">
-        <div class="topbar-left">
-          <button id="btn-open-sidebar" class="icon-btn mobile-only" aria-label="Menu">☰</button>
-          <div class="search-box">
-            <span class="search-icon" aria-hidden="true">⌕</span>
-            <input id="search-input" type="search" data-i18n-placeholder="search_placeholder" placeholder="Rechercher un modèle, projet, format, tag... (Ctrl+K)" aria-label="Search 3D models" />
-            <button id="btn-clear-search" class="clear-btn" hidden aria-label="Clear search">✕</button>
+        <div class="topbar-row topbar-row-primary">
+          <div class="topbar-left">
+            <button id="btn-open-sidebar" type="button" class="icon-btn mobile-only" data-i18n-aria-label="aria_open_sidebar" aria-label="Menu">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-menu"/></svg>
+            </button>
+            <div class="search-box">
+              <span class="search-icon" aria-hidden="true"><svg class="ui-icon" aria-hidden="true"><use href="#icon-search"/></svg></span>
+              <input id="search-input" type="search" data-i18n-placeholder="search_placeholder" data-i18n-aria-label="aria_search_models" placeholder="Rechercher un modèle, projet, format, tag... (Ctrl+K)" aria-label="Search 3D models" />
+              <button id="btn-clear-search" type="button" class="clear-btn" hidden data-i18n-aria-label="aria_clear_search" aria-label="Clear search">
+                <svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="topbar-primary-actions">
+            <button id="btn-open-cmd" type="button" class="icon-btn" data-i18n-aria-label="aria_open_cmd" data-i18n-title="aria_open_cmd" aria-label="Command palette" title="Ctrl+P">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-command"/></svg>
+            </button>
+            <button id="btn-toggle-ui-theme" type="button" class="icon-btn" data-i18n-aria-label="aria_toggle_theme" data-i18n-title="aria_toggle_theme" aria-label="Theme">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-theme"/></svg>
+            </button>
+            <button id="btn-toggle-lang" type="button" class="icon-btn lang-btn" data-i18n-aria-label="aria_toggle_lang" aria-label="Switch language">EN</button>
+            <button id="btn-open-scan" type="button" class="btn-primary btn-with-icon">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-search"/></svg>
+              <span data-i18n="btn_scan_drives">Scanner les disques</span>
+            </button>
+            <span class="topbar-divider" aria-hidden="true"></span>
+            <button id="btn-quit-app" type="button" class="icon-btn btn-quit-subtle" data-i18n-aria-label="aria_quit_app" data-i18n-title="aria_quit_app" aria-label="Quit PolyVault 3D" title="Quitter PolyVault 3D">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-power"/></svg>
+            </button>
+            <details class="mobile-overflow-menu mobile-only">
+              <summary class="icon-btn mobile-overflow-trigger" data-i18n-aria-label="aria_more_actions" aria-label="More actions">⋯</summary>
+              <div class="mobile-overflow-panel" role="menu">
+                <button type="button" class="mobile-overflow-item" role="menuitem" data-proxy-click="#btn-open-cmd">
+                  <svg class="ui-icon" aria-hidden="true"><use href="#icon-command"/></svg>
+                  <span data-i18n="aria_open_cmd">Palette de commandes (Ctrl+P)</span>
+                </button>
+                <button type="button" class="mobile-overflow-item" role="menuitem" data-proxy-click="#btn-toggle-ui-theme">
+                  <svg class="ui-icon" aria-hidden="true"><use href="#icon-theme"/></svg>
+                  <span data-i18n="aria_toggle_theme">Basculer thème clair ou sombre</span>
+                </button>
+                <button type="button" class="mobile-overflow-item" role="menuitem" data-proxy-click="#btn-open-printers">
+                  <svg class="ui-icon" aria-hidden="true"><use href="#icon-printer"/></svg>
+                  <span data-i18n="aria_open_printers">Imprimantes réseau (Klipper / Moonraker)</span>
+                </button>
+                <button type="button" class="mobile-overflow-item" role="menuitem" data-proxy-click="#btn-open-draco">
+                  <svg class="ui-icon" aria-hidden="true"><use href="#icon-compress"/></svg>
+                  <span data-i18n="btn_open_draco">Draco</span>
+                </button>
+                <button type="button" class="mobile-overflow-item" role="menuitem" data-proxy-click="#btn-open-ai">
+                  <svg class="ui-icon" aria-hidden="true"><use href="#icon-sparkles"/></svg>
+                  <span data-i18n="btn_open_ai">IA Vision</span>
+                </button>
+              </div>
+            </details>
           </div>
         </div>
 
-        <div class="topbar-controls">
-          <select id="filter-format" class="select-ctrl" aria-label="Format">
-            <option value="" data-i18n="filter_all_formats">Tous les formats</option>
-          </select>
+        <div class="topbar-row topbar-row-secondary topbar-controls">
+          <div class="topbar-filter-group">
+            <select id="filter-format" class="select-ctrl" data-i18n-aria-label="aria_filter_format" aria-label="Format">
+              <option value="" data-i18n="filter_all_formats">Tous les formats</option>
+            </select>
 
-          <select id="filter-plate" class="select-ctrl" aria-label="Build plate">
-            <option value="" data-i18n="filter_plate_any">Tout plateau</option>
-            <option value="180x180x180" data-i18n="filter_plate_180">Plateau 180³ (Mini)</option>
-            <option value="220x220x250" data-i18n="filter_plate_220">Plateau 220×220×250</option>
-            <option value="256x256x256" data-i18n="filter_plate_256">Plateau 256³ (Bambu/Prusa)</option>
-            <option value="350x350x350" data-i18n="filter_plate_350">Plateau 350³ (Voron)</option>
-          </select>
+            <select id="filter-plate" class="select-ctrl" data-i18n-aria-label="aria_filter_plate" aria-label="Build plate">
+              <option value="" data-i18n="filter_plate_any">Tout plateau</option>
+              <option value="180x180x180" data-i18n="filter_plate_180">Plateau 180³ (Mini)</option>
+              <option value="220x220x250" data-i18n="filter_plate_220">Plateau 220×220×250</option>
+              <option value="256x256x256" data-i18n="filter_plate_256">Plateau 256³ (Bambu/Prusa)</option>
+              <option value="350x350x350" data-i18n="filter_plate_350">Plateau 350³ (Voron)</option>
+            </select>
 
-          <select id="sort-select" class="select-ctrl" aria-label="Sort">
-            <option value="recent" data-i18n="sort_recent">Récents</option>
-            <option value="name_asc" data-i18n="sort_name">Nom (A → Z)</option>
-            <option value="size_desc" data-i18n="sort_size">Taille (Décroissant)</option>
-            <option value="faces_desc" data-i18n="sort_faces">Polygones (Décroissant)</option>
-            <option value="volume_desc" data-i18n="sort_volume">Volume (Décroissant)</option>
-          </select>
-
-          <div class="zoom-ctrl">
-            <span aria-hidden="true">⊞</span>
-            <input id="card-size-slider" type="range" min="180" max="340" step="20" value="240" aria-label="Card size" />
+            <select id="sort-select" class="select-ctrl" data-i18n-aria-label="aria_sort_models" aria-label="Sort">
+              <option value="recent" data-i18n="sort_recent">Récents</option>
+              <option value="name_asc" data-i18n="sort_name">Nom (A → Z)</option>
+              <option value="size_desc" data-i18n="sort_size">Taille (Décroissant)</option>
+              <option value="faces_desc" data-i18n="sort_faces">Polygones (Décroissant)</option>
+              <option value="volume_desc" data-i18n="sort_volume">Volume (Décroissant)</option>
+            </select>
           </div>
 
-          <button id="btn-toggle-layout" class="icon-btn" aria-label="Grid or List">▤</button>
-          <button id="btn-toggle-ui-theme" class="icon-btn" aria-label="Theme">◐</button>
-          <button id="btn-toggle-lang" class="icon-btn lang-btn" aria-label="Switch language">EN</button>
-          <button id="btn-open-cmd" class="icon-btn" aria-label="Command palette" title="Ctrl+P">⌘</button>
-          <button id="btn-open-printers" class="icon-btn" aria-label="Network printers" title="Klipper / Moonraker">🖨️</button>
-          <button id="btn-open-draco" class="btn-secondary" data-i18n="btn_open_draco">🗜️ Draco</button>
-          <button id="btn-open-ai" class="btn-secondary" data-i18n="btn_open_ai">✨ IA Vision</button>
-          <button id="btn-open-scan" class="btn-primary">
-            <span data-i18n="btn_scan_drives">⌕ Scanner les disques</span>
-          </button>
-          <button id="btn-quit-app" class="icon-btn" aria-label="Quit PolyVault 3D" title="Quitter PolyVault 3D">⏻</button>
+          <div class="topbar-utility-group">
+            <div class="zoom-ctrl">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-grid"/></svg>
+              <input id="card-size-slider" type="range" min="180" max="340" step="20" value="240" data-i18n-aria-label="aria_card_size" aria-label="Card size" />
+            </div>
+
+            <button id="btn-toggle-layout" type="button" class="icon-btn" data-i18n-aria-label="aria_toggle_layout" data-i18n-title="aria_toggle_layout" aria-label="Grid or List">▤</button>
+            <button id="btn-open-printers" type="button" class="icon-btn" data-i18n-aria-label="aria_open_printers" data-i18n-title="aria_open_printers" aria-label="Network printers" title="Klipper / Moonraker">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-printer"/></svg>
+            </button>
+            <button id="btn-open-draco" type="button" class="btn-secondary btn-with-icon">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-compress"/></svg>
+              <span data-i18n="btn_open_draco">Draco</span>
+            </button>
+            <button id="btn-open-ai" type="button" class="btn-secondary btn-with-icon">
+              <svg class="ui-icon" aria-hidden="true"><use href="#icon-sparkles"/></svg>
+              <span data-i18n="btn_open_ai">IA Vision</span>
+            </button>
+          </div>
         </div>
       </header>
       <div id="live-scan-banner" class="live-scan-banner" hidden>
@@ -216,32 +364,36 @@
           <button id="btn-viewer-fav" class="icon-btn" aria-label="Favorite">☆</button>
           <button id="btn-viewer-capture" class="btn-secondary" data-i18n="viewer_capture">📷 Capturer la miniature</button>
           <button id="btn-viewer-reveal" class="btn-secondary" data-i18n="viewer_reveal">📂 Ouvrir dans l'Explorateur</button>
-          <button id="btn-viewer-close" class="icon-btn" aria-label="Close">✕</button>
+          <button id="btn-viewer-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
         </div>
       </div>
 
       <div class="viewer-body">
         <div class="viewer-stage">
-          <canvas id="studio-canvas" class="studio-canvas"></canvas>
+          <canvas id="studio-canvas" class="studio-canvas" role="img" data-i18n-aria-label="aria_studio_canvas" aria-label="Interactive 3D viewport"></canvas>
           <div id="viewer-loading" class="viewer-overlay-msg" hidden data-i18n="viewer_loading">Chargement de la géométrie 3D…</div>
           <div id="viewer-fallback" class="viewer-overlay-msg" hidden></div>
 
           <div id="viewer-hud-top" class="viewer-hud-top">
-            <div class="hud-group" role="group" aria-label="Camera views">
-              <button class="hud-btn" data-cam="iso" data-i18n="viewer_cam_iso">Iso</button>
-              <button class="hud-btn" data-cam="front" data-i18n="viewer_cam_front">Face</button>
-              <button class="hud-btn" data-cam="top" data-i18n="viewer_cam_top">Dessus</button>
-              <button class="hud-btn" data-cam="right" data-i18n="viewer_cam_right">Droite</button>
-              <button class="hud-btn" data-cam="fit" data-i18n="viewer_cam_fit">Recadrer</button>
+            <div class="hud-group" role="group" data-i18n-aria-label="aria_cam_views" aria-label="Camera views">
+              <button type="button" class="hud-btn" data-cam="iso" data-i18n="viewer_cam_iso">Iso</button>
+              <button type="button" class="hud-btn" data-cam="front" data-i18n="viewer_cam_front">Face</button>
+              <button type="button" class="hud-btn" data-cam="top" data-i18n="viewer_cam_top">Dessus</button>
+              <button type="button" class="hud-btn" data-cam="right" data-i18n="viewer_cam_right">Droite</button>
+              <button type="button" class="hud-btn" data-cam="fit" data-i18n="viewer_cam_fit">Recadrer</button>
             </div>
-            <div class="hud-group" role="group" aria-label="Display and printability">
-              <button id="btn-3d-wireframe" class="hud-btn" aria-pressed="false" data-i18n="viewer_wireframe">Filaire</button>
-              <button id="btn-3d-xray" class="hud-btn" aria-pressed="false" data-i18n="viewer_xray">Rayons X</button>
-              <button id="btn-3d-grid" class="hud-btn active" aria-pressed="true" data-i18n="viewer_grid">Grille &amp; Cotes</button>
-              <button id="btn-3d-turntable" class="hud-btn" aria-pressed="false" data-i18n="viewer_turntable">Rotation</button>
-              <button id="btn-3d-layflat" class="hud-btn" aria-pressed="false" data-i18n="viewer_layflat">⏓ Poser à plat</button>
-              <button id="btn-3d-measure" class="hud-btn" aria-pressed="false" data-i18n="viewer_measure">📏 Mesurer</button>
-              <select id="viewer-printer-bed" class="hud-select" aria-label="1:1 Printer Bed">
+            <div class="hud-group" role="group" data-i18n-aria-label="aria_render_modes" aria-label="Display modes">
+              <button type="button" id="btn-3d-wireframe" class="hud-btn" aria-pressed="false" data-i18n="viewer_wireframe">Filaire</button>
+              <button type="button" id="btn-3d-xray" class="hud-btn" aria-pressed="false" data-i18n="viewer_xray">Rayons X</button>
+              <button type="button" id="btn-3d-grid" class="hud-btn active" aria-pressed="true" data-i18n="viewer_grid">Grille &amp; Cotes</button>
+              <button type="button" id="btn-3d-turntable" class="hud-btn" aria-pressed="false" data-i18n="viewer_turntable">Rotation</button>
+            </div>
+            <div class="hud-group" role="group" data-i18n-aria-label="aria_studio_tools" aria-label="Tools">
+              <button type="button" id="btn-3d-layflat" class="hud-btn" aria-pressed="false" data-i18n="viewer_layflat">⏓ Poser à plat</button>
+              <button type="button" id="btn-3d-measure" class="hud-btn" aria-pressed="false" data-i18n="viewer_measure">📏 Mesurer</button>
+            </div>
+            <div class="hud-group" role="group" data-i18n-aria-label="aria_printer_bed" aria-label="1:1 Printer Bed">
+              <select id="viewer-printer-bed" class="hud-select" data-i18n-aria-label="aria_printer_bed" aria-label="1:1 Printer Bed">
                 <option value="" data-i18n="viewer_bed_off">Plateau 1:1 : Aucun</option>
               </select>
             </div>
@@ -254,7 +406,7 @@
           <div id="viewer-hud-bottom" class="viewer-hud-bottom">
             <div class="hud-group">
               <label for="viewer-material" class="hud-label" data-i18n="viewer_material">Matériau</label>
-              <select id="viewer-material" class="hud-select" aria-label="Material">
+              <select id="viewer-material" class="hud-select" data-i18n-aria-label="aria_material_select" aria-label="Material">
                 <option value="original" data-i18n="mat_original">Couleurs d'origine</option>
                 <option value="titanium" data-i18n="mat_titanium">Titane Studio</option>
                 <option value="ceramic" data-i18n="mat_ceramic">Céramique Blanche</option>
@@ -264,17 +416,17 @@
             </div>
             <div class="hud-group section-cut-group">
               <label for="section-axis" class="hud-label" data-i18n="viewer_section">Coupe</label>
-              <select id="section-axis" class="hud-select" aria-label="Section axis">
+              <select id="section-axis" class="hud-select" data-i18n-aria-label="aria_section_axis" aria-label="Section axis">
                 <option value="off" data-i18n="sec_off">Désactivée</option>
                 <option value="x" data-i18n="sec_x">Axe X</option>
                 <option value="y" data-i18n="sec_y">Axe Y</option>
                 <option value="z" data-i18n="sec_z">Axe Z</option>
               </select>
-              <input id="section-slider" type="range" min="-50" max="50" value="50" aria-label="Section position" disabled />
+              <input id="section-slider" type="range" min="-50" max="50" value="50" data-i18n-aria-label="aria_section_pos" aria-label="Section position" disabled />
             </div>
             <div class="hud-group explode-group">
               <label for="explode-slider" class="hud-label" data-i18n="viewer_explode">Éclater</label>
-              <input id="explode-slider" type="range" min="0" max="100" value="0" aria-label="Exploded view" />
+              <input id="explode-slider" type="range" min="0" max="100" value="0" data-i18n-aria-label="aria_explode_view" aria-label="Exploded view" />
             </div>
             <div id="viewer-dim-pill" class="dim-pill">—</div>
           </div>
@@ -291,67 +443,77 @@
             <div id="inspector-printers" class="tags-wrap"></div>
           </div>
 
-          <div id="inspector-bom-section" class="inspector-section">
-            <h3 data-i18n="v25_bom_title">Estimation Filament &amp; Coût BOM</h3>
-            <div class="v25-bom-controls">
-              <select id="insp-bom-material" class="input-ctrl" aria-label="Filament material">
-                <option value="PLA">PLA</option>
-                <option value="PETG">PETG</option>
-                <option value="ASA">ASA</option>
-                <option value="TPU">TPU</option>
-                <option value="ABS">ABS</option>
-              </select>
-              <input id="insp-bom-infill" type="number" min="0" max="100" step="5" value="15" class="input-ctrl" aria-label="Infill percent" title="Infill %" />
-              <span class="muted" style="font-size:11px;margin:0;">%</span>
-            </div>
-            <div id="inspector-bom-result" class="metrics-grid" style="margin-top:8px;"></div>
-            <div style="margin-top:8px;">
-              <button id="btn-insp-visual-pack" class="btn-secondary full-width" data-i18n="v25_visual_pack_btn">🎬 Exporter Pack Visuel &amp; Turntable 360°</button>
-              <div id="inspector-visual-pack-status" class="ai-summary-box" hidden style="margin-top:6px;"></div>
-            </div>
-          </div>
-
-          <div id="inspector-print-doctor-section" class="inspector-section">
-            <h3 data-i18n="doctor_title">Diagnostic Impression 3D &amp; Réparation</h3>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="btn-insp-print-audit" class="btn-secondary" data-i18n="doctor_audit_btn">🩺 Analyser le maillage</button>
-              <button id="btn-insp-mesh-repair" class="btn-secondary" data-i18n="doctor_repair_btn">🔧 Réparer en 1 clic</button>
-            </div>
-            <div id="inspector-print-audit-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
-          </div>
-
-          <div id="inspector-parts-section" class="inspector-section" hidden>
-            <h3 data-i18n="insp_parts_title">Pièces de l'assemblage</h3>
-            <div id="inspector-parts-list" class="parts-list"></div>
-          </div>
-
-          <div id="inspector-parametric-section" class="inspector-section" hidden>
-            <h3 data-i18n="insp_parametric_title">CAO Paramétrique</h3>
-            <div id="inspector-parametric-inputs" class="parametric-inputs-grid"></div>
-            <button id="btn-insp-rebuild-param" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_rebuild_param">⚡ Régénérer 3D</button>
-            <button id="btn-toggle-param-editor" class="btn-secondary full-width" style="margin-top:6px;" data-i18n="param_editor_toggle">&lt;/&gt; Éditeur de code en direct</button>
-            <div id="parametric-editor-wrap" class="param-editor-wrap" hidden>
-              <div class="param-editor-head">
-                <span id="param-editor-lang" class="badge-pill">.pycad</span>
-                <span id="param-editor-dirty" class="param-dirty-badge" hidden data-i18n="param_editor_dirty">● Modifié</span>
+          <details id="inspector-bom-section" class="inspector-section inspector-details" data-inspector-key="bom" open>
+            <summary><span data-i18n="v25_bom_title">Estimation Filament &amp; Coût BOM</span></summary>
+            <div class="inspector-details-body">
+              <div class="v25-bom-controls">
+                <select id="insp-bom-material" class="input-ctrl" aria-label="Filament material">
+                  <option value="PLA">PLA</option>
+                  <option value="PETG">PETG</option>
+                  <option value="ASA">ASA</option>
+                  <option value="TPU">TPU</option>
+                  <option value="ABS">ABS</option>
+                </select>
+                <input id="insp-bom-infill" type="number" min="0" max="100" step="5" value="15" class="input-ctrl" aria-label="Infill percent" title="Infill %" />
+                <span class="muted" style="font-size:11px;margin:0;">%</span>
               </div>
-              <textarea id="parametric-code-editor" class="input-ctrl code-editor-area" rows="12" spellcheck="false" aria-label="Parametric script source code"></textarea>
-              <pre id="parametric-error-box" class="code-error-box" hidden></pre>
-              <div class="param-editor-actions">
-                <button id="btn-param-preview-code" class="btn-secondary" data-i18n="param_editor_preview">⚡ Aperçu 3D</button>
-                <button id="btn-param-save-code" class="btn-primary" data-i18n="param_editor_save">💾 Enregistrer</button>
+              <div id="inspector-bom-result" class="metrics-grid" style="margin-top:8px;"></div>
+              <div style="margin-top:8px;">
+                <button id="btn-insp-visual-pack" type="button" class="btn-secondary full-width" data-i18n="v25_visual_pack_btn">🎬 Exporter Pack Visuel &amp; Turntable 360°</button>
+                <div id="inspector-visual-pack-status" class="ai-summary-box" hidden style="margin-top:6px;"></div>
               </div>
             </div>
-          </div>
+          </details>
 
-          <div id="inspector-3mf-section" class="inspector-section" hidden>
-            <h3 data-i18n="insp_3mf_title">Projet Slicer 3MF &amp; Filaments AMS</h3>
-            <div id="inspector-3mf-content" class="slicer-3mf-box"></div>
-          </div>
+          <details id="inspector-print-doctor-section" class="inspector-section inspector-details" data-inspector-key="doctor">
+            <summary><span data-i18n="doctor_title">Diagnostic Impression 3D &amp; Réparation</span></summary>
+            <div class="inspector-details-body">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button id="btn-insp-print-audit" type="button" class="btn-secondary" data-i18n="doctor_audit_btn">🩺 Analyser le maillage</button>
+                <button id="btn-insp-mesh-repair" type="button" class="btn-secondary" data-i18n="doctor_repair_btn">🔧 Réparer en 1 clic</button>
+              </div>
+              <div id="inspector-print-audit-box" class="ai-summary-box" hidden style="margin-top:8px;"></div>
+            </div>
+          </details>
+
+          <details id="inspector-parts-section" class="inspector-section inspector-details" data-inspector-key="parts" hidden open>
+            <summary><span data-i18n="insp_parts_title">Pièces de l'assemblage</span></summary>
+            <div class="inspector-details-body">
+              <div id="inspector-parts-list" class="parts-list"></div>
+            </div>
+          </details>
+
+          <details id="inspector-parametric-section" class="inspector-section inspector-details" data-inspector-key="parametric" hidden open>
+            <summary><span data-i18n="insp_parametric_title">CAO Paramétrique</span></summary>
+            <div class="inspector-details-body">
+              <div id="inspector-parametric-inputs" class="parametric-inputs-grid"></div>
+              <button id="btn-insp-rebuild-param" type="button" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_rebuild_param">⚡ Régénérer 3D</button>
+              <button id="btn-toggle-param-editor" type="button" class="btn-secondary full-width" style="margin-top:6px;" data-i18n="param_editor_toggle">&lt;/&gt; Éditeur de code en direct</button>
+              <div id="parametric-editor-wrap" class="param-editor-wrap" hidden>
+                <div class="param-editor-head">
+                  <span id="param-editor-lang" class="badge-pill">.pycad</span>
+                  <span id="param-editor-dirty" class="param-dirty-badge" hidden data-i18n="param_editor_dirty">● Modifié</span>
+                </div>
+                <textarea id="parametric-code-editor" class="input-ctrl code-editor-area" rows="12" spellcheck="false" aria-label="Parametric script source code"></textarea>
+                <pre id="parametric-error-box" class="code-error-box" hidden></pre>
+                <div class="param-editor-actions">
+                  <button id="btn-param-preview-code" type="button" class="btn-secondary" data-i18n="param_editor_preview">⚡ Aperçu 3D</button>
+                  <button id="btn-param-save-code" type="button" class="btn-primary" data-i18n="param_editor_save">💾 Enregistrer</button>
+                </div>
+              </div>
+            </div>
+          </details>
+
+          <details id="inspector-3mf-section" class="inspector-section inspector-details" data-inspector-key="3mf" hidden open>
+            <summary><span data-i18n="insp_3mf_title">Projet Slicer 3MF &amp; Filaments AMS</span></summary>
+            <div class="inspector-details-body">
+              <div id="inspector-3mf-content" class="slicer-3mf-box"></div>
+            </div>
+          </details>
 
           <div class="inspector-section">
             <h3 data-i18n="insp_org">Classement &amp; Organisation</h3>
-            <button id="btn-insp-ai" class="btn-secondary full-width" style="margin-bottom:8px;" data-i18n="btn_ai_classify_one">✨ Reconnaître la forme (IA)</button>
+            <button id="btn-insp-ai" type="button" class="btn-secondary full-width" style="margin-bottom:8px;" data-i18n="btn_ai_classify_one">✨ Reconnaître la forme (IA)</button>
             <div id="inspector-ai-summary" class="ai-summary-box" hidden></div>
             <label class="field-label" for="insp-theme" data-i18n="insp_theme_label">Thème (verrouillé après modification)</label>
             <select id="insp-theme" class="input-ctrl full-width"></select>
@@ -362,7 +524,7 @@
             <label class="field-label" for="insp-notes" data-i18n="insp_notes_label">Notes personnelles</label>
             <textarea id="insp-notes" class="input-ctrl full-width" rows="2" data-i18n-placeholder="insp_notes_ph" placeholder="Paramètres d'impression, révision, tolérances..."></textarea>
 
-            <button id="btn-insp-save" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_save">Enregistrer les modifications</button>
+            <button id="btn-insp-save" type="button" class="btn-primary full-width" style="margin-top:8px;" data-i18n="insp_save">Enregistrer les modifications</button>
           </div>
 
           <div class="inspector-section">
@@ -370,14 +532,16 @@
             <div id="inspector-tags" class="tags-wrap"></div>
             <div class="inline-form">
               <input id="insp-new-tag" type="text" class="input-ctrl" data-i18n-placeholder="insp_new_tag_ph" placeholder="Ajouter un tag..." aria-label="New tag" />
-              <button id="btn-insp-add-tag" class="btn-secondary" data-i18n="insp_add_tag">Ajouter</button>
+              <button id="btn-insp-add-tag" type="button" class="btn-secondary" data-i18n="insp_add_tag">Ajouter</button>
             </div>
           </div>
 
-          <div class="inspector-section">
-            <h3 data-i18n="insp_location">Emplacement &amp; Détails</h3>
-            <div id="inspector-extra" class="extra-meta-list"></div>
-          </div>
+          <details class="inspector-section inspector-details" data-inspector-key="location">
+            <summary><span data-i18n="insp_location">Emplacement &amp; Détails</span></summary>
+            <div class="inspector-details-body">
+              <div id="inspector-extra" class="extra-meta-list"></div>
+            </div>
+          </details>
         </aside>
       </div>
     </div>
@@ -396,7 +560,7 @@
             <span data-i18n="compare_sync_cams">🔗 Caméras liées</span>
           </label>
           <button id="btn-compare-ghost" class="btn-secondary" aria-pressed="false" data-i18n="compare_ghost_btn">👻 Superposer A/B</button>
-          <button id="btn-compare-close" class="icon-btn" aria-label="Close compare">✕</button>
+          <button id="btn-compare-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close compare"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
         </div>
       </div>
 
@@ -435,7 +599,7 @@
           <h2 data-i18n="scan_title">Scanner vos disques durs &amp; dossiers 3D</h2>
           <p class="muted" data-i18n="scan_sub">Détection automatique : Draco (.drc), STL, STEP, IGES, 3MF, GLB, OBJ, PLY, FBX, VOX, FreeCAD, Blender, G-Code…</p>
         </div>
-        <button id="btn-scan-close" class="icon-btn" aria-label="Close scan">✕</button>
+        <button id="btn-scan-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close scan"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
 
       <div class="dialog-body">
@@ -522,7 +686,7 @@
     <div class="dialog-card">
       <div class="dialog-header">
         <h2 data-i18n="rules_title">Règles de rangement automatique</h2>
-        <button id="btn-rules-close" class="icon-btn" aria-label="Close rules">✕</button>
+        <button id="btn-rules-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close rules"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <div class="rules-form">
@@ -551,7 +715,7 @@
           <h2 data-i18n="org_title">Ranger / Exporter une copie sécurisée</h2>
           <p class="muted" data-i18n="org_sub">Vos fichiers d'origine ne sont jamais déplacés ni modifiés. Copie organisée en Thème/Projet/Fichier.</p>
         </div>
-        <button id="btn-organize-close" class="icon-btn" aria-label="Close organizer">✕</button>
+        <button id="btn-organize-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close organizer"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <div class="draco-grid-2" style="margin-bottom:10px;">
@@ -592,7 +756,7 @@
     <div class="dialog-card dialog-sm">
       <div class="dialog-header">
         <h2 data-i18n="col_title">Nouvelle collection</h2>
-        <button id="btn-col-close" class="icon-btn" aria-label="Close">✕</button>
+        <button id="btn-col-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <label class="field-label" for="col-name-input" data-i18n="col_name_label">Nom de la collection</label>
@@ -611,7 +775,7 @@
     <div class="dialog-card dialog-sm">
       <div class="dialog-header">
         <h2 data-i18n="smart_view_modal_title">Épingler une vue intelligente</h2>
-        <button id="btn-smart-view-close" class="icon-btn" aria-label="Close">✕</button>
+        <button id="btn-smart-view-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <label class="field-label" for="smart-view-name-input" data-i18n="smart_view_name_label">Nom de la vue</label>
@@ -631,7 +795,7 @@
       <div class="cmd-palette-head">
         <span class="cmd-palette-icon" aria-hidden="true">⌘</span>
         <input id="cmd-palette-input" type="search" autocomplete="off" data-i18n-placeholder="cmd_palette_ph" placeholder="Tapez une commande, vue, plateau, action… (↑/↓/Entrée)" aria-label="Command palette search" />
-        <button id="btn-cmd-close" class="icon-btn" aria-label="Close palette">✕</button>
+        <button id="btn-cmd-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close palette"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
     </div>
@@ -645,7 +809,7 @@
           <h2 data-i18n="draco_modal_title">Studio de Compression Draco (.drc) — Moteur DracoConv</h2>
           <p class="muted" data-i18n="draco_modal_sub">Compression vérifiée bit-exacte ou par tolérance mm, topologie OrcaSlicer/Bambu préservée et comparaison 3D Avant/Après.</p>
         </div>
-        <button id="btn-draco-close" class="icon-btn" aria-label="Close Draco">✕</button>
+        <button id="btn-draco-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close Draco"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <div id="draco-cold-campaign-chip" class="v25-campaign-chip" style="margin-bottom:10px;" hidden></div>
@@ -736,7 +900,7 @@
           <h2 data-i18n="ai_modal_title">Reconnaissance de forme 3D par IA (Vision &amp; Géométrie)</h2>
           <p class="muted" data-i18n="ai_modal_sub">Connectez Google Gemini (offre gratuite AI Studio), OpenRouter (:free), Ollama local, OpenAI/ChatGPT ou Claude.</p>
         </div>
-        <button id="btn-ai-close" class="icon-btn" aria-label="Close AI">✕</button>
+        <button id="btn-ai-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close AI"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <div id="ai-ollama-status-bar" class="v25-ollama-bar">
@@ -805,7 +969,7 @@
           <h2 data-i18n="net_printers_title">Imprimantes Réseau — Pont Klipper / Moonraker</h2>
           <p class="muted" data-i18n="net_printers_sub">Connectez vos Voron 2.4 R2, RatRig V-Core 4.1 et machines Klipper pour superviser les températures et envoyer vos .gcode.</p>
         </div>
-        <button id="btn-printers-close" class="icon-btn" aria-label="Close printers">✕</button>
+        <button id="btn-printers-close" type="button" class="icon-btn" data-i18n-aria-label="aria_close_dialog" aria-label="Close printers"><svg class="ui-icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-body">
         <div id="net-printer-templates" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;"></div>

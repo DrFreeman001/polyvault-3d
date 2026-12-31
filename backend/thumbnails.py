@@ -22,6 +22,27 @@ FAMILY_BASE_RGB: dict[str, tuple[int, int, int]] = {
 }
 
 _BACKDROP_CACHE: dict[int, Image.Image] = {}
+_TRANSPARENT_BACKDROP_CACHE: dict[int, Image.Image] = {}
+
+
+def _get_transparent_backdrop(px: int) -> Image.Image:
+    """Return an RGBA transparent canvas with a soft dark radial contact shadow at the base."""
+    if px in _TRANSPARENT_BACKDROP_CACHE:
+        return _TRANSPARENT_BACKDROP_CACHE[px].copy()
+    yy, xx = np.mgrid[0:px, 0:px].astype(np.float32)
+    cx, cy = px * 0.5, px * 0.79
+    rx, ry = max(1.0, px * 0.29), max(1.0, px * 0.085)
+    d2 = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
+    falloff = np.clip(1.0 - d2, 0.0, 1.0)
+    alpha = (falloff * falloff * 96.0).astype(np.uint8)
+    rgba = np.zeros((px, px, 4), dtype=np.uint8)
+    rgba[:, :, 0] = 8
+    rgba[:, :, 1] = 12
+    rgba[:, :, 2] = 22
+    rgba[:, :, 3] = alpha
+    bg = Image.fromarray(rgba, mode="RGBA")
+    _TRANSPARENT_BACKDROP_CACHE[px] = bg
+    return bg.copy()
 
 
 def _get_studio_backdrop(px: int) -> Image.Image:
@@ -175,10 +196,11 @@ def _render_triangles_view(
     pitch_deg: float = 26.0,
     *,
     ss_factor: float = 2.0,
+    transparent: bool = True,
 ) -> Image.Image:
     """Rasterize pre-extracted triangles from a given yaw/pitch onto a supersampled studio backdrop."""
     ss = max(size, int(round(size * ss_factor)))
-    bg = _get_studio_backdrop(ss)
+    bg = _get_transparent_backdrop(ss) if transparent else _get_studio_backdrop(ss)
     if len(faces) == 0:
         return bg.resize((size, size), Image.Resampling.BILINEAR)
 
@@ -241,8 +263,12 @@ def _render_triangles_view(
     coords_flat[:, 5] = v_ord[:, 2]
 
     draw_poly = ImageDraw.Draw(bg).polygon
-    for pts6, rgb in zip(coords_flat.tolist(), shaded[order].tolist(), strict=False):
-        draw_poly(pts6, fill=tuple(rgb))
+    if transparent:
+        for pts6, rgb in zip(coords_flat.tolist(), shaded[order].tolist(), strict=False):
+            draw_poly(pts6, fill=(rgb[0], rgb[1], rgb[2], 255))
+    else:
+        for pts6, rgb in zip(coords_flat.tolist(), shaded[order].tolist(), strict=False):
+            draw_poly(pts6, fill=tuple(rgb))
 
     return bg.resize((size, size), Image.Resampling.BILINEAR)
 
@@ -255,10 +281,11 @@ def _render_mesh_studio(
     *,
     max_tris: int = 24_000,
     ss_factor: float = 2.0,
+    transparent: bool = True,
 ) -> Image.Image:
     verts, faces, fcols = _prepare_scene_triangles(parsed, max_tris=max_tris)
     if len(faces) == 0:
-        return _render_vector_card(parsed, size)
+        return _render_vector_card(parsed, size, transparent=transparent)
     return _render_triangles_view(
         verts,
         faces,
@@ -268,6 +295,7 @@ def _render_mesh_studio(
         yaw_deg=yaw_deg,
         pitch_deg=pitch_deg,
         ss_factor=ss_factor,
+        transparent=transparent,
     )
 
 
@@ -276,12 +304,14 @@ def _render_point_cloud_studio(
     size: int,
     yaw_deg: float = 38.0,
     pitch_deg: float = 26.0,
+    *,
+    transparent: bool = True,
 ) -> Image.Image:
     ss = size * 2
-    bg = _get_studio_backdrop(ss)
+    bg = _get_transparent_backdrop(ss) if transparent else _get_studio_backdrop(ss)
     pc = parsed.point_cloud
     if pc is None or len(pc["positions"]) == 0:
-        return _render_vector_card(parsed, size)
+        return _render_vector_card(parsed, size, transparent=transparent)
 
     pts = np.asarray(pc["positions"], dtype=np.float32)
     cols = pc.get("colors")
@@ -305,25 +335,28 @@ def _render_point_cloud_studio(
     rad = max(2, ss // 260)
     for i in order:
         px_u, px_v = float(u[i]), float(v[i])
-        c = (int(cols[i, 0]), int(cols[i, 1]), int(cols[i, 2]))
+        if transparent:
+            c = (int(cols[i, 0]), int(cols[i, 1]), int(cols[i, 2]), 255)
+        else:
+            c = (int(cols[i, 0]), int(cols[i, 1]), int(cols[i, 2]))
         draw.ellipse((px_u - rad, px_v - rad, px_u + rad, px_v + rad), fill=c)
 
     return bg.resize((size, size), Image.Resampling.LANCZOS)
 
 
-def _render_embedded_composite(png_bytes: bytes, size: int) -> Image.Image | None:
+def _render_embedded_composite(png_bytes: bytes, size: int, *, transparent: bool = True) -> Image.Image | None:
     try:
         emb = Image.open(io.BytesIO(png_bytes)).convert("RGBA")
     except Exception:
         return None
-    bg = _get_studio_backdrop(size).convert("RGBA")
+    bg = _get_transparent_backdrop(size) if transparent else _get_studio_backdrop(size).convert("RGBA")
     pad = int(size * 0.12)
     max_side = size - pad * 2
     emb.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     ox = (size - emb.width) // 2
     oy = (size - emb.height) // 2
     bg.alpha_composite(emb, (ox, oy))
-    return bg.convert("RGB")
+    return bg if transparent else bg.convert("RGB")
 
 
 def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
@@ -333,8 +366,8 @@ def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     return (99, 102, 241)
 
 
-def _render_vector_card(parsed: ParsedModel, size: int) -> Image.Image:
-    bg = _get_studio_backdrop(size).convert("RGBA")
+def _render_vector_card(parsed: ParsedModel, size: int, *, transparent: bool = True) -> Image.Image:
+    bg = _get_transparent_backdrop(size) if transparent else _get_studio_backdrop(size).convert("RGBA")
     spec = get_format_spec(parsed.ext)
     accent = _hex_to_rgb(spec.badge_color if spec else "#38bdf8")
 
@@ -354,7 +387,7 @@ def _render_vector_card(parsed: ParsedModel, size: int) -> Image.Image:
     for k in range(6):
         ang = math.radians(60 * k - 30)
         pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
-    draw.polygon(pts, fill=(22, 29, 44, 190), outline=(*accent, 235), width=max(2, size // 140))
+    draw.polygon(pts, fill=(22, 29, 44, 215), outline=(*accent, 235), width=max(2, size // 140))
     for k in (1, 3, 5):
         draw.line([(cx, cy), pts[k]], fill=(*accent, 190), width=max(2, size // 170))
 
@@ -366,12 +399,16 @@ def _render_vector_card(parsed: ParsedModel, size: int) -> Image.Image:
         font_lg = ImageFont.load_default()
         font_sm = ImageFont.load_default()
 
+    if transparent:
+        pill = (int(size * 0.14), int(size * 0.70), int(size * 0.86), int(size * 0.92))
+        draw.rounded_rectangle(pill, radius=max(8, size // 32), fill=(15, 23, 42, 200))
+
     draw.text((cx, int(size * 0.77)), label, fill=(241, 245, 249, 255), anchor="mm", font=font_lg)
     sub = "Paramétrique" if parsed.ext == ".scad" else "Catalogue CAO Natif"
     if parsed.ext == ".scad" and parsed.extra_meta.get("parameters"):
         sub = f"{len(parsed.extra_meta['parameters'])} paramètres OpenSCAD"
     draw.text((cx, int(size * 0.86)), sub, fill=(148, 163, 184, 240), anchor="mm", font=font_sm)
-    return bg.convert("RGB")
+    return bg if transparent else bg.convert("RGB")
 
 
 def generate_model_thumbnail(
@@ -422,7 +459,7 @@ def generate_hover_sprite_webp(
     out_webp_path.parent.mkdir(parents=True, exist_ok=True)
     yaws = (38.0, 128.0, 218.0, 308.0)
     pitch_deg = 24.0
-    strip = Image.new("RGB", (tile_size * len(yaws), tile_size), (10, 13, 20))
+    strip = Image.new("RGBA", (tile_size * len(yaws), tile_size), (0, 0, 0, 0))
 
     verts, faces, fcols = _prepare_scene_triangles(parsed)
     has_mesh = len(faces) > 0
@@ -431,9 +468,9 @@ def generate_hover_sprite_webp(
 
     if not has_mesh and not has_pc:
         if parsed.embedded_thumb_png:
-            fallback_tile = _render_embedded_composite(parsed.embedded_thumb_png, tile_size)
+            fallback_tile = _render_embedded_composite(parsed.embedded_thumb_png, tile_size, transparent=True)
         if fallback_tile is None:
-            fallback_tile = _render_vector_card(parsed, tile_size)
+            fallback_tile = _render_vector_card(parsed, tile_size, transparent=True)
 
     for idx, yaw in enumerate(yaws):
         if has_mesh:
@@ -445,12 +482,13 @@ def generate_hover_sprite_webp(
                 tile_size,
                 yaw_deg=yaw,
                 pitch_deg=pitch_deg,
+                transparent=True,
             )
         elif has_pc:
-            tile = _render_point_cloud_studio(parsed, tile_size, yaw_deg=yaw, pitch_deg=pitch_deg)
+            tile = _render_point_cloud_studio(parsed, tile_size, yaw_deg=yaw, pitch_deg=pitch_deg, transparent=True)
         else:
             tile = fallback_tile  # type: ignore[assignment]
-        strip.paste(tile, (idx * tile_size, 0))
+        strip.paste(tile, (idx * tile_size, 0), tile if tile.mode == "RGBA" else None)
 
     strip.save(out_webp_path, format="WEBP", quality=82, method=4)
     return out_webp_path
@@ -466,7 +504,7 @@ def render_multiview_sheet_png(parsed: ParsedModel, size: int = 512) -> bytes:
     verts, faces, fcols = _prepare_scene_triangles(parsed)
     has_mesh = len(faces) > 0
     has_pc = parsed.point_cloud is not None and len(parsed.point_cloud["positions"]) > 0
-    fallback_tile: Image.Image | None = None if (has_mesh or has_pc) else _render_vector_card(parsed, half)
+    fallback_tile: Image.Image | None = None if (has_mesh or has_pc) else _render_vector_card(parsed, half, transparent=False)
 
     for (yaw, pitch), (ox, oy) in zip(angles, positions):
         if has_mesh:
@@ -478,9 +516,10 @@ def render_multiview_sheet_png(parsed: ParsedModel, size: int = 512) -> bytes:
                 half,
                 yaw_deg=yaw,
                 pitch_deg=pitch,
+                transparent=False,
             )
         elif has_pc:
-            tile = _render_point_cloud_studio(parsed, half, yaw_deg=yaw, pitch_deg=pitch)
+            tile = _render_point_cloud_studio(parsed, half, yaw_deg=yaw, pitch_deg=pitch, transparent=False)
         else:
             tile = fallback_tile  # type: ignore[assignment]
         sheet.paste(tile, (ox, oy))

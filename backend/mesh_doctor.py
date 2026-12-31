@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,9 +25,20 @@ def _extract_trimesh(path_str: str) -> trimesh.Trimesh:
         if parsed.scene is None or len(parsed.scene.geometry) == 0:
             raise ValueError("Aucune géométrie maillée exploitable dans ce fichier")
         meshes: list[trimesh.Trimesh] = []
-        for geom in parsed.scene.geometry.values():
-            if isinstance(geom, trimesh.Trimesh) and len(geom.faces) > 0:
-                meshes.append(geom.copy())
+        nodes = list(parsed.scene.graph.nodes_geometry)
+        if nodes:
+            for node_name in nodes:
+                transform, geom_name = parsed.scene.graph[node_name]
+                geom = parsed.scene.geometry.get(geom_name)
+                if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0 and len(geom.faces) > 0:
+                    m_copy = geom.copy()
+                    if transform is not None and not np.allclose(transform, np.eye(4)):
+                        m_copy.apply_transform(transform)
+                    meshes.append(m_copy)
+        if not meshes:
+            for geom in parsed.scene.geometry.values():
+                if isinstance(geom, trimesh.Trimesh) and len(geom.vertices) > 0 and len(geom.faces) > 0:
+                    meshes.append(geom.copy())
         if not meshes:
             raise ValueError("Ce modèle ne contient pas de triangles (nuage de points ou métadonnées uniquement)")
         if len(meshes) == 1:
@@ -141,7 +153,14 @@ def audit_mesh_printability(path_str: str) -> dict[str, Any]:
     return _compute_mesh_metrics(mesh)
 
 
+def _cls_field(obj: Any, name: str, default: Any = "") -> Any:
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
 def _unique_repaired_path(source_path_str: str, target_ext: str) -> Path:
+    """Atomically reserve a unique sibling *_repaired path using O_CREAT | O_EXCL."""
     ext = target_ext.lower() if target_ext.startswith(".") else f".{target_ext.lower()}"
     if ext not in (".stl", ".3mf"):
         ext = ".stl"
@@ -154,12 +173,16 @@ def _unique_repaired_path(source_path_str: str, target_ext: str) -> Path:
         base_dir = p.parent
         stem = p.stem
 
-    cand = base_dir / f"{stem}_repaired{ext}"
-    idx = 1
-    while cand.exists():
-        cand = base_dir / f"{stem}_repaired_{idx}{ext}"
-        idx += 1
-    return cand
+    base_dir.mkdir(parents=True, exist_ok=True)
+    idx = 0
+    while True:
+        cand = base_dir / (f"{stem}_repaired{ext}" if idx == 0 else f"{stem}_repaired_{idx}{ext}")
+        try:
+            fd = os.open(str(cand), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.close(fd)
+            return cand
+        except FileExistsError:
+            idx += 1
 
 
 def repair_model_mesh(
@@ -234,13 +257,20 @@ def repair_model_mesh(
 
     after = _compute_mesh_metrics(repaired)
     out_path = _unique_repaired_path(src_path_str, target_ext)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     export_fmt = out_path.suffix.lstrip(".").lower()
-    raw_bytes = repaired.export(file_type=export_fmt)
-    if isinstance(raw_bytes, str):
-        out_path.write_text(raw_bytes, encoding="utf-8")
-    else:
-        out_path.write_bytes(bytes(raw_bytes))
+    try:
+        raw_bytes = repaired.export(file_type=export_fmt)
+        if isinstance(raw_bytes, str):
+            out_path.write_text(raw_bytes, encoding="utf-8")
+        else:
+            out_path.write_bytes(bytes(raw_bytes))
+    except BaseException:
+        try:
+            if out_path.is_file():
+                out_path.unlink()
+        except OSError:
+            pass
+        raise
 
     # Index the repaired model in SQLite, preserving theme/project/tags
     st = out_path.stat()
@@ -282,11 +312,11 @@ def repair_model_mesh(
         "can_render_3d": parsed_new.can_render_3d,
         "thumb_path": thumb_path_str,
         "preview_glb_path": "",
-        "theme": str(model_record.get("theme") or cls["theme"]),
-        "theme_color": str(model_record.get("theme_color") or cls.get("theme_color", "#6366f1")),
+        "theme": str(model_record.get("theme") or _cls_field(cls, "theme", "À classer / Divers")),
+        "theme_color": str(model_record.get("theme_color") or _cls_field(cls, "theme_color", "#6366f1")),
         "theme_confidence": 1.0,
-        "project_name": str(model_record.get("project_name") or cls["project_name"]),
-        "project_root": str(model_record.get("project_root") or out_path.parent),
+        "project_name": str(model_record.get("project_name") or _cls_field(cls, "project_name", "Fichiers indépendants")),
+        "project_root": str(model_record.get("project_root") or _cls_field(cls, "project_root", str(out_path.parent))),
         "storage_tier": storage["tier"],
         "storage_protocol": storage["protocol"],
         "is_cloud_placeholder": False,
@@ -296,7 +326,7 @@ def repair_model_mesh(
             "print_audit": after,
         },
     }
-    raw_tags = model_record.get("tags") or cls.get("tags", [])
+    raw_tags = model_record.get("tags") or _cls_field(cls, "auto_tags", None) or _cls_field(cls, "tags", [])
     clean_tags = [str(t["name"]) if isinstance(t, dict) else str(t) for t in raw_tags if t]
     new_id = db.upsert_model(record, auto_tags=clean_tags)
     new_model = db.get_model(new_id)

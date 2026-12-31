@@ -11,15 +11,20 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import trimesh
 
 MAX_EXTRACTED_PARAMS = 30
 MAX_LOOP_ITERATIONS = 5000
+MAX_SCAD_OPS = 25_000
+DEFAULT_SCAD_TIMEOUT_SEC = 8.0
 MAX_PARAMETRIC_SOURCE_BYTES = 256 * 1024
+_VALID_OPENSCAD_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class ScadCompileError(ValueError):
@@ -869,12 +874,27 @@ class _RangeValue:
 
 
 @dataclass
+class _ScadBudget:
+    ops: int = 0
+    max_ops: int = MAX_SCAD_OPS
+    deadline: float = 0.0
+
+    def tick(self, cost: int = 1) -> None:
+        self.ops += cost
+        if self.ops > self.max_ops:
+            raise ScadCompileError(f"OpenSCAD evaluation exceeded global operation cap ({self.max_ops} ops)")
+        if self.deadline > 0.0 and (self.ops & 63) == 0 and time.monotonic() > self.deadline:
+            raise ScadCompileError("OpenSCAD evaluation timed out")
+
+
+@dataclass
 class _ScadEvalContext:
     vars: dict[str, Any]
     funcs: dict[str, tuple[_FunctionDefStmt, _ScadEvalContext]]
     modules: dict[str, tuple[_ModuleDefStmt, _ScadEvalContext]]
     children_nodes: list[Any] | None = None
     children_ctx: _ScadEvalContext | None = None
+    budget: _ScadBudget = field(default_factory=_ScadBudget)
 
     def child_scope(self) -> _ScadEvalContext:
         return _ScadEvalContext(
@@ -883,6 +903,7 @@ class _ScadEvalContext:
             modules=dict(self.modules),
             children_nodes=self.children_nodes,
             children_ctx=self.children_ctx,
+            budget=self.budget,
         )
 
 
@@ -1008,6 +1029,7 @@ def _eval_list_comp(
     ctx: _ScadEvalContext,
     acc: list[Any],
 ) -> None:
+    ctx.budget.tick()
     if b_idx >= len(bindings):
         if cond is None or _is_truthy(_eval_expr(cond, ctx)):
             acc.append(_eval_expr(body, ctx))
@@ -1015,6 +1037,7 @@ def _eval_list_comp(
     var_name, dom_expr = bindings[b_idx]
     items = _iter_loop_domain(_eval_expr(dom_expr, ctx))
     for val in items:
+        ctx.budget.tick()
         if len(acc) >= MAX_LOOP_ITERATIONS:
             raise ScadCompileError(f"List comprehension exceeded {MAX_LOOP_ITERATIONS} items")
         sub = ctx.child_scope()
@@ -1023,6 +1046,7 @@ def _eval_list_comp(
 
 
 def _eval_expr(node: Any, ctx: _ScadEvalContext) -> Any:
+    ctx.budget.tick()
     if isinstance(node, _LiteralExpr):
         return node.value
     if isinstance(node, _VarExpr):
@@ -1552,6 +1576,7 @@ def _eval_for_bindings(
     ctx: _ScadEvalContext,
     shapes_out: list[Any],
 ) -> None:
+    ctx.budget.tick()
     if b_idx >= len(bindings):
         s = _eval_stmt(body, ctx.child_scope(), top_overrides=None)
         if s is not None and not s.IsNull():
@@ -1560,6 +1585,7 @@ def _eval_for_bindings(
     var_name, dom_expr = bindings[b_idx]
     items = _iter_loop_domain(_eval_expr(dom_expr, ctx))
     for val in items:
+        ctx.budget.tick()
         if len(shapes_out) >= MAX_LOOP_ITERATIONS:
             raise ScadCompileError(f"for-loop geometry count exceeded {MAX_LOOP_ITERATIONS}")
         sub = ctx.child_scope()
@@ -1572,6 +1598,7 @@ def _eval_stmt(
     ctx: _ScadEvalContext,
     top_overrides: dict[str, Any] | None = None,
 ) -> Any | None:
+    ctx.budget.tick()
     if isinstance(stmt, (_EmptyStmt, _DisabledStmt)):
         return None
 
@@ -1714,10 +1741,22 @@ def _eval_stmt(
     raise ScadCompileError(f"Unsupported statement AST node: {type(stmt).__name__}")
 
 
-def compile_scad_to_ocp_shape(code: str, overrides: dict[str, Any] | None = None) -> Any:
+def compile_scad_to_ocp_shape(
+    code: str,
+    overrides: dict[str, Any] | None = None,
+    *,
+    max_ops: int = MAX_SCAD_OPS,
+    timeout_sec: float = DEFAULT_SCAD_TIMEOUT_SEC,
+) -> Any:
     """Compile parametric OpenSCAD CSG source directly into an OpenCASCADE TopoDS_Shape."""
     stmts = _ScadParser(_tokenize_scad(code)).parse_program()
-    ctx = _ScadEvalContext(vars={}, funcs={}, modules={})
+    deadline = time.monotonic() + max(0.05, float(timeout_sec)) if timeout_sec > 0 else 0.0
+    ctx = _ScadEvalContext(
+        vars={},
+        funcs={},
+        modules={},
+        budget=_ScadBudget(max_ops=max(1, int(max_ops)), deadline=deadline),
+    )
     if overrides:
         for k, v in overrides.items():
             if v is not None:
@@ -1862,6 +1901,9 @@ def _find_openscad_binary() -> str | None:
 
 
 def _format_openscad_cli_override(name: str, val: Any) -> str:
+    clean_name = str(name)
+    if not _VALID_OPENSCAD_VAR_RE.fullmatch(clean_name):
+        raise ValueError(f"Invalid OpenSCAD variable name: {name!r}")
     if isinstance(val, bool):
         lit = "true" if val else "false"
     elif isinstance(val, (int, float)):
@@ -1870,7 +1912,26 @@ def _format_openscad_cli_override(name: str, val: Any) -> str:
         lit = json.dumps(val)
     else:
         lit = json.dumps(val)
-    return f"{name}={lit}"
+    return f"{clean_name}={lit}"
+
+
+def _find_python_for_pycad() -> str | None:
+    """Return a Python interpreter suitable for running .pycad subprocesses, handling frozen builds."""
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    candidates: list[str] = []
+    env_py = os.environ.get("POLYVAULT_PYTHON", "").strip()
+    if env_py:
+        candidates.append(env_py)
+    for name in ("python", "python3", "py"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    self_exe = os.path.normcase(os.path.abspath(sys.executable)) if sys.executable else ""
+    for cand in candidates:
+        if os.path.isfile(cand) and os.path.normcase(os.path.abspath(cand)) != self_exe:
+            return cand
+    return None
 
 
 def _evaluate_scad_via_cli(
@@ -1888,6 +1949,18 @@ def _evaluate_scad_via_cli(
             for k, raw in overrides.items():
                 if raw is None:
                     continue
+                if not _VALID_OPENSCAD_VAR_RE.fullmatch(str(k)):
+                    return {
+                        "ok": False,
+                        "shape": None,
+                        "scene": None,
+                        "volume_cm3": 0.0,
+                        "area_cm2": 0.0,
+                        "cad_meta": {},
+                        "parameters": effective_params,
+                        "engine": "openscad_cli",
+                        "error": f"Invalid OpenSCAD override variable name: {k!r}",
+                    }
                 val = param_map.get(k, raw)
                 cmd.extend(["-D", _format_openscad_cli_override(k, val)])
         cmd.append(str(path))
@@ -1921,9 +1994,25 @@ def _evaluate_scad_via_cli(
 
         loaded = trimesh.load(str(out_stl), force="scene")
         scene = loaded if isinstance(loaded, trimesh.Scene) else trimesh.Scene(loaded)
-        meshes = [g for g in scene.geometry.values() if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0]
-        vol_mm3 = sum(abs(float(m.volume)) for m in meshes if m.is_watertight)
-        area_mm2 = sum(float(m.area) for m in meshes)
+        meshes = [
+            g for g in scene.geometry.values()
+            if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0 and len(g.faces) > 0
+            and np.all(np.isfinite(g.vertices))
+        ]
+        if not meshes:
+            return {
+                "ok": False,
+                "shape": None,
+                "scene": None,
+                "volume_cm3": 0.0,
+                "area_cm2": 0.0,
+                "cad_meta": {},
+                "parameters": effective_params,
+                "engine": "openscad_cli",
+                "error": "OpenSCAD produced an empty or invalid mesh",
+            }
+        vol_mm3 = sum(abs(float(m.volume)) for m in meshes if m.is_watertight and np.isfinite(m.volume))
+        area_mm2 = sum(float(m.area) for m in meshes if np.isfinite(m.area))
         return {
             "ok": True,
             "shape": None,
@@ -2053,6 +2142,20 @@ def evaluate_parametric_file(
                 "error": "Explicit execution confirmation required",
             }
 
+        python_exe = _find_python_for_pycad()
+        if not python_exe:
+            return {
+                "ok": False,
+                "shape": None,
+                "scene": None,
+                "volume_cm3": 0.0,
+                "area_cm2": 0.0,
+                "cad_meta": {},
+                "parameters": effective_params,
+                "engine": "ocp_python",
+                "error": "No system Python interpreter found for frozen build; install Python or set POLYVAULT_PYTHON to run .pycad scripts.",
+            }
+
         with tempfile.TemporaryDirectory() as tmpd:
             tmp_brep = Path(tmpd) / "result.brep"
             run_script = file_path
@@ -2060,7 +2163,7 @@ def evaluate_parametric_file(
                 run_script = Path(tmpd) / file_path.name
                 run_script.write_text(code, encoding="utf-8")
             cmd = [
-                sys.executable,
+                python_exe,
                 "-c",
                 _PYCAD_SUBPROCESS_RUNNER,
                 str(run_script),

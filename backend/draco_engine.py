@@ -8,6 +8,7 @@ verification, and safe Recycle Bin / quarantine original retirement.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import math
 import os
@@ -245,6 +246,11 @@ def _verify_encoded_drc(
     if len(dec_pts) == 0 or (len(faces) > 0 and len(dec_faces) == 0):
         raise ValueError("verify_failed: decoded mesh is empty")
 
+    if len(faces) > 0 and len(dec_faces) < (len(faces) * 0.95):
+        raise ValueError(
+            f"verify_failed: decoded face count {len(dec_faces)} < 95% floor of {len(faces)}"
+        )
+
     if eff_bits == 0:
         canon_before = _canonical_triangles(positions, faces)
         canon_after = _canonical_triangles(dec_pts, dec_faces)
@@ -281,9 +287,53 @@ def _verify_encoded_drc(
     }
 
 
+def _detect_stripped_mesh_attributes(src_path: Path) -> list[str]:
+    """Detect UVs, materials, or vertex normals in .obj/.ply files that Draco mesh encoding strips."""
+    ext = src_path.suffix.lower()
+    if ext not in (".obj", ".ply"):
+        return []
+    stripped: list[str] = []
+    try:
+        head = src_path.read_bytes()[:262_144]
+        if ext == ".obj":
+            text = head.decode("utf-8", errors="ignore")
+            has_uv = False
+            has_mat = False
+            has_norm = False
+            for raw_line in text.splitlines():
+                line = raw_line.lstrip()
+                if line.startswith("vt "):
+                    has_uv = True
+                elif line.startswith(("mtllib ", "usemtl ")):
+                    has_mat = True
+                elif line.startswith("vn "):
+                    has_norm = True
+                if has_uv and has_mat and has_norm:
+                    break
+            if has_uv:
+                stripped.append("uvs")
+            if has_mat:
+                stripped.append("materials")
+            if has_norm:
+                stripped.append("normals")
+        elif ext == ".ply":
+            end_idx = head.find(b"end_header")
+            hdr = head[: end_idx if end_idx != -1 else 8192].decode("ascii", errors="ignore").lower()
+            if "property float nx" in hdr or "property double nx" in hdr:
+                stripped.append("normals")
+            if "texcoord" in hdr or "property float s" in hdr or "property float u" in hdr or "texturefile" in hdr:
+                stripped.append("uvs")
+            if "material" in hdr:
+                stripped.append("materials")
+    except OSError:
+        pass
+    return stripped
+
+
 def encode_and_verify_file(src_path: Path, settings: DracoEncodeSettings) -> tuple[bytes, dict[str, Any]]:
     """Load, Draco-encode, verify, and protect slicer topology for a single 3D model file."""
     positions, faces, colors = _extract_mesh_arrays(src_path, include_colors=(settings.profile != "orca"))
+    stripped_attrs = _detect_stripped_mesh_attributes(src_path)
     extents = positions.max(axis=0) - positions.min(axis=0)
     max_extent = float(extents.max()) if len(extents) == 3 else 0.0
     eff_bits = resolve_effective_bits(settings, max_extent)
@@ -299,6 +349,12 @@ def encode_and_verify_file(src_path: Path, settings: DracoEncodeSettings) -> tup
         encoded = bytes(DracoPy.encode(positions, faces, **opts))
         report = _verify_encoded_drc(positions, faces, encoded, eff_bits, max_extent)
         report["preserve_order"] = preserve_order
+        if stripped_attrs:
+            report["stripped_attributes"] = list(stripped_attrs)
+            report["stripped_attributes_warning"] = True
+        else:
+            report["stripped_attributes"] = []
+            report["stripped_attributes_warning"] = False
         return encoded, report
 
     data, report = _run_encode(preserve_order=False)
@@ -359,25 +415,56 @@ def write_drc_atomic(dst_path: Path, data: bytes, mtime_ns: int | None = None) -
         raise
 
 
-def retire_original_safely(src_path: Path, quarantine_dir: Path) -> tuple[str, str]:
-    """Send replaced original to Windows Recycle Bin if possible, else move to safe quarantine."""
+def _stage_original_for_replace(src_path: Path, quarantine_dir: Path) -> Path:
+    """Move original to a unique reversible staging path in quarantine_dir before DB commit."""
     src_path = Path(src_path)
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    dest = quarantine_dir / f"{ts}_{src_path.name}"
+    idx = 1
+    while dest.exists():
+        dest = quarantine_dir / f"{ts}_{idx}_{src_path.name}"
+        idx += 1
+    shutil.move(str(src_path), str(dest))
+    return dest
+
+
+def _is_remote_or_mapped_network_path(path: Path) -> bool:
+    """Return True for UNC shares or Windows mapped network drives (DRIVE_REMOTE == 4)."""
+    raw = str(path)
+    if raw.startswith("\\\\") or raw.startswith("//"):
+        return True
+    if os.name == "nt" and len(raw) >= 2 and raw[1] == ":":
+        drive_root = f"{raw[0].upper()}:\\"
+        try:
+            return int(ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(drive_root))) == 4
+        except Exception:
+            return False
+    return False
+
+
+def _finalize_staged_retirement(staged_path: Path, *, source_path: Path | None = None) -> tuple[str, str]:
+    """After DB commit succeeds, optionally send staged original to Recycle Bin, else keep in quarantine."""
+    staged_path = Path(staged_path)
+    if _is_remote_or_mapped_network_path(staged_path) or (
+        source_path is not None and _is_remote_or_mapped_network_path(Path(source_path))
+    ):
+        return ("quarantine", str(staged_path))
     try:
         import send2trash  # type: ignore
 
-        if len(str(src_path)) < 250 and not str(src_path).startswith("\\\\"):
-            send2trash.send2trash(str(src_path))
+        if len(str(staged_path)) < 250:
+            send2trash.send2trash(str(staged_path))
             return ("recycle_bin", "")
     except Exception:
         pass
-    quarantine_dir.mkdir(parents=True, exist_ok=True)
-    dest = quarantine_dir / f"{int(time.time())}_{src_path.name}"
-    idx = 1
-    while dest.exists():
-        dest = quarantine_dir / f"{int(time.time())}_{idx}_{src_path.name}"
-        idx += 1
-    shutil.move(str(src_path), str(dest))
-    return ("quarantine", str(dest))
+    return ("quarantine", str(staged_path))
+
+
+def retire_original_safely(src_path: Path, quarantine_dir: Path) -> tuple[str, str]:
+    """Send replaced original to Windows Recycle Bin if possible, else move to safe quarantine."""
+    staged = _stage_original_for_replace(src_path, quarantine_dir)
+    return _finalize_staged_retirement(staged, source_path=src_path)
 
 
 def validate_mirror_dir(raw_dir: str) -> Path:
@@ -617,7 +704,14 @@ class DracoBatchManager:
             name="PolyVault-DracoBatch",
             daemon=True,
         )
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            with self._lock:
+                self._state.running = False
+                self._state.phase = "failed"
+                self._state.finished_at = time.time()
+            raise
         return self.get_status()
 
     def _record_result(self, entry: dict[str, Any], *, state_kind: str, b_before: int = 0, b_after: int = 0) -> None:
@@ -640,8 +734,8 @@ class DracoBatchManager:
         originals: str,
         mirror_dir: Path | None,
     ) -> None:
-        rules = self.db.list_rules()
         try:
+            rules = self.db.list_rules()
             for m in models:
                 if self._cancel_event.is_set():
                     break
@@ -694,10 +788,12 @@ class DracoBatchManager:
                     generate_model_thumbnail(parsed_drc, thumb_path, size=512)
                     drc_hash = _compute_blake2b(dst_path)
 
-                    can_replace = originals == "replace_trash" and ext in REPLACEABLE_EXTS
+                    stripped_attrs = list(report.get("stripped_attributes") or [])
+                    has_stripped = bool(stripped_attrs)
+                    can_replace = originals == "replace_trash" and ext in REPLACEABLE_EXTS and not has_stripped
                     note = ""
                     if originals == "replace_trash" and not can_replace:
-                        note = "kept_lossy_source"
+                        note = "kept_stripped_attributes" if has_stripped else "kept_lossy_source"
 
                     drive_label = dst_path.drive.upper() if dst_path.drive else str(m.get("drive") or "")
                     base_record: dict[str, Any] = {
@@ -732,11 +828,49 @@ class DracoBatchManager:
                     }
 
                     if can_replace:
-                        retire_mode, retire_dest = retire_original_safely(src_path, self.quarantine_dir)
-                        base_record["extra_meta"]["draco_retired_via"] = retire_mode
-                        if retire_dest:
-                            base_record["extra_meta"]["draco_quarantine_path"] = retire_dest
-                        self.db.replace_model_with_draco(mid, base_record)
+                        # Recheck source fingerprint before staging & replacing
+                        st_now = src_path.stat()
+                        if int(st_now.st_size) != size_before or int(st_now.st_mtime_ns) != int(st.st_mtime_ns):
+                            try:
+                                if dst_path.is_file():
+                                    dst_path.unlink()
+                            except OSError:
+                                pass
+                            raise RuntimeError("source_modified_during_draco_encode")
+
+                        staged_path = _stage_original_for_replace(src_path, self.quarantine_dir)
+                        base_record["extra_meta"]["draco_retired_via"] = "quarantine"
+                        base_record["extra_meta"]["draco_quarantine_path"] = str(staged_path)
+                        try:
+                            replaced = self.db.replace_model_with_draco(
+                                mid,
+                                base_record,
+                                expected_path=raw_path,
+                                expected_size=size_before,
+                                expected_mtime=int(st.st_mtime_ns),
+                            )
+                            if replaced is None:
+                                raise RuntimeError("replace_model_with_draco_returned_none")
+                        except Exception:
+                            # Restore original cleanly and remove orphaned .drc on DB failure
+                            try:
+                                if staged_path.is_file() and not src_path.exists():
+                                    shutil.move(str(staged_path), str(src_path))
+                            except OSError:
+                                pass
+                            try:
+                                if dst_path.is_file():
+                                    dst_path.unlink()
+                            except OSError:
+                                pass
+                            raise
+
+                        retire_mode, retire_dest = _finalize_staged_retirement(staged_path, source_path=src_path)
+                        if retire_mode == "recycle_bin":
+                            self.db.patch_model_extra_meta(
+                                mid,
+                                {"draco_retired_via": "recycle_bin", "draco_quarantine_path": ""},
+                            )
                         dst_id = mid
                         can_compare = False
                     else:
@@ -764,6 +898,8 @@ class DracoBatchManager:
                             "saved_pct": saved_pct,
                             "max_error_mm": report["max_error_mm"],
                             "can_compare_3d": can_compare,
+                            "stripped_attributes": stripped_attrs,
+                            "stripped_attributes_warning": has_stripped,
                         },
                         state_kind="done",
                         b_before=size_before,

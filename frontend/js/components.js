@@ -25,6 +25,56 @@ export function formatNumber(n) {
   return Number(n || 0).toLocaleString(locale);
 }
 
+function svgIcon(id, cls = "ui-icon") {
+  return `<svg class="${cls}" aria-hidden="true"><use href="#${id}"/></svg>`;
+}
+
+function relativeLuminance(hex) {
+  const clean = String(hex || "").trim().replace(/^#/, "");
+  const full =
+    clean.length === 3
+      ? clean
+          .split("")
+          .map((c) => c + c)
+          .join("")
+      : clean;
+  if (!/^[0-9a-fA-F]{6}$/.test(full)) return null;
+  const r = parseInt(full.slice(0, 2), 16) / 255;
+  const g = parseInt(full.slice(2, 4), 16) / 255;
+  const b = parseInt(full.slice(4, 6), 16) / 255;
+  const lin = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+export function contrastTextForHex(hex) {
+  const lum = relativeLuminance(hex);
+  if (lum === null) return "var(--on-accent)";
+  const contrastWhite = 1.05 / (lum + 0.05);
+  const contrastBlack = (lum + 0.05) / 0.05;
+  return contrastWhite >= contrastBlack ? "var(--on-accent)" : "var(--badge-ink-dark)";
+}
+
+function tierSvgIcon(tier) {
+  if (tier === "nas") return svgIcon("icon-shield");
+  if (tier === "cloud") return svgIcon("icon-cloud");
+  if (tier === "removable") return svgIcon("icon-usb");
+  return svgIcon("icon-monitor");
+}
+
+function renderFormatPlaceholder(m) {
+  const ext = String(m.ext || "").toLowerCase();
+  const label = String(m.format_label || ext.replace(/^\./, "") || "3D").toUpperCase();
+  const isGcode = ext === ".gcode" || ext === ".gco" || ext === ".gc" || ext === ".bgcode";
+  const sub = isGcode ? t("placeholder_gcode_preview") : t("placeholder_cad_preview");
+  const iconId = isGcode ? "icon-layers" : "icon-cube";
+  return `
+    <div class="card-vector-placeholder" aria-hidden="true">
+      ${svgIcon(iconId, "ui-icon ui-icon-xl")}
+      <span class="card-vector-ext">${escapeHtml(label)}</span>
+      <span class="card-vector-sub">${escapeHtml(sub)}</span>
+    </div>`;
+}
+
 function getModelFlags(m) {
   const isZip = Boolean(
     m.is_archive_entry ||
@@ -40,7 +90,8 @@ function getModelFlags(m) {
 export function renderModelCard(m, selectedSet, thumbBust) {
   const isSel = selectedSet.has(m.id);
   const favClass = m.favorite ? "is-fav" : "";
-  const favChar = m.favorite ? "★" : "☆";
+  const favIcon = m.favorite ? svgIcon("icon-star-filled") : svgIcon("icon-star");
+  const favLabel = t(m.favorite ? "aria_fav_remove" : "aria_fav_add", { name: m.filename });
   const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
   const dims = formatDims(m);
   const faces = m.is_point_cloud
@@ -52,6 +103,9 @@ export function renderModelCard(m, selectedSet, thumbBust) {
   const dispProject = translateProject(m.project_name);
   const dispTheme = translateTheme(m.theme);
   const { isZip, isOffline } = getModelFlags(m);
+  const badgeBg = m.badge_color || "var(--border-control)";
+  const badgeFg = contrastTextForHex(m.badge_color);
+  const extClean = String(m.ext || "").toLowerCase().replace(/^\./, "");
 
   const flagBadges = [
     isZip
@@ -65,32 +119,35 @@ export function renderModelCard(m, selectedSet, thumbBust) {
     .join("");
 
   return `
-    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
+    <article class="model-card ${isSel ? "selected" : ""}" data-model-id="${m.id}" data-ext="${escapeHtml(extClean)}" draggable="true">
       <div class="card-thumb-wrap" data-can-mv="${isOffline ? "0" : "1"}">
-        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
+        <img class="card-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" onerror="this.hidden=true;this.parentElement.classList.add('thumb-fallback');" />
+        ${renderFormatPlaceholder(m)}
         <div class="card-hover-mv" data-mv-id="${m.id}"></div>
         <div class="card-top-overlay">
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
-            <span class="format-badge" style="background:${escapeHtml(m.badge_color)}">${escapeHtml(m.format_label)}</span>
-            ${flagBadges}
+          <div class="card-top-left">
+            <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(t("aria_select_model", { name: m.filename }))}" />
+            <span class="format-badge" style="background:${escapeHtml(badgeBg)};color:${badgeFg}">${escapeHtml(m.format_label)}</span>
           </div>
-          <button class="card-fav-btn ${favClass}" data-fav-id="${m.id}" title="${escapeHtml(t("nav_favorites"))}" aria-label="${escapeHtml(m.filename)}">${favChar}</button>
+          <button type="button" class="card-fav-btn ${favClass}" data-fav-id="${m.id}" aria-pressed="${m.favorite ? "true" : "false"}" title="${escapeHtml(favLabel)}" aria-label="${escapeHtml(favLabel)}">${favIcon}</button>
         </div>
+        ${flagBadges ? `<div class="card-bottom-overlay">${flagBadges}</div>` : ""}
         <div class="card-mv-indicator" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
       </div>
       <div class="card-body">
-        <div class="card-title" title="${escapeHtml(m.filename)}">${escapeHtml(m.filename)}</div>
-        <div class="card-meta-row">
-          <span>${escapeHtml(dispProject)}</span>
-          <span>${escapeHtml(faces)}</span>
+        <div class="card-title">
+          <button type="button" class="card-title-btn" data-model-id="${m.id}" title="${escapeHtml(m.filename)}" aria-label="${escapeHtml(t("aria_open_model", { name: m.filename }))}">${escapeHtml(m.filename)}</button>
         </div>
-        <div class="card-meta-row">
-          <span class="card-theme-pill">
+        <div class="card-meta-row card-meta-primary">
+          <span class="card-project-name" title="${escapeHtml(dispProject)}">${escapeHtml(dispProject)}</span>
+          <span class="card-metric-val">${escapeHtml(faces)}</span>
+        </div>
+        <div class="card-meta-row card-meta-secondary">
+          <span class="card-theme-pill" title="${escapeHtml(dispTheme)}">
             <span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span>
-            <span>${escapeHtml(dispTheme)}</span>
+            <span class="card-theme-label">${escapeHtml(dispTheme)}</span>
           </span>
-          <span>${escapeHtml(dims)}</span>
+          <span class="card-dims-val">${escapeHtml(dims)}</span>
         </div>
       </div>
     </article>
@@ -101,6 +158,8 @@ export function renderModelListRow(m, selectedSet, thumbBust) {
   const isSel = selectedSet.has(m.id);
   const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
   const { isZip, isOffline } = getModelFlags(m);
+  const badgeBg = m.badge_color || "var(--border-control)";
+  const badgeFg = contrastTextForHex(m.badge_color);
   const flagsHtml = [
     isZip ? `<span class="card-flag-badge badge-zip">ZIP</span>` : "",
     isOffline ? `<span class="card-flag-badge badge-offline">${escapeHtml(t("badge_offline"))}</span>` : "",
@@ -110,16 +169,19 @@ export function renderModelListRow(m, selectedSet, thumbBust) {
 
   return `
     <div class="list-row ${isSel ? "selected" : ""}" data-model-id="${m.id}" draggable="true">
-      <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(m.filename)}" />
+      <input type="checkbox" class="card-select-chk" data-select-id="${m.id}" ${isSel ? "checked" : ""} aria-label="${escapeHtml(t("aria_select_model", { name: m.filename }))}" />
       <img class="list-thumb" src="${thumbUrl}" alt="${escapeHtml(m.filename)}" loading="lazy" draggable="false" />
-      <div style="min-width:0;">
-        <div class="card-title">${escapeHtml(m.filename)} ${flagsHtml}</div>
-        <div class="mono-path" style="font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(translateProject(m.project_name))}</div>
+      <div class="list-main-col">
+        <div class="card-title list-title-line">
+          <button type="button" class="card-title-btn" data-model-id="${m.id}" title="${escapeHtml(m.filename)}" aria-label="${escapeHtml(t("aria_open_model", { name: m.filename }))}">${escapeHtml(m.filename)}</button>
+          ${flagsHtml}
+        </div>
+        <div class="mono-path list-project-sub">${escapeHtml(translateProject(m.project_name))}</div>
       </div>
-      <span class="format-badge" style="background:${escapeHtml(m.badge_color)};justify-self:start;">${escapeHtml(m.format_label)}</span>
-      <span class="card-theme-pill hide-mobile"><span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span>${escapeHtml(translateTheme(m.theme))}</span>
-      <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);">${escapeHtml(formatDims(m))}</span>
-      <span class="hide-mobile" style="font-size:12px;color:var(--text-secondary);text-align:right;">${escapeHtml(formatBytes(m.size_bytes))}</span>
+      <span class="format-badge list-fmt-badge" style="background:${escapeHtml(badgeBg)};color:${badgeFg}">${escapeHtml(m.format_label)}</span>
+      <span class="card-theme-pill hide-mobile" title="${escapeHtml(translateTheme(m.theme))}"><span class="theme-dot" style="background:${escapeHtml(m.theme_color)}"></span><span class="card-theme-label">${escapeHtml(translateTheme(m.theme))}</span></span>
+      <span class="hide-mobile list-meta-val">${escapeHtml(formatDims(m))}</span>
+      <span class="hide-mobile list-meta-val list-size-val">${escapeHtml(formatBytes(m.size_bytes))}</span>
     </div>
   `;
 }
@@ -189,8 +251,8 @@ export function renderFolderExplorerBar(drive, folderPrefix, folderData) {
             prefix;
       const count = typeof f === "object" ? f.count ?? f.model_count ?? null : null;
       return `
-        <button class="folder-chip" data-folder-drive="${escapeHtml(fDrive)}" data-folder-prefix="${escapeHtml(prefix)}">
-          <span>📁 ${escapeHtml(name)}</span>
+        <button type="button" class="folder-chip" data-folder-drive="${escapeHtml(fDrive)}" data-folder-prefix="${escapeHtml(prefix)}">
+          ${svgIcon("icon-folder")}<span>${escapeHtml(name)}</span>
           ${count !== null ? `<span class="nav-count">${count}</span>` : ""}
         </button>`;
     })
@@ -238,11 +300,11 @@ export function renderDashboard(dash, drives, selectedSet, thumbBust) {
         ? t("drive_free_of", { free: formatBytes(d.free_bytes), total: formatBytes(d.total_bytes) })
         : t("drive_detected", { fs: d.fstype });
       const tier = d.tier || "local";
-      const tierIcon = tier === "nas" ? "🛡️" : tier === "cloud" ? "☁️" : tier === "removable" ? "🔌" : "💻";
+      const tierIcon = tierSvgIcon(tier);
       return `
         <div class="drive-card" data-jump-drive="${escapeHtml(d.drive)}" style="cursor:pointer;">
           <div class="drive-card-top">
-            <span>${tierIcon} ${escapeHtml(t("drive_prefix"))} ${escapeHtml(d.drive)}</span>
+            <span class="inline-icon-text">${tierIcon} ${escapeHtml(t("drive_prefix"))} ${escapeHtml(d.drive)}</span>
             <span class="nav-count">${modelCount} 3D</span>
           </div>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
@@ -270,7 +332,7 @@ export function renderDashboard(dash, drives, selectedSet, thumbBust) {
   const recentCards = (dash.recent_models || []).map((m) => renderModelCard(m, selectedSet, thumbBust)).join("");
 
   const lastScanHtml = dash.last_scan
-    ? `<div class="muted" style="margin-top:4px;font-size:12px;">🕒 ${escapeHtml(
+    ? `<div class="muted inline-icon-text" style="margin-top:4px;font-size:12px;">${svgIcon("icon-clock")} ${escapeHtml(
         t("dash_last_scan", { time: dash.last_scan.finished_at_iso || dash.last_scan.started_at_iso, elapsed: dash.last_scan.elapsed_sec })
       )}</div>`
     : "";
@@ -341,18 +403,21 @@ export function renderProjectsView(projects, thumbBust) {
         }
       }
       const fmts = p.formats.map((f) => `<span class="tag-chip">${escapeHtml(f)}</span>`).join("");
+      const dispProjName = translateProject(p.project_name);
       return `
         <article class="project-card" data-open-project="${escapeHtml(p.project_name)}">
           <div class="project-mosaic">${cells.join("")}</div>
           <div class="project-card-body">
-            <div class="card-title">${escapeHtml(translateProject(p.project_name))}</div>
+            <div class="card-title">
+              <button type="button" class="card-title-btn" data-open-project="${escapeHtml(p.project_name)}" aria-label="${escapeHtml(t("aria_open_project", { name: dispProjName }))}">${escapeHtml(dispProjName)}</button>
+            </div>
             <div class="card-meta-row" style="margin-top:4px;">
               <span>${escapeHtml(t("project_files_count", { n: p.model_count }))}</span>
               <span>${formatBytes(p.total_size_bytes)}</span>
             </div>
-            <div class="card-theme-pill" style="margin-top:6px;">
+            <div class="card-theme-pill" style="margin-top:6px;" title="${escapeHtml(translateTheme(p.dominant_theme))}">
               <span class="theme-dot" style="background:${escapeHtml(p.theme_color)}"></span>
-              <span>${escapeHtml(translateTheme(p.dominant_theme))}</span>
+              <span class="card-theme-label">${escapeHtml(translateTheme(p.dominant_theme))}</span>
             </div>
             <div class="project-formats">${fmts}</div>
           </div>
@@ -400,7 +465,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
   const strat = dups.strategy || "nas_first";
   const exactGroups = dups.groups || [];
   const nearGroups = normalizeNearGroups(dups);
-  const tierIcon = (tr) => (tr === "nas" ? "🛡️" : tr === "cloud" ? "☁️" : tr === "removable" ? "🔌" : "💻");
+  const tierIcon = (tr) => tierSvgIcon(tr);
 
   const strategyBar = `
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -453,11 +518,13 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
                       idx > 0
                         ? `<button class="btn-secondary" data-compare-ids="${firstId},${it.id}">${escapeHtml(t("btn_compare_3d"))}</button>`
                         : "";
+                    const badgeBg = it.badge_color || "var(--border-control)";
+                    const badgeFg = contrastTextForHex(it.badge_color);
                     return `
                       <div class="dup-item-row">
                         <div style="min-width:0;flex:1;">
                           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
-                            <span class="format-badge" style="background:${escapeHtml(it.badge_color || "#64748b")}">${escapeHtml(it.format_label || it.ext || "3D")}</span>
+                            <span class="format-badge" style="background:${escapeHtml(badgeBg)};color:${badgeFg}">${escapeHtml(it.format_label || it.ext || "3D")}</span>
                             <span class="tier-pill ${escapeHtml(tr)}">${tierIcon(tr)} ${escapeHtml(t(`tier_${tr}`))}</span>
                             <span class="muted" style="font-size:11.5px;margin:0;">${escapeHtml(formatDims(it))} · ${formatNumber(it.face_count)} tris · ${formatBytes(it.size_bytes)}</span>
                           </div>
@@ -525,7 +592,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
             <span class="tag-chip">BLAKE2b-256 ${escapeHtml(g.hash.slice(0, 12))}</span>
           </div>
         </div>
-        ${g.has_cloud_copy ? `<div class="muted" style="margin-bottom:8px;font-size:12px;color:#7dd3fc;">${escapeHtml(t("dup_cloud_warn"))}</div>` : ""}
+        ${g.has_cloud_copy ? `<div class="dup-cloud-warn">${svgIcon("icon-cloud")} <span>${escapeHtml(t("dup_cloud_warn"))}</span></div>` : ""}
         ${g.items
           .map((it) => {
             const tr = it.storage_tier || "local";
@@ -542,7 +609,7 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
             <div style="min-width:0;flex:1;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:3px;">
                 <span class="tier-pill ${escapeHtml(tr)}">${tierIcon(tr)} ${escapeHtml(t(`tier_${tr}`))}</span>
-                <span class="muted" style="font-size:11.5px;margin:0;">📅 ${escapeHtml(it.mtime_iso || "—")} · ${formatBytes(it.size_bytes)}</span>
+                <span class="muted inline-icon-text" style="font-size:11.5px;margin:0;">${svgIcon("icon-calendar")} ${escapeHtml(it.mtime_iso || "—")} · ${formatBytes(it.size_bytes)}</span>
                 ${it.recommended_keep ? `<span class="muted" style="font-size:11.5px;margin:0;">— ${escapeHtml(t(it.keep_reason_key || "dup_reason_structured"))}</span>` : ""}
               </div>
               <div class="mono-path">${escapeHtml(it.path)}</div>
@@ -560,12 +627,12 @@ export function renderDuplicatesView(dups, activeTab = "exact") {
     .join("");
 
   const truncatedBanner = dups.truncated_groups
-    ? `<div class="panel-card" style="margin-bottom:12px;padding:10px 14px;font-size:12.5px;color:var(--text-secondary);">ℹ️ ${escapeHtml(
+    ? `<div class="panel-card inline-icon-text" style="margin-bottom:12px;padding:10px 14px;font-size:12.5px;color:var(--text-secondary);">${svgIcon("icon-info")} <span>${escapeHtml(
         t("v252_dup_truncated_banner", {
           shown: dups.shown_groups ?? exactGroups.length,
           total: dups.total_groups ?? exactGroups.length,
         })
-      )}</div>`
+      )}</span></div>`
     : "";
 
   return `

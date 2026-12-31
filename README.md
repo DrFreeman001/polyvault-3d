@@ -32,6 +32,12 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.6.0
+- **Astra + Opus 5.6 Artistic & UI Overhaul (WCAG 2.2 AA 62/62)**: Precision-refined studio dark palette passing 62/62 WCAG 2.2 AA contrast checks, sharper card hierarchy, cleaner toolbar ergonomics, and zero-clipping responsive layouts.
+- **Transparent RGBA Studio Thumbnails**: Cut-out RGBA PNG/WebP studio thumbnails rendered on clean alpha backgrounds so 3D parts float naturally over every card surface.
+- **Upright `Z-up → Y-up` Studio 3D & Zero-Leak WebGL2**: Automatic upright orientation conversion for Z-up CAD/STL meshes alongside deterministic WebGL2 geometry/material/texture disposal to prevent GPU memory leaks across long sessions.
+- **LAN / DNS-Rebinding / RCE Hardening & Safe Operations**: Tightened Host/Origin validation, CSRF/RCE guards, `samefile`-safe duplicate quarantine, mapped-drive Draco compression guards, `mesh_doctor` stability fix, and OpenSCAD DoS execution budgets.
+
 ### What's New in v2.5.2
 - **Turbo Phase 3 Archive-CRC & Streaming-ZIP Deduplication**: Real `CRC-32` extraction from solid `.7z` (`7z l -slt`) and `.zip` central directories eliminates false Binary STL size collisions (`84 + 50×N` bytes) with zero extraction, while true `.zip` duplicates stream directly into `BLAKE2b-256` in memory and >2 GB solid `.7z`/`.rar` archives are safely deferred without triggering background extraction storms.
 - **1-Click Standalone Phase 3 Dedup**: Run `BLAKE2b-256` deduplication independently (`dedup_only=True`) from the Scan modal or Duplicates toolbar with live `dedup_processed / dedup_total`, throughput, and ETA telemetry.
