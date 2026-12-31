@@ -2908,8 +2908,12 @@ function bindEvents() {
     const revealBtn = e.target.closest("[data-reveal-id]");
     if (revealBtn) {
       e.stopPropagation();
-      await api.revealModel(Number(revealBtn.dataset.revealId));
-      showToast(t("toast_explorer_opened"));
+      try {
+        await api.revealModel(Number(revealBtn.dataset.revealId));
+        showToast(t("toast_explorer_opened"));
+      } catch (err) {
+        showToast(err.message);
+      }
       return;
     }
     const quarBtn = e.target.closest("[data-quarantine-id]");
@@ -3586,8 +3590,12 @@ function bindEvents() {
   });
   document.getElementById("btn-viewer-reveal").addEventListener("click", async () => {
     if (!state.activeModel) return;
-    await api.revealModel(state.activeModel.id);
-    showToast(t("toast_explorer_opened"));
+    try {
+      await api.revealModel(state.activeModel.id);
+      showToast(t("toast_explorer_opened"));
+    } catch (err) {
+      showToast(err.message);
+    }
   });
   document.getElementById("btn-insp-ai").addEventListener("click", async () => {
     if (!state.activeModel) return;

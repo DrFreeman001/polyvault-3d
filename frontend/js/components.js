@@ -92,7 +92,7 @@ export function renderModelCard(m, selectedSet, thumbBust) {
   const favClass = m.favorite ? "is-fav" : "";
   const favIcon = m.favorite ? svgIcon("icon-star-filled") : svgIcon("icon-star");
   const favLabel = t(m.favorite ? "aria_fav_remove" : "aria_fav_add", { name: m.filename });
-  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}&lang=${encodeURIComponent(getLang())}`;
   const dims = formatDims(m);
   const faces = m.is_point_cloud
     ? `${formatNumber(m.vertex_count)} pts`
@@ -156,7 +156,7 @@ export function renderModelCard(m, selectedSet, thumbBust) {
 
 export function renderModelListRow(m, selectedSet, thumbBust) {
   const isSel = selectedSet.has(m.id);
-  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}`;
+  const thumbUrl = `/api/models/${m.id}/thumbnail?v=${thumbBust.get(m.id) || 1}&lang=${encodeURIComponent(getLang())}`;
   const { isZip, isOffline } = getModelFlags(m);
   const badgeBg = m.badge_color || "var(--border-control)";
   const badgeFg = contrastTextForHex(m.badge_color);

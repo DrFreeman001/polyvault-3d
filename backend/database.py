@@ -1115,6 +1115,7 @@ class LibraryDatabase:
                     except Exception:
                         existing_meta = {}
                     merged = {**existing_meta, **geometry_patch["extra_meta"]}
+                    merged = {k: v for k, v in merged.items() if v is not None}
                     sets.append("extra_meta_json = ?")
                     vals.append(json.dumps(merged, ensure_ascii=False))
 

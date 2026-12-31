@@ -6,6 +6,8 @@ import ctypes
 import datetime
 import gc
 import hashlib
+import json
+import logging
 import multiprocessing
 import os
 import posixpath
@@ -32,6 +34,7 @@ from backend.archive_vfs import (
     is_virtual_archive_path,
     list_archive_3d_entries_with_crc,
     materialize_model_path,
+    probe_archive_member_names_lower,
     split_archive_path,
     stream_zip_members_blake2b,
     virtual_display_filename,
@@ -41,6 +44,48 @@ from backend.database import LibraryDatabase
 from backend.formats import SUPPORTED_EXTENSIONS, get_format_spec, is_valid_3d_file, resolve_3d_extension
 from backend.parsers import ParsedModel, parse_3d_bytes, parse_3d_file
 from backend.thumbnails import generate_model_thumbnail
+
+_SCANNER_LOG = logging.getLogger("polyvault.scanner")
+THUMB_RENDER_VER = "v273"
+
+
+def model_needs_thumbnail_regen(
+    m_row: dict[str, Any],
+    thumb_exists: bool,
+    render_ver: str = THUMB_RENDER_VER,
+) -> bool:
+    """Single shared terminal-state predicate used by both GET /thumbnail and startup heal."""
+    if m_row.get("is_missing"):
+        return False
+    em = m_row.get("extra_meta")
+    if not isinstance(em, dict):
+        try:
+            em = json.loads(m_row.get("extra_meta_json") or "{}")
+            if not isinstance(em, dict):
+                em = {}
+        except Exception:
+            em = {}
+    if em.get("large_archive_deferred"):
+        return False
+    mtime_ns = int(m_row.get("mtime_ns") or 0)
+    expected_sig = f"{render_ver}:{mtime_ns}"
+    has_real = (
+        int(m_row.get("face_count") or 0) > 0
+        or int(m_row.get("vertex_count") or 0) > 0
+        or bool(em.get("has_embedded_thumb"))
+    )
+    if em.get("thumb_attempt_sig") == expected_sig:
+        return bool(has_real and not thumb_exists)
+    if not thumb_exists:
+        return True
+    ext_l = str(m_row.get("ext") or "").lower()
+    if not has_real and ext_l in (".stl", ".obj", ".3mf", ".ply", ".glb", ".drc", ".off"):
+        return True
+    if bool(em.get("sampled_large_mesh")) and em.get("surfel_ver") != render_ver:
+        return True
+    if bool(em.get("large_file_deferred")):
+        return True
+    return False
 
 DEFAULT_EXCLUDED_DIRS: frozenset[str] = frozenset({
     "$recycle.bin",
@@ -993,17 +1038,24 @@ class ScanManager:
                 fast_save=True,
                 max_tris=_BULK_THUMB_MAX_TRIS,
             )
+            has_embedded = bool(parsed.embedded_thumb_png)
             parsed.scene = None
             parsed.point_cloud = None
             parsed.embedded_thumb_png = None
             parsed.preview_tris = None
             parsed.preview_face_rgb = None
             extra_meta = dict(parsed.extra_meta or {})
-            extra_meta.pop("fast_catalog_pending", None)
-            if parsed.face_count == 0 and parsed.vertex_count == 0:
-                extra_meta["unrenderable_checked_v272"] = True
-            if extra_meta.get("sampled_large_mesh"):
-                extra_meta["surfel_v272"] = True
+            extra_meta["fast_catalog_pending"] = None
+            extra_meta["thumb_attempt_sig"] = f"{THUMB_RENDER_VER}:{expected_mtime}"
+            has_real_render = bool(parsed.face_count > 0 or parsed.vertex_count > 0 or has_embedded)
+            if has_real_render:
+                extra_meta["large_file_deferred"] = None
+                extra_meta["thumb_ver"] = THUMB_RENDER_VER
+                extra_meta["has_embedded_thumb"] = True if has_embedded else None
+                if extra_meta.get("sampled_large_mesh"):
+                    extra_meta["surfel_ver"] = THUMB_RENDER_VER
+            else:
+                extra_meta["has_embedded_thumb"] = None
 
             geometry_patch = {
                 "vertex_count": parsed.vertex_count,
@@ -1072,17 +1124,22 @@ class ScanManager:
         cache_key = _path_cache_key(Path(path_str))
         thumb_path = self.thumbs_dir / f"{cache_key}.png"
         tmp_thumb = thumb_path.with_name(f"{thumb_path.stem}.{os.getpid()}_{threading.get_ident()}.tmp.png")
+        deferred_meta = {
+            "large_archive_deferred": True,
+            "fast_catalog_pending": None,
+            "thumb_attempt_sig": f"{THUMB_RENDER_VER}:{expected_mtime}",
+        }
         parsed = ParsedModel(
             ext=ext,
             family=spec.family if spec else "unknown",
             can_render_3d=bool(spec.can_parse_3d if spec else False),
-            extra_meta={"large_archive_deferred": True},
+            extra_meta=deferred_meta,
         )
         geometry_patch = {
             "can_render_3d": parsed.can_render_3d,
             "thumb_path": str(thumb_path),
             "preview_glb_path": "",
-            "extra_meta": {"large_archive_deferred": True},
+            "extra_meta": deferred_meta,
         }
         complete_fn = getattr(self.db, "complete_pending_thumbnail", None)
         try:
@@ -1129,6 +1186,34 @@ class ScanManager:
             except OSError:
                 pass
 
+    def _mark_archive_member_absent(self, model_id: int, arch_p: Path, complete_fn: Any) -> None:
+        """Mark an archive member missing and stamp parent archive mtime_ns so startup heal avoids resurrection loops."""
+        arch_mtime: int | None = None
+        try:
+            if arch_p.is_file():
+                arch_mtime = int(arch_p.stat().st_mtime_ns)
+        except OSError:
+            arch_mtime = None
+        if arch_mtime is not None and complete_fn is not None:
+            try:
+                complete_fn(
+                    model_id,
+                    geometry_patch={
+                        "extra_meta": {
+                            "archive_member_missing_mtime": arch_mtime,
+                            "fast_catalog_pending": None,
+                        }
+                    },
+                )
+            except Exception:
+                pass
+        self.db.mark_missing_by_id(model_id)
+        if complete_fn is not None:
+            try:
+                complete_fn(model_id)
+            except Exception:
+                pass
+
     def _process_zip_thumb_group(self, arch_str: str, rows: list[dict[str, Any]]) -> None:
         """Open a .zip archive ONCE and render thumbnails for all claimed rows inside it."""
         complete_fn = getattr(self.db, "complete_pending_thumbnail", None)
@@ -1156,9 +1241,7 @@ class ScanManager:
                             else (member if member in name_set else lower_map.get(member_norm.lower()))
                         )
                         if target_member is None:
-                            self.db.mark_missing_by_id(model_id)
-                            if complete_fn is not None:
-                                complete_fn(model_id)
+                            self._mark_archive_member_absent(model_id, Path(arch_str), complete_fn)
                             continue
                         raw_bytes: bytes | None = None
                         parsed: ParsedModel | None = None
@@ -1184,9 +1267,7 @@ class ScanManager:
                                     complete_fn(model_id)
                                 continue
                             if not _validate_bytes_3d(raw_bytes, ext):
-                                self.db.mark_missing_by_id(model_id)
-                                if complete_fn is not None:
-                                    complete_fn(model_id)
+                                self._mark_archive_member_absent(model_id, Path(arch_str), complete_fn)
                                 continue
                             if ext in _ZIP_NEED_DISK_EXTS:
                                 with tempfile.TemporaryDirectory(prefix="pv_zt_") as tmpd:
@@ -1246,6 +1327,7 @@ class ScanManager:
                         pass
         if not member_pairs:
             return
+        solid_probe: tuple[bool, set[str]] | None = None
         with tempfile.TemporaryDirectory(prefix="pv_thumb_solid_") as stage_dir:
             extracted_map = batch_extract_archive_members(
                 arch_p,
@@ -1263,11 +1345,27 @@ class ScanManager:
                 thumb_path = self.thumbs_dir / f"{cache_key}.png"
                 ext_path = extracted_map.get(member_norm)
                 if ext_path is None or not ext_path.is_file() or not is_valid_3d_file(ext_path):
-                    # Only mark missing if the parent archive itself is gone; never falsely mark missing on extraction timeout
+                    # Only mark missing if the parent archive is gone OR member is confirmed absent in archive listing
                     if not arch_p.is_file():
                         self.db.mark_missing_by_id(model_id)
-                    if complete_fn is not None:
-                        complete_fn(model_id)
+                        if complete_fn is not None:
+                            complete_fn(model_id)
+                    else:
+                        if solid_probe is None:
+                            solid_probe = probe_archive_member_names_lower(arch_p)
+                        probe_ok, members_lower = solid_probe
+                        if probe_ok and member_norm.lower() not in members_lower:
+                            self._mark_archive_member_absent(model_id, arch_p, complete_fn)
+                        elif complete_fn is not None:
+                            complete_fn(
+                                model_id,
+                                geometry_patch={
+                                    "extra_meta": {
+                                        "thumb_attempt_sig": f"{THUMB_RENDER_VER}:{int(row.get('mtime_ns') or 0)}",
+                                        "fast_catalog_pending": None,
+                                    }
+                                },
+                            )
                     continue
                 try:
                     parsed = parse_3d_file(ext_path, cache_glb_path=None, bulk_scan=True)
@@ -1340,56 +1438,158 @@ class ScanManager:
         self._finalize_pending_thumb(row, parsed, thumb_path, c_hash)
 
     def heal_unrendered_thumbnails_on_startup(self) -> None:
-        """Non-destructively rehabilitate falsely-missing archive rows & re-queue large_file_deferred placeholders."""
+        """Non-destructively rehabilitate falsely-missing archive rows & re-queue stale placeholders in short transactions."""
         def _bg_heal() -> None:
             try:
-                rehab_ids: list[int] = []
                 with self.db._lock:
                     missing_rows = self.db._conn.execute(
-                        "SELECT id, path FROM models WHERE is_missing = 1"
+                        "SELECT id, path, extra_meta_json FROM models WHERE is_missing = 1"
                     ).fetchall()
+
+                rehab_ids: list[int] = []
+                stamp_absent: list[tuple[int, int]] = []
+                arch_mtime_cache: dict[str, int | None] = {}
+                arch_members_cache: dict[str, tuple[bool, set[str]]] = {}
+
                 for r in missing_rows:
+                    mid = int(r["id"])
                     p_str = str(r["path"] or "")
-                    base = p_str.split("::", 1)[0] if "::" in p_str else p_str
-                    try:
-                        if base and Path(base).is_file():
-                            rehab_ids.append(int(r["id"]))
-                    except OSError:
+                    if not p_str:
+                        continue
+                    if "::" not in p_str:
+                        try:
+                            if Path(p_str).is_file():
+                                rehab_ids.append(mid)
+                        except OSError:
+                            continue
                         continue
 
-                with self.db._lock:
-                    if rehab_ids:
-                        for i in range(0, len(rehab_ids), 200):
-                            chunk = rehab_ids[i : i + 200]
-                            ph = ",".join("?" for _ in chunk)
+                    try:
+                        arch_p, member = split_archive_path(p_str)
+                    except ValueError:
+                        continue
+                    arch_key = str(arch_p)
+                    if arch_key not in arch_mtime_cache:
+                        try:
+                            arch_mtime_cache[arch_key] = int(arch_p.stat().st_mtime_ns) if arch_p.is_file() else None
+                        except OSError:
+                            arch_mtime_cache[arch_key] = None
+                    arch_mtime = arch_mtime_cache[arch_key]
+                    if arch_mtime is None:
+                        continue
+
+                    try:
+                        meta = json.loads(r["extra_meta_json"] or "{}")
+                        if not isinstance(meta, dict):
+                            meta = {}
+                    except Exception:
+                        meta = {}
+                    if meta.get("archive_member_missing_mtime") == arch_mtime:
+                        continue
+
+                    if arch_key not in arch_members_cache:
+                        arch_members_cache[arch_key] = probe_archive_member_names_lower(arch_p)
+                    probe_ok, members_set = arch_members_cache[arch_key]
+                    if probe_ok:
+                        m_norm = member.replace("\\", "/").lstrip("/").lower()
+                        if m_norm not in members_set:
+                            stamp_absent.append((mid, arch_mtime))
+                            continue
+                    rehab_ids.append(mid)
+
+                # Apply rehabilitation in short 100-row transactions with rollback & logging
+                for i in range(0, len(rehab_ids), 100):
+                    chunk = rehab_ids[i : i + 100]
+                    ph = ",".join("?" for _ in chunk)
+                    with self.db._lock:
+                        try:
                             self.db._conn.execute(
                                 f"UPDATE models SET is_missing = 0, thumb_pending = 1 WHERE id IN ({ph})",
                                 tuple(chunk),
                             )
                             for mid in chunk:
                                 self.db._sync_fts_row_unlocked(mid)
-                    # Re-queue old 0-face unparsed mesh placeholders and pre-surfel sampled renders
-                    self.db._conn.execute(
-                        "UPDATE models SET thumb_pending = 1 "
-                        "WHERE is_missing = 0 AND ("
-                        "  (COALESCE(face_count, 0) = 0 AND COALESCE(vertex_count, 0) = 0 "
-                        "   AND lower(ext) IN ('.stl', '.obj', '.3mf', '.ply', '.glb', '.drc', '.off') "
-                        "   AND (extra_meta_json IS NULL OR extra_meta_json NOT LIKE '%\"unrenderable_checked_v272\": true%')) "
-                        "  OR (extra_meta_json LIKE '%\"sampled_large_mesh\": true%' "
-                        "   AND extra_meta_json NOT LIKE '%\"surfel_v272\": true%')"
+                            self.db._conn.commit()
+                            self.db._invalidate_caches()
+                        except Exception as exc:
+                            self.db._conn.rollback()
+                            _SCANNER_LOG.warning("Startup heal rehab batch failed: %s", exc)
+                    time.sleep(0.005)
+
+                for i in range(0, len(stamp_absent), 100):
+                    chunk_s = stamp_absent[i : i + 100]
+                    with self.db._lock:
+                        try:
+                            for mid, amtime in chunk_s:
+                                row_m = self.db._conn.execute(
+                                    "SELECT extra_meta_json FROM models WHERE id = ?", (mid,)
+                                ).fetchone()
+                                if not row_m:
+                                    continue
+                                try:
+                                    em = json.loads(row_m["extra_meta_json"] or "{}")
+                                    if not isinstance(em, dict):
+                                        em = {}
+                                except Exception:
+                                    em = {}
+                                em["archive_member_missing_mtime"] = amtime
+                                self.db._conn.execute(
+                                    "UPDATE models SET extra_meta_json = ? WHERE id = ?",
+                                    (json.dumps(em, ensure_ascii=False), mid),
+                                )
+                            self.db._conn.commit()
+                        except Exception as exc:
+                            self.db._conn.rollback()
+                            _SCANNER_LOG.warning("Startup heal stamp-absent batch failed: %s", exc)
+                    time.sleep(0.005)
+
+                with self.db._lock:
+                    cand_rows = self.db._conn.execute(
+                        "SELECT id, ext, mtime_ns, face_count, vertex_count, thumb_path, extra_meta_json, is_missing "
+                        "FROM models WHERE is_missing = 0 AND thumb_pending = 0 AND ("
+                        "  (COALESCE(face_count, 0) = 0 AND COALESCE(vertex_count, 0) = 0) "
+                        "  OR extra_meta_json LIKE '%sampled_large_mesh%' "
+                        "  OR extra_meta_json LIKE '%large_file_deferred%'"
                         ")"
-                    )
-                    self.db._invalidate_caches()
-                    self.db._conn.commit()
+                    ).fetchall()
+
+                requeue_ids: list[int] = []
+                for cr in cand_rows:
+                    tp_str = str(cr["thumb_path"] or "")
+                    try:
+                        tp_ok = bool(tp_str) and Path(tp_str).is_file()
+                    except OSError:
+                        tp_ok = False
+                    if model_needs_thumbnail_regen(dict(cr), tp_ok, THUMB_RENDER_VER):
+                        requeue_ids.append(int(cr["id"]))
+
+                for i in range(0, len(requeue_ids), 100):
+                    chunk_q = requeue_ids[i : i + 100]
+                    ph = ",".join("?" for _ in chunk_q)
+                    with self.db._lock:
+                        try:
+                            self.db._conn.execute(
+                                f"UPDATE models SET thumb_pending = 1 WHERE id IN ({ph})",
+                                tuple(chunk_q),
+                            )
+                            self.db._conn.commit()
+                            self.db._invalidate_caches()
+                        except Exception as exc:
+                            self.db._conn.rollback()
+                            _SCANNER_LOG.warning("Startup heal re-queue batch failed: %s", exc)
+                    time.sleep(0.005)
+
+                with self.db._lock:
                     pending_cnt = int(
                         self.db._conn.execute(
                             "SELECT COUNT(*) AS c FROM models WHERE thumb_pending = 1 AND is_missing = 0"
                         ).fetchone()["c"]
                     )
+
                 if pending_cnt > 0:
                     self._wake_thumb_worker()
-            except Exception:
-                pass
+            except Exception as exc:
+                _SCANNER_LOG.warning("Startup thumbnail heal aborted: %s", exc)
 
         threading.Thread(target=_bg_heal, name="pv-thumb-heal", daemon=True).start()
 

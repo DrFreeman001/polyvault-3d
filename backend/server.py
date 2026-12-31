@@ -64,11 +64,13 @@ from backend.printer_bridge import (
 )
 from backend.printers import list_printer_presets
 from backend.scanner import (
+    THUMB_RENDER_VER,
     ScanManager,
     browse_directory,
     build_classifier_adapter,
     export_organized_library,
     list_system_drives,
+    model_needs_thumbnail_regen,
 )
 from backend.thumbnails import generate_model_thumbnail, render_multiview_sheet_png, set_gpu_config_path
 from backend.watcher import FolderWatchManager
@@ -82,6 +84,88 @@ from backend.windows_thumbnails import (
     install_thumbnail_provider,
     uninstall_thumbnail_provider,
 )
+
+
+def _win32_select_in_explorer(norm_path: str) -> bool:
+    """Select an existing file or folder in Windows Explorer via SHOpenFolderAndSelectItems (immune to spaces/commas)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        ole32 = ctypes.windll.ole32
+        shell32 = ctypes.windll.shell32
+        shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+        hr_init = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        pidl = None
+        try:
+            pidl = shell32.ILCreateFromPathW(norm_path)
+            if not pidl:
+                return False
+            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+            return hr == 0
+        finally:
+            if pidl:
+                shell32.ILFree(pidl)
+            if hr_init in (0, 1):
+                ole32.CoUninitialize()
+    except Exception:
+        return False
+
+
+def _reveal_path_on_windows(target: Path, *, dry_run: bool = False) -> tuple[bool, dict[str, Any]]:
+    """Reveal a file in Windows Explorer without list2cmdline /select, quoting corruption."""
+    norm_path = os.path.normpath(str(target))
+    if any(ch in norm_path for ch in ("\x00", "\r", "\n", '"')):
+        return False, {"error": "Chemin invalide / Invalid path", "path": norm_path}
+
+    cmd = f'explorer.exe /select,"{norm_path}"'
+    if dry_run or os.name != "nt":
+        return True, {"ok": True, "command": cmd, "path": norm_path}
+
+    p = Path(norm_path)
+    try:
+        exists = p.exists()
+    except OSError:
+        exists = False
+
+    if exists:
+        if not _win32_select_in_explorer(norm_path):
+            explorer_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "explorer.exe")
+            # Raw command line string avoids subprocess.list2cmdline quoting "/select,..." before the comma
+            subprocess.Popen(f'"{explorer_exe}" /select,"{norm_path}"')
+        return True, {"ok": True, "command": cmd, "path": norm_path, "selected": True}
+
+    # Walk up at most 3 parent directories if the file was deleted/moved
+    anc = p.parent
+    for _ in range(3):
+        try:
+            if anc and anc != anc.parent and anc.is_dir():
+                anc_str = os.path.normpath(str(anc))
+                os.startfile(anc_str)  # type: ignore[attr-defined]
+                return True, {"ok": True, "command": cmd, "path": anc_str, "opened_parent": True}
+        except OSError:
+            pass
+        if not anc or anc == anc.parent:
+            break
+        anc = anc.parent
+
+    return False, {
+        "error": "Fichier ou dossier introuvable sur le disque / File or folder not found on disk",
+        "path": norm_path,
+    }
+
 
 MIME_MAP: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -860,93 +944,179 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
 
         sub = parts[3]
         if sub == "thumbnail":
-            tpath = Path(model["thumb_path"]) if model["thumb_path"] else None
-            if tpath and not tpath.is_file():
-                alt_webp = tpath.with_suffix(".webp")
-                alt_png = tpath.with_suffix(".png")
-                if alt_webp.is_file():
-                    tpath = alt_webp
-                elif alt_png.is_file():
-                    tpath = alt_png
-
-            extra_meta = model.get("extra_meta") if isinstance(model.get("extra_meta"), dict) else {}
-            ext_low = str(model.get("ext") or "").lower()
-            is_zero_face_mesh = (
-                int(model.get("face_count") or 0) == 0
-                and int(model.get("vertex_count") or 0) == 0
-                and ext_low in (".stl", ".obj", ".3mf", ".ply", ".glb", ".drc", ".off")
-                and not bool(extra_meta.get("unrenderable_checked_v272"))
+            req_lang = (
+                "en"
+                if str(qs.get("lang", [""])[0] or self.headers.get("Accept-Language", "fr")).strip().lower().startswith("en")
+                else "fr"
             )
-            is_old_dotted_sample = bool(extra_meta.get("sampled_large_mesh")) and not bool(extra_meta.get("surfel_v272"))
-            needs_regen = (
-                (not tpath)
-                or (not tpath.is_file())
-                or is_zero_face_mesh
-                or is_old_dotted_sample
-                or bool(extra_meta.get("large_file_deferred"))
-            )
+            thumb_ver = THUMB_RENDER_VER
 
-            if needs_regen:
-                target_tpath = tpath if (tpath and tpath.parent.is_dir()) else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
-                rendered_ok = False
+            def _resolve_tpath(m_row: dict[str, Any]) -> Path | None:
+                tp = Path(m_row["thumb_path"]) if m_row.get("thumb_path") else None
+                if tp and not tp.is_file():
+                    alt_webp = tp.with_suffix(".webp")
+                    alt_png = tp.with_suffix(".png")
+                    if alt_webp.is_file():
+                        return alt_webp
+                    if alt_png.is_file():
+                        return alt_png
+                return tp
+
+            def _needs_regen(m_row: dict[str, Any], tp: Path | None) -> bool:
+                return model_needs_thumbnail_regen(m_row, bool(tp and tp.is_file()), thumb_ver)
+
+            def _send_dynamic_fallback_card(m_row: dict[str, Any]) -> None:
+                from backend.thumbnails import _render_vector_card
+
+                em = m_row.get("extra_meta") if isinstance(m_row.get("extra_meta"), dict) else {}
+                p_raw = str(m_row.get("path") or "")
+                base_p = split_archive_path(p_raw)[0] if is_virtual_archive_path(p_raw) else Path(p_raw)
                 try:
-                    with materialize_model_path(model["path"]) as src:
-                        parsed = parse_3d_file(src, bulk_scan=True) if src.is_file() else None
-                    if parsed is not None:
-                        generate_model_thumbnail(parsed, target_tpath, size=512)
-                        rendered_ok = target_tpath.is_file()
-                        if rendered_ok:
-                            tpath = target_tpath
-                            try:
-                                new_meta = dict(extra_meta)
+                    base_exists = bool(p_raw) and base_p.is_file()
+                except OSError:
+                    base_exists = False
+                if m_row.get("is_missing") or not base_exists:
+                    status_kind: str | None = "missing"
+                elif em.get("large_file_deferred") or em.get("large_archive_deferred"):
+                    status_kind = "deferred"
+                elif str(m_row.get("family") or "") == "cad_brep" or str(m_row.get("ext") or "").lower() in (".scad", ".pycad"):
+                    status_kind = None
+                else:
+                    status_kind = "unavailable"
+                fallback_parsed = ParsedModel(
+                    ext=str(m_row.get("ext") or ".stl"),
+                    family=str(m_row.get("family") or "maker_mesh"),
+                    extra_meta=em,
+                )
+                card_img = _render_vector_card(
+                    fallback_parsed,
+                    256,
+                    transparent=True,
+                    status_kind=status_kind,
+                    lang=req_lang,
+                )
+                import io as _io
+
+                buf = _io.BytesIO()
+                card_img.save(buf, format="PNG", compress_level=1)
+                self._send_bytes(buf.getvalue(), "image/png", cache_control="no-store")
+
+            tpath = _resolve_tpath(model)
+            if _needs_regen(model, tpath):
+                with self.server.scanner._get_thumb_model_lock(model_id):
+                    fresh = self.server.db.get_model(model_id) or model
+                    model = fresh
+                    tpath = _resolve_tpath(fresh)
+                    if _needs_regen(fresh, tpath):
+                        extra_meta = fresh.get("extra_meta") if isinstance(fresh.get("extra_meta"), dict) else {}
+                        expected_path = str(fresh.get("path") or "")
+                        expected_size = int(fresh.get("size_bytes") or 0)
+                        expected_mtime = int(fresh.get("mtime_ns") or 0)
+                        attempt_sig = f"{thumb_ver}:{expected_mtime}"
+                        target_tpath = (
+                            tpath
+                            if (tpath and tpath.parent.is_dir())
+                            else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                        )
+                        tmp_tpath = target_tpath.with_name(
+                            f"{target_tpath.stem}.{secrets.token_hex(6)}.tmp{target_tpath.suffix}"
+                        )
+                        try:
+                            with materialize_model_path(expected_path) as src:
+                                parsed = parse_3d_file(src, bulk_scan=True) if src.is_file() else None
+                            has_embedded = bool(parsed is not None and parsed.embedded_thumb_png)
+                            has_real_render = bool(
+                                parsed is not None
+                                and (parsed.face_count > 0 or parsed.vertex_count > 0 or has_embedded)
+                            )
+                            new_meta = dict(extra_meta)
+                            if parsed is not None:
                                 new_meta.update(parsed.extra_meta or {})
-                                if parsed.face_count > 0:
-                                    new_meta.pop("large_file_deferred", None)
-                                if parsed.face_count == 0 and parsed.vertex_count == 0:
-                                    new_meta["unrenderable_checked_v272"] = True
-                                if new_meta.get("sampled_large_mesh"):
-                                    new_meta["surfel_v272"] = True
-                                new_meta.pop("fast_catalog_pending", None)
+                            new_meta["fast_catalog_pending"] = None
+                            new_meta["thumb_attempt_sig"] = attempt_sig
+                            if has_real_render and parsed is not None:
+                                generate_model_thumbnail(parsed, tmp_tpath, size=512)
+                                if tmp_tpath.is_file():
+                                    new_meta["large_file_deferred"] = None
+                                    new_meta["thumb_ver"] = thumb_ver
+                                    new_meta["has_embedded_thumb"] = True if has_embedded else None
+                                    if new_meta.get("sampled_large_mesh"):
+                                        new_meta["surfel_ver"] = thumb_ver
+                                    accepted = self.server.db.complete_pending_thumbnail(
+                                        model_id,
+                                        geometry_patch={
+                                            "vertex_count": parsed.vertex_count,
+                                            "face_count": parsed.face_count,
+                                            "body_count": parsed.body_count,
+                                            "is_watertight": parsed.is_watertight,
+                                            "is_point_cloud": parsed.is_point_cloud,
+                                            "dim_x": parsed.dim_x,
+                                            "dim_y": parsed.dim_y,
+                                            "dim_z": parsed.dim_z,
+                                            "volume_cm3": parsed.volume_cm3,
+                                            "area_cm2": parsed.area_cm2,
+                                            "can_render_3d": parsed.can_render_3d,
+                                            "thumb_path": str(target_tpath),
+                                            "extra_meta": new_meta,
+                                        },
+                                        expected_path=expected_path,
+                                        expected_size=expected_size,
+                                        expected_mtime=expected_mtime,
+                                    )
+                                    if accepted:
+                                        os.replace(str(tmp_tpath), str(target_tpath))
+                                        tpath = target_tpath
+                                        model = self.server.db.get_model(model_id) or fresh
+                            else:
+                                # Record terminal attempt signature so permanently deferred/corrupt files do not loop
+                                new_meta["has_embedded_thumb"] = None
+                                self.server.db.complete_pending_thumbnail(
+                                    model_id,
+                                    geometry_patch={"extra_meta": new_meta},
+                                    expected_path=expected_path,
+                                    expected_size=expected_size,
+                                    expected_mtime=expected_mtime,
+                                )
+                                model = self.server.db.get_model(model_id) or fresh
+                        except Exception:
+                            try:
                                 self.server.db.complete_pending_thumbnail(
                                     model_id,
                                     geometry_patch={
-                                        "vertex_count": parsed.vertex_count,
-                                        "face_count": parsed.face_count,
-                                        "body_count": parsed.body_count,
-                                        "is_watertight": parsed.is_watertight,
-                                        "is_point_cloud": parsed.is_point_cloud,
-                                        "dim_x": parsed.dim_x,
-                                        "dim_y": parsed.dim_y,
-                                        "dim_z": parsed.dim_z,
-                                        "volume_cm3": parsed.volume_cm3,
-                                        "area_cm2": parsed.area_cm2,
-                                        "can_render_3d": parsed.can_render_3d,
-                                        "thumb_path": str(target_tpath),
-                                        "extra_meta": new_meta,
+                                        "extra_meta": {
+                                            "thumb_attempt_sig": attempt_sig,
+                                            "fast_catalog_pending": None,
+                                        }
                                     },
+                                    expected_path=expected_path,
+                                    expected_size=expected_size,
+                                    expected_mtime=expected_mtime,
                                 )
                             except Exception:
                                 pass
+                        finally:
+                            try:
+                                if tmp_tpath.is_file():
+                                    tmp_tpath.unlink()
+                            except OSError:
+                                pass
+
+            em_cur = model.get("extra_meta") if isinstance(model.get("extra_meta"), dict) else {}
+            is_custom_thumb = "custom" in str(model.get("thumb_path") or "").lower()
+            has_real_visual = (
+                int(model.get("face_count") or 0) > 0
+                or int(model.get("vertex_count") or 0) > 0
+                or bool(model.get("is_point_cloud"))
+                or bool(em_cur.get("has_embedded_thumb"))
+                or str(model.get("ext") or "").lower() in (".blend", ".gcode", ".gco", ".bgcode")
+                or is_custom_thumb
+            )
+            if model.get("is_missing") or (not has_real_visual) or not tpath or not tpath.is_file():
+                try:
+                    _send_dynamic_fallback_card(model)
+                    return
                 except Exception:
                     pass
-                if not rendered_ok and (not tpath or not tpath.is_file()):
-                    # Clean in-memory fallback badge (200 OK) so deleted/unreadable files never show broken <img> icons
-                    try:
-                        from backend.thumbnails import _render_vector_card
-
-                        fallback_parsed = ParsedModel(
-                            ext=str(model.get("ext") or ".stl"),
-                            family=str(model.get("family") or "maker_mesh"),
-                        )
-                        card_img = _render_vector_card(fallback_parsed, 256, transparent=True)
-                        import io as _io
-
-                        buf = _io.BytesIO()
-                        card_img.save(buf, format="PNG", compress_level=1)
-                        self._send_bytes(buf.getvalue(), "image/png", cache_control="no-store")
-                        return
-                    except Exception:
-                        pass
             if tpath and tpath.is_file():
                 ct = MIME_MAP.get(tpath.suffix.lower(), "image/png")
                 self._send_bytes(tpath.read_bytes(), ct, cache_control="no-cache")
@@ -2136,11 +2306,11 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
                     return
                 disk_target = split_archive_path(model["path"])[0] if is_virtual_archive_path(model["path"]) else Path(model["path"])
-                win_path = str(disk_target)
-                cmd = f'explorer.exe /select,"{win_path}"'
-                if not body.get("dry_run") and os.name == "nt":
-                    subprocess.Popen(["explorer.exe", f"/select,{win_path}"])
-                self._send_json({"ok": True, "command": cmd, "path": win_path})
+                ok, payload = _reveal_path_on_windows(disk_target, dry_run=bool(body.get("dry_run")))
+                if ok:
+                    self._send_json(payload)
+                else:
+                    self._send_json(payload, HTTPStatus.NOT_FOUND)
             else:
                 self._send_json({"error": "Endpoint POST inconnu"}, HTTPStatus.NOT_FOUND)
         except Exception:

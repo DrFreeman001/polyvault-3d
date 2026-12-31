@@ -59,8 +59,8 @@ def virtual_display_filename(path_str: str) -> str:
 
 
 def _is_safe_archive_member(member: str) -> bool:
-    """Reject path traversal (..), absolute paths, drive letters, and control characters."""
-    if not member or "\x00" in member:
+    """Reject path traversal (..), absolute paths, drive letters, and all control characters."""
+    if not member or any(ord(ch) < 32 or ord(ch) == 127 for ch in member):
         return False
     norm = member.replace("\\", "/")
     if norm.startswith("/") or norm.startswith("~") or ":" in norm:
@@ -197,6 +197,83 @@ def _list_7z_all_entries_with_crc(archive_path: Path) -> list[tuple[str, int, in
             pass
 
     return []
+
+
+def probe_archive_member_names_lower(archive_path: Path) -> tuple[bool, set[str]]:
+    """Return (listing_succeeded, lowercase_posix_member_names) without any entry size cap.
+
+    Distinguishes a confirmed empty archive ``(True, set())`` from a failed listing ``(False, set())``.
+    """
+    ext = archive_path.suffix.lower()
+    if ext == ".zip":
+        try:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                return True, {
+                    n.replace("\\", "/").lstrip("/").lower()
+                    for n in zf.namelist()
+                    if not n.endswith("/")
+                }
+        except (OSError, zipfile.BadZipFile):
+            return False, set()
+
+    if ext in (".7z", ".rar"):
+        seven_z = find_7z_executable()
+        if seven_z:
+            try:
+                proc = _run_hidden([seven_z, "l", "-slt", "-sccUTF-8", "--", str(archive_path)], timeout=45)
+                if proc.returncode == 0:
+                    members: set[str] = set()
+                    in_items = False
+                    cur: dict[str, str] = {}
+
+                    def _flush() -> None:
+                        p = cur.get("Path", "").replace("\\", "/").lstrip("/")
+                        is_folder = cur.get("Folder", "-") == "+"
+                        attrs = cur.get("Attributes", "")
+                        is_link = "L" in attrs or "l" in attrs or bool(cur.get("Symbolic Link"))
+                        if p and not is_folder and not is_link:
+                            members.add(p.lower())
+
+                    for line in proc.stdout.splitlines():
+                        s = line.strip()
+                        if s == "----------":
+                            in_items = True
+                            cur = {}
+                            continue
+                        if not in_items:
+                            continue
+                        if not s:
+                            if cur:
+                                _flush()
+                                cur = {}
+                            continue
+                        if " = " in line:
+                            k, v = line.split(" = ", 1)
+                            cur[k.strip()] = v.strip()
+                    if cur:
+                        _flush()
+                    return True, members
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        tar_exe = find_tar_executable()
+        if tar_exe:
+            try:
+                proc = _run_hidden([tar_exe, "-tvf", str(archive_path)], timeout=45)
+                if proc.returncode == 0:
+                    members = set()
+                    line_re = re.compile(r"^([\-dlcbps])\S+\s+\S+\s+\S+\s+\S+\s+\d+\s+\S+\s+\S+\s+\S+\s+(.+)$")
+                    for line in proc.stdout.splitlines():
+                        m = line_re.match(line.strip())
+                        if m and m.group(1) == "-":
+                            norm = m.group(2).strip().replace("\\", "/").lstrip("/")
+                            if norm:
+                                members.add(norm.lower())
+                    return True, members
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return False, set()
 
 
 def _list_7z_all_entries(archive_path: Path) -> list[tuple[str, int]]:
@@ -336,25 +413,49 @@ def _safe_extract_zip_member(zf: zipfile.ZipFile, member_name: str, dest_dir: Pa
     return dest_path
 
 
+def _compute_archive_timeout_s(archive_path: Path, member_count: int = 1) -> int:
+    """Compute a unified bounded extraction timeout (60s-300s) scaled by archive size and batch size."""
+    try:
+        arch_mb = archive_path.stat().st_size / (1024 * 1024)
+    except OSError:
+        arch_mb = 50.0
+    return max(60, min(300, int(arch_mb / 8.0) + 45 + min(60, max(0, member_count - 1) // 4)))
+
+
 def _extract_7z_or_rar_members(archive_path: Path, members: list[str], tmp_dir: Path) -> None:
     """Extract only specific validated member paths from .7z/.rar/.zip(Deflate64) into tmp_dir."""
     safe_members = [m for m in members if _is_safe_archive_member(m)]
     if not safe_members:
         raise ValueError("No valid archive members requested")
 
-    try:
-        arch_mb = archive_path.stat().st_size / (1024 * 1024)
-    except OSError:
-        arch_mb = 50.0
-    timeout_s = max(60, min(300, int(arch_mb / 8.0) + 45))
+    timeout_s = _compute_archive_timeout_s(archive_path, len(safe_members))
 
     seven_z = find_7z_executable()
     if seven_z:
-        # 7z e (flat extract into tmp_dir) keeps sidecars (.mtl/.png) next to the main mesh safely
-        cmd = [seven_z, "e", "-y", "-aoa", f"-o{tmp_dir}", "--", str(archive_path.resolve()), *safe_members]
-        proc = _run_hidden(cmd, timeout=timeout_s)
-        if proc.returncode in (0, 1):
-            return
+        # 7z e with @listfile + -spd (literal filenames, no wildcard or leading -/@ switch confusion)
+        Path(tmp_dir).mkdir(parents=True, exist_ok=True)
+        listfile = Path(tmp_dir) / "_pv_single_list.txt"
+        try:
+            listfile.write_text("\n".join(safe_members), encoding="utf-8")
+            cmd = [
+                seven_z,
+                "e",
+                "-y",
+                "-aoa",
+                "-spd",
+                "-scsUTF-8",
+                f"-o{tmp_dir}",
+                str(archive_path.resolve()),
+                f"@{listfile}",
+            ]
+            proc = _run_hidden(cmd, timeout=timeout_s)
+            if proc.returncode in (0, 1):
+                return
+        finally:
+            try:
+                listfile.unlink()
+            except OSError:
+                pass
 
     tar_exe = find_tar_executable()
     if tar_exe:
@@ -370,7 +471,7 @@ def batch_extract_archive_members(
     archive_path: Path,
     members: list[str],
     tmp_dir: Path,
-    timeout: int = 180,
+    timeout: int | None = None,
 ) -> dict[str, Path]:
     """Extract many validated members from .7z/.rar in a single sequential pass, preserving relative paths."""
     safe_members: list[str] = []
@@ -383,6 +484,7 @@ def batch_extract_archive_members(
     if not safe_members:
         return {}
 
+    eff_timeout = timeout if timeout is not None else _compute_archive_timeout_s(archive_path, len(safe_members))
     dest_root = Path(tmp_dir).resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted_ok = False
@@ -397,12 +499,13 @@ def batch_extract_archive_members(
                 "x",
                 "-y",
                 "-aoa",
+                "-spd",
                 "-scsUTF-8",
                 f"-o{dest_root}",
                 str(archive_path.resolve()),
                 f"@{listfile}",
             ]
-            proc = _run_hidden(cmd, timeout=timeout)
+            proc = _run_hidden(cmd, timeout=eff_timeout)
             if proc.returncode in (0, 1):
                 extracted_ok = True
         except (OSError, subprocess.SubprocessError):
@@ -422,7 +525,7 @@ def batch_extract_archive_members(
             for m in safe_members:
                 if chunk and (chunk_chars + len(m) > 12000 or len(chunk) >= 64):
                     try:
-                        _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=timeout)
+                        _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=eff_timeout)
                     except (OSError, subprocess.SubprocessError):
                         pass
                     chunk = []
@@ -431,7 +534,7 @@ def batch_extract_archive_members(
                 chunk_chars += len(m) + 3
             if chunk:
                 try:
-                    _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=timeout)
+                    _run_hidden([tar_exe, "-xf", str(archive_path), "-C", str(dest_root), "--", *chunk], timeout=eff_timeout)
                 except (OSError, subprocess.SubprocessError):
                     pass
 

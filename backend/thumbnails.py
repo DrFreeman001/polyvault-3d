@@ -39,11 +39,11 @@ def _get_transparent_backdrop(px: int) -> Image.Image:
     if px in _TRANSPARENT_BACKDROP_CACHE:
         return _TRANSPARENT_BACKDROP_CACHE[px].copy()
     yy, xx = np.mgrid[0:px, 0:px].astype(np.float32)
-    cx, cy = px * 0.5, px * 0.79
-    rx, ry = max(1.0, px * 0.29), max(1.0, px * 0.085)
+    cx, cy = px * 0.5, px * 0.755
+    rx, ry = max(1.0, px * 0.28), max(1.0, px * 0.072)
     d2 = ((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2
     falloff = np.clip(1.0 - d2, 0.0, 1.0)
-    alpha = (falloff * falloff * 96.0).astype(np.uint8)
+    alpha = (falloff * falloff * 58.0).astype(np.uint8)
     rgba = np.zeros((px, px, 4), dtype=np.uint8)
     rgba[:, :, 0] = 8
     rgba[:, :, 1] = 12
@@ -157,9 +157,13 @@ def _inflate_sampled_micro_surfels(
     fcols: np.ndarray,
     total_faces: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Expand strided sub-pixel micro-triangles into oriented tangent-plane surfels so giant sampled meshes render solid."""
+    """Expand strided sub-pixel micro-triangles into locally density-aware oriented tangent-plane quad surfels."""
     if len(tris) < 32:
         return tris, fcols
+    if len(tris) > 120_000:
+        idx = np.linspace(0, len(tris) - 1, 120_000, dtype=np.int64)
+        tris = tris[idx]
+        fcols = fcols[idx]
     pts = tris.reshape(-1, 3)
     diag = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
     if diag <= 1e-6:
@@ -185,19 +189,29 @@ def _inflate_sampled_micro_surfels(
         raw_len = raw_len[valid]
 
     n = fn_raw / raw_len[:, None]
-    tri_areas = 0.5 * raw_len
-    est_total_area = max(float(tri_areas.sum()) * decim, 0.35 * diag * diag)
-    target_area = (est_total_area / len(tris)) * 2.6
-    r_surfel = float(np.clip(math.sqrt(target_area / 1.2990381), diag * 0.0035, diag * 0.015))
+    try:
+        from scipy.spatial import cKDTree
+
+        k_q = min(5, len(c))
+        dists, _ = cKDTree(c).query(c, k=k_q)
+        d_nn = np.asarray(dists[:, -1], dtype=np.float32)
+        h_local = np.clip(d_nn * 0.82, diag * 0.0022, diag * 0.032)
+    except Exception:
+        tri_areas = 0.5 * raw_len
+        est_total_area = max(float(tri_areas.sum()) * decim, 0.35 * diag * diag)
+        target_area = (est_total_area / len(tris)) * 2.6
+        h_scalar = float(np.clip(math.sqrt(target_area) * 0.55, diag * 0.003, diag * 0.02))
+        h_local = np.full(len(tris), h_scalar, dtype=np.float32)
 
     r_curr = np.sqrt(np.max(np.sum((tris - c[:, None, :]) ** 2, axis=2), axis=1))
-    mask = r_curr < r_surfel
+    mask = r_curr < (h_local * 1.15)
     if not np.any(mask):
         return tris, fcols
 
     n_m = n[mask]
     c_m = c[mask]
     e1_m = e1[mask]
+    h_m = h_local[mask][:, None]
     e1_len = np.linalg.norm(e1_m, axis=1, keepdims=True)
     fallback_axis = np.where(
         np.abs(n_m[:, 0:1]) < 0.9,
@@ -210,13 +224,21 @@ def _inflate_sampled_micro_surfels(
     t1 = t1 / np.maximum(np.linalg.norm(t1, axis=1, keepdims=True), 1e-8)
     t2 = np.cross(n_m, t1)
 
-    p0 = c_m + r_surfel * t1
-    p1 = c_m + r_surfel * (-0.5 * t1 + 0.8660254 * t2)
-    p2 = c_m + r_surfel * (-0.5 * t1 - 0.8660254 * t2)
+    q0 = c_m - h_m * t1 - h_m * t2
+    q1 = c_m + h_m * t1 - h_m * t2
+    q2 = c_m + h_m * t1 + h_m * t2
+    q3 = c_m - h_m * t1 + h_m * t2
+    tri_a = np.stack([q0, q1, q2], axis=1)
+    tri_b = np.stack([q0, q2, q3], axis=1)
 
-    out_tris = tris.copy()
-    out_tris[mask] = np.stack([p0, p1, p2], axis=1)
-    return out_tris.astype(np.float32, copy=False), fcols
+    keep = ~mask
+    if np.any(keep):
+        out_tris = np.concatenate([tris[keep], tri_a, tri_b], axis=0)
+        out_cols = np.concatenate([fcols[keep], fcols[mask], fcols[mask]], axis=0)
+    else:
+        out_tris = np.concatenate([tri_a, tri_b], axis=0)
+        out_cols = np.concatenate([fcols[mask], fcols[mask]], axis=0)
+    return out_tris.astype(np.float32, copy=False), out_cols.astype(np.float32, copy=False)
 
 
 def _prepare_scene_triangles(
@@ -259,10 +281,15 @@ def _prepare_scene_triangles(
         )
 
     verts, faces, fcols = _extract_scene_triangles(parsed.scene, default_rgb)
-    if len(faces) > max_tris:
-        idx = np.linspace(0, len(faces) - 1, max_tris, dtype=np.int64)
+    if len(faces) > eff_max_tris:
+        idx = np.linspace(0, len(faces) - 1, eff_max_tris, dtype=np.int64)
         faces = faces[idx]
         fcols = fcols[idx]
+    if is_sampled_large and len(faces) > 0:
+        tris_s = verts[faces]
+        tris_s, fcols = _inflate_sampled_micro_surfels(tris_s, fcols, int(parsed.face_count or len(faces)))
+        verts = tris_s.reshape(-1, 3)
+        faces = np.arange(len(verts), dtype=np.int64).reshape(-1, 3)
     return verts, faces, fcols
 
 
@@ -473,7 +500,14 @@ def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     return (99, 102, 241)
 
 
-def _render_vector_card(parsed: ParsedModel, size: int, *, transparent: bool = True) -> Image.Image:
+def _render_vector_card(
+    parsed: ParsedModel,
+    size: int,
+    *,
+    transparent: bool = True,
+    status_kind: str | None = None,
+    lang: str = "fr",
+) -> Image.Image:
     bg = _get_transparent_backdrop(size) if transparent else _get_studio_backdrop(size).convert("RGBA")
     spec = get_format_spec(parsed.ext)
     accent = _hex_to_rgb(spec.badge_color if spec else "#38bdf8")
@@ -494,9 +528,9 @@ def _render_vector_card(parsed: ParsedModel, size: int, *, transparent: bool = T
     for k in range(6):
         ang = math.radians(60 * k - 30)
         pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
-    draw.polygon(pts, fill=(22, 29, 44, 215), outline=(*accent, 235), width=max(2, size // 140))
+    draw.polygon(pts, fill=(24, 33, 48, 242), outline=(*accent, 240), width=max(2, size // 140))
     for k in (1, 3, 5):
-        draw.line([(cx, cy), pts[k]], fill=(*accent, 190), width=max(2, size // 170))
+        draw.line([(cx, cy), pts[k]], fill=(*accent, 200), width=max(2, size // 170))
 
     label = (spec.label if spec else parsed.ext.lstrip(".").upper()) or "3D"
     try:
@@ -508,13 +542,36 @@ def _render_vector_card(parsed: ParsedModel, size: int, *, transparent: bool = T
 
     if transparent:
         pill = (int(size * 0.14), int(size * 0.70), int(size * 0.86), int(size * 0.92))
-        draw.rounded_rectangle(pill, radius=max(8, size // 32), fill=(15, 23, 42, 200))
+        draw.rounded_rectangle(
+            pill,
+            radius=max(8, size // 32),
+            fill=(24, 33, 48, 248),
+            outline=(100, 116, 139, 255),
+            width=max(2, size // 160),
+        )
 
-    draw.text((cx, int(size * 0.77)), label, fill=(241, 245, 249, 255), anchor="mm", font=font_lg)
-    sub = "Paramétrique" if parsed.ext == ".scad" else "Catalogue CAO Natif"
-    if parsed.ext == ".scad" and parsed.extra_meta.get("parameters"):
-        sub = f"{len(parsed.extra_meta['parameters'])} paramètres OpenSCAD"
-    draw.text((cx, int(size * 0.86)), sub, fill=(148, 163, 184, 240), anchor="mm", font=font_sm)
+    is_en = str(lang or "fr").lower().startswith("en")
+    if status_kind == "missing":
+        sub = "File not found" if is_en else "Fichier introuvable"
+    elif status_kind == "deferred":
+        sub = "Preview pending" if is_en else "Aperçu en attente"
+    elif status_kind == "unavailable":
+        sub = "Preview unavailable" if is_en else "Aperçu indisponible"
+    elif parsed.ext == ".scad":
+        if parsed.extra_meta.get("parameters"):
+            n_params = len(parsed.extra_meta["parameters"])
+            sub = f"{n_params} OpenSCAD params" if is_en else f"{n_params} paramètres OpenSCAD"
+        else:
+            sub = "Parametric" if is_en else "Paramétrique"
+    elif parsed.ext == ".pycad":
+        sub = "Python CAD" if is_en else "CAO Python"
+    elif parsed.family == "cad_brep":
+        sub = "Native CAD Catalog" if is_en else "Catalogue CAO Natif"
+    else:
+        sub = "Preview unavailable" if is_en else "Aperçu indisponible"
+
+    draw.text((cx, int(size * 0.77)), label, fill=(248, 250, 252, 255), anchor="mm", font=font_lg)
+    draw.text((cx, int(size * 0.86)), sub, fill=(203, 213, 225, 255), anchor="mm", font=font_sm)
     return bg if transparent else bg.convert("RGB")
 
 
