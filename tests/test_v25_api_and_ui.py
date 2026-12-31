@@ -67,7 +67,7 @@ def v25_server(tmp_path: Path):
 
 
 def test_version_ci_and_docker_packaging() -> None:
-    assert __version__ == "2.7.0"
+    assert __version__ == "2.7.1"
     assert MIME_MAP.get(".webp") == "image/webp"
 
     ci_txt = (PROJECT_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -109,7 +109,7 @@ def test_lan_and_tailscale_security_with_strict_csrf(v25_server, monkeypatch: py
         },
     )
     assert status == 200
-    assert json.loads(raw)["version"] == "2.7.0"
+    assert json.loads(raw)["version"] == "2.7.1"
 
     # Tailscale *.ts.net Host + same-host HTTPS Origin
     status, _, _ = _http_req(
@@ -243,7 +243,7 @@ def test_v25_rest_endpoints_and_webp_serving(v25_server) -> None:
     st, _, raw = _http_req(base_url, "/api/system/update-check?edition=general")
     assert st == 200
     upd = json.loads(raw)
-    assert upd["current_version"] == "2.7.0"
+    assert upd["current_version"] == "2.7.1"
 
 
 def test_v25_frontend_controls_present() -> None:

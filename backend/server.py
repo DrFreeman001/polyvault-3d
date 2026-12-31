@@ -32,7 +32,7 @@ from backend import ai_classifier as _ai_classifier_mod
 from backend import draco_engine as _draco_engine_mod
 from backend import thumbnails as _thumbnails_mod
 from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
-from backend.ai_studio import STUDIO_PRESETS, enhance_studio_image
+from backend.ai_studio import STUDIO_PRESETS, enhance_studio_image, get_ai_studio_capabilities
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
 from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
@@ -720,6 +720,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 inv = detect_gpu_inventory(load_gpu_config(gpu_cfg_path), refresh=refresh)
                 inv["studio_presets"] = STUDIO_PRESETS
+                inv["ai_studio"] = get_ai_studio_capabilities(self.server.data_dir / "ai_config.json", gpu_cfg_path)
                 self._send_json(inv)
             elif path == "/api/system/cache-stats":
                 def _scan_dir_stats(target_dir: Path) -> tuple[int, int]:
@@ -1701,16 +1702,24 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                 if not img_data:
                     self._send_json({"error": "image_data requis / required"}, HTTPStatus.BAD_REQUEST)
                     return
+                req_mode = str(body.get("mode", "agy_cli")).strip().lower()
+                if req_mode in ("agy_cli", "local_agent") and not self._is_loopback_client():
+                    self._send_json(
+                        {"error": "Refus de sécurité : agy_cli / local_agent réservé au poste local (loopback)"},
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
                 try:
                     res = enhance_studio_image(
                         img_data,
-                        mode=str(body.get("mode", "gemini")),
+                        mode=req_mode,
                         preset=str(body.get("preset", "packshot_pla")),
                         custom_prompt=str(body.get("custom_prompt", "")),
                         sigma=float(body.get("sigma", 12.0)),
                         ai_config_path=self.server.data_dir / "ai_config.json",
                         gpu_config_path=self.server.data_dir / "gpu_config.json",
                         model_override=body.get("model_override"),
+                        local_agent_url=body.get("local_agent_url"),
                     )
                     saved_thumb = False
                     if bool(body.get("save_as_thumbnail", False)) and res.get("image_data"):

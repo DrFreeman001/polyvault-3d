@@ -28,6 +28,15 @@ AI_PROVIDERS: dict[str, dict[str, Any]] = {
         "is_free": True,
         "needs_key": False,
     },
+    "agy_cli": {
+        "id": "agy_cli",
+        "label_en": "Antigravity CLI (Google AI Ultra Subscription, No Key)",
+        "label_fr": "Antigravity CLI (Abonnement Google AI Ultra, 0 clé API)",
+        "default_model": "gemini-4-hydrogen-low",
+        "env_var": "",
+        "is_free": True,
+        "needs_key": False,
+    },
     "gemini": {
         "id": "gemini",
         "label_en": "Google Gemini Vision (Free AI Studio Tier & Pro)",
@@ -117,6 +126,7 @@ def load_ai_config(config_path: Path, mask_secret: bool = True) -> dict[str, Any
         "base_url": str(raw.get("base_url") or pinfo.get("base_url", "")),
         "has_key": bool(effective_key),
         "image_model": str(raw.get("image_model") or "gemini-2.5-flash-image"),
+        "local_agent_url": str(raw.get("local_agent_url") or "http://127.0.0.1:7860"),
         "has_image_key": bool(str(raw.get("image_api_key") or "").strip() or (prov == "gemini" and effective_key) or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
         "providers": list(AI_PROVIDERS.values()),
     }
@@ -150,6 +160,7 @@ def save_ai_config(config_path: Path, payload: dict[str, Any]) -> dict[str, Any]
         "base_url": str(payload.get("base_url") if payload.get("base_url") is not None else pinfo.get("base_url", "")).strip(),
         "api_key": final_key,
         "image_model": str(payload.get("image_model") or existing.get("image_model") or "gemini-2.5-flash-image").strip(),
+        "local_agent_url": str(payload.get("local_agent_url") or existing.get("local_agent_url") or "http://127.0.0.1:7860").strip(),
         "image_api_key": final_img_key,
     }
     config_path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,6 +378,50 @@ def classify_shape_with_ai(
             {"x-api-key": api_key, "anthropic-version": "2023-06-01"},
         )
         raw_text = resp["content"][0]["text"]
+    elif provider == "agy_cli":
+        import subprocess
+        import tempfile
+
+        from backend.ai_studio import find_agy_cli
+
+        agy_bin = find_agy_cli()
+        if not agy_bin:
+            res = _offline_geometry_analyze(model_record)
+            res["fallback_notice"] = "Antigravity CLI (agy) not found; used offline geometric analyzer."
+            return res
+        with tempfile.TemporaryDirectory(prefix="pv_agy_cls_") as tmpdir:
+            sheet_path = Path(tmpdir) / "sheet.png"
+            sheet_path.write_bytes(png_bytes)
+            agy_prompt = (
+                f"Inspect the 4-angle 3D model render at {sheet_path} using read_file and answer with ONLY the JSON object requested below:\n{prompt}"
+            )
+            proc = subprocess.run(
+                [
+                    agy_bin,
+                    "-p",
+                    agy_prompt,
+                    "--model",
+                    model_name,
+                    "--mode",
+                    "auto",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--output-format",
+                    "json",
+                    "--print-timeout",
+                    "90s",
+                ],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                timeout=105,
+                check=False,
+            )
+            try:
+                envelope = json.loads((proc.stdout or "").strip())
+                raw_text = str(envelope.get("response") or "")
+            except Exception:
+                raw_text = proc.stdout or ""
     elif provider == "ollama_local":
         base = str(config.get("base_url") or "http://127.0.0.1:11434").rstrip("/")
         resp = _post_json(

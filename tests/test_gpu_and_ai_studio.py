@@ -229,3 +229,60 @@ def test_gpu_and_ai_studio_http_endpoints_and_security(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_agy_cli_local_agent_and_2x_superres(tmp_path: Path) -> None:
+    from backend.ai_studio import decode_data_url_image, find_agy_cli
+
+    sample = Image.fromarray(np.full((64, 64, 3), 110, dtype=np.uint8), mode="RGB")
+    data_url = encode_image_data_url(sample, "PNG")
+
+    # 1. Local GPU 2x Super-Resolution
+    res2x = enhance_studio_image(data_url, mode="local_gpu_2x", gpu_config_path=tmp_path / "gpu.json")
+    out2x = decode_data_url_image(res2x["image_data"])
+    assert out2x.size == (128, 128)
+
+    # 2. Local agent SSRF guard rejects non-loopback host
+    with pytest.raises(ValueError, match="loopback"):
+        enhance_studio_image(data_url, mode="local_agent", local_agent_url="http://evil.example:7860")
+
+    # 3. Mocked local Forge/A1111 img2img on loopback
+    fake_buf = io.BytesIO()
+    Image.fromarray(np.full((64, 64, 3), 190, dtype=np.uint8), mode="RGB").save(fake_buf, format="PNG")
+    fake_forge_resp = json.dumps({"images": [base64.b64encode(fake_buf.getvalue()).decode("ascii")]}).encode("utf-8")
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return fake_forge_resp
+
+    with patch("urllib.request.urlopen", return_value=_FakeResp()):
+        res_la = enhance_studio_image(data_url, mode="local_agent", local_agent_url="http://127.0.0.1:7860")
+    assert res_la["engine"] == "local_diffusion_agent"
+    assert res_la["image_data"].startswith("data:image/png;base64,")
+
+    # 4. Mocked Antigravity CLI (agy -p) subprocess writing output.png
+    def _fake_subproc(cmd, cwd=None, **kwargs):
+        out_p = Path(cwd) / "output.png"
+        Image.fromarray(np.full((128, 128, 3), 220, dtype=np.uint8), mode="RGB").save(out_p, format="PNG")
+
+        class _P:
+            returncode = 0
+            stdout = json.dumps({"status": "SUCCESS", "response": str(out_p)})
+            stderr = ""
+
+        return _P()
+
+    with patch("backend.ai_studio.find_agy_cli", return_value="agy.exe"), patch(
+        "subprocess.run", side_effect=_fake_subproc
+    ):
+        res_agy = enhance_studio_image(data_url, mode="agy_cli", preset="packshot_pla")
+    assert res_agy["engine"] == "agy_cli_nano_banana"
+    assert decode_data_url_image(res_agy["image_data"]).size == (128, 128)
+    # Also ensure find_agy_cli runs cleanly without raising
+    _ = find_agy_cli()

@@ -569,6 +569,10 @@ export const TRANSLATIONS = {
     toast_gpu_saved: "Réglages GPU appliqués !",
     toast_gpu_thumb_ok: "Miniature regénérée sur GPU Vulkan PBR !",
     toast_ai_studio_ok: "Rendu Studio IA généré !",
+    ai_studio_mode_agy: "🚀 Antigravity CLI (Nano Banana — Abonnement Ultra, 0 clé)",
+    ai_studio_mode_local2x: "⚡ GPU Local DirectML ×2 (Super-Résolution)",
+    ai_studio_mode_local_agent: "🖥️ Agent Local Diffusion (Forge / A1111 :7860)",
+    ai_local_agent_url_label: "URL Agent Local Diffusion (Forge / A1111, loopback uniquement)",
   },
   en: {
     page_title: "PolyVault 3D — Universal 3D Model Library",
@@ -1114,6 +1118,10 @@ export const TRANSLATIONS = {
     toast_gpu_saved: "GPU settings applied!",
     toast_gpu_thumb_ok: "Thumbnail re-rendered on Vulkan PBR GPU!",
     toast_ai_studio_ok: "AI Studio render generated!",
+    ai_studio_mode_agy: "🚀 Antigravity CLI (Nano Banana — Ultra Subscription, 0 Key)",
+    ai_studio_mode_local2x: "⚡ Local DirectML GPU 2× (Super-Resolution)",
+    ai_studio_mode_local_agent: "🖥️ Local Diffusion Agent (Forge / A1111 :7860)",
+    ai_local_agent_url_label: "Local Diffusion Agent URL (Forge / A1111, loopback only)",
   },
 };
 

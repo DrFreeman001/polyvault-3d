@@ -1870,9 +1870,10 @@ async function refreshGpuSettingsPanel() {
     const pillEl = document.getElementById("ai-studio-gpu-pill");
     const actR = inv.active_renderer || {};
     const actAi = inv.active_ai || {};
-    const summaryText = `3D: ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · IA: ${actAi.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}`;
+    const agyTag = inv.ai_studio?.agy_cli_available ? " · agy CLI ✓" : "";
+    const summaryText = `3D: ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · IA: ${actAi.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}${agyTag}`;
     if (sumEl) sumEl.textContent = summaryText;
-    if (pillEl) pillEl.textContent = `⚡ ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · ${actAi.mode === "directml" ? "DirectML" : (actAi.mode || "CPU").toUpperCase()}`;
+    if (pillEl) pillEl.textContent = `⚡ ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · ${actAi.mode === "directml" ? "DirectML" : (actAi.mode || "CPU").toUpperCase()}${agyTag}`;
     if (rSel && inv.config?.renderer_backend) rSel.value = inv.config.renderer_backend;
     if (aiSel && inv.config?.ai_device) aiSel.value = inv.config.ai_device;
     if (aSel) {
@@ -1902,6 +1903,8 @@ async function openAiModal() {
   document.getElementById("ai-baseurl-input").value = cfg.base_url || "";
   const imgModelInp = document.getElementById("ai-image-model-input");
   if (imgModelInp) imgModelInp.value = cfg.image_model || "gemini-2.5-flash-image";
+  const localAgentInp = document.getElementById("ai-local-agent-url");
+  if (localAgentInp) localAgentInp.value = cfg.local_agent_url || "http://127.0.0.1:7860";
   sel._providers = cfg.providers || [];
   refreshOllamaStatusBadge();
   refreshGpuSettingsPanel();
@@ -2548,6 +2551,7 @@ function bindEvents() {
       api_key: document.getElementById("ai-apikey-input").value,
       base_url: document.getElementById("ai-baseurl-input").value,
       image_model: document.getElementById("ai-image-model-input")?.value || "gemini-2.5-flash-image",
+      local_agent_url: document.getElementById("ai-local-agent-url")?.value || "http://127.0.0.1:7860",
     });
     document.getElementById("ai-modal").hidden = true;
     showToast(t("toast_ai_saved"));

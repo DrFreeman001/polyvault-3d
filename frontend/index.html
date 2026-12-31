@@ -462,8 +462,11 @@
               <div id="ai-studio-gpu-pill" class="gpu-status-pill" data-i18n="gpu_detecting">⚡ Détection GPU…</div>
               <label class="field-label" for="ai-studio-mode" data-i18n="ai_studio_engine_label">Moteur de rendu</label>
               <select id="ai-studio-mode" class="input-ctrl full-width">
-                <option value="gemini" data-i18n="ai_studio_mode_gemini">✨ Google Gemini Image (Photoréaliste)</option>
+                <option value="agy_cli" data-i18n="ai_studio_mode_agy">🚀 Antigravity CLI (Nano Banana — Abonnement Ultra, 0 clé)</option>
                 <option value="local_gpu" data-i18n="ai_studio_mode_local">⚡ GPU Local DirectML (FFDNet + Netteté)</option>
+                <option value="local_gpu_2x" data-i18n="ai_studio_mode_local2x">⚡ GPU Local DirectML ×2 (Super-Résolution)</option>
+                <option value="local_agent" data-i18n="ai_studio_mode_local_agent">🖥️ Agent Local Diffusion (Forge / A1111 :7860)</option>
+                <option value="gemini" data-i18n="ai_studio_mode_gemini">✨ Google Gemini Image API (Clé AI Studio)</option>
               </select>
               <label class="field-label" for="ai-studio-preset" data-i18n="ai_studio_preset_label">Style de rendu</label>
               <select id="ai-studio-preset" class="input-ctrl full-width">
@@ -975,6 +978,9 @@
 
         <label class="field-label" for="ai-image-model-input" data-i18n="ai_image_model_label">Modèle Gemini Image (Rendu Studio IA)</label>
         <input id="ai-image-model-input" type="text" class="input-ctrl full-width" value="gemini-2.5-flash-image" placeholder="gemini-2.5-flash-image" />
+
+        <label class="field-label" for="ai-local-agent-url" data-i18n="ai_local_agent_url_label">URL Agent Local Diffusion (Forge / A1111, loopback uniquement)</label>
+        <input id="ai-local-agent-url" type="text" class="input-ctrl full-width" value="http://127.0.0.1:7860" placeholder="http://127.0.0.1:7860" />
 
         <p class="muted" style="margin-top:12px;font-size:12px;" data-i18n="ai_sub_note"></p>
         <div class="dialog-footer-bar">
