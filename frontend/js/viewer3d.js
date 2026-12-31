@@ -55,11 +55,22 @@ const VIEWER_COLORS = {
 };
 
 const MATERIAL_PRESETS = {
-  engineering: { color: 0xb8c4d0, metalness: 0.16, roughness: 0.46 },
-  titanium: { color: 0x9fb3c8, metalness: 0.45, roughness: 0.34 },
-  ceramic: { color: 0xdce4ee, metalness: 0.06, roughness: 0.32 },
-  gold: { color: 0xeab308, metalness: 0.65, roughness: 0.28 },
-  emerald: { color: 0x10b981, metalness: 0.25, roughness: 0.32 },
+  pla_matte: { color: 0xcad6e2, metalness: 0.02, roughness: 0.68, clearcoat: 0.0, clearcoatRoughness: 0.7 },
+  pla_silk: { color: 0x7dd3fc, metalness: 0.32, roughness: 0.24, clearcoat: 0.45, clearcoatRoughness: 0.22 },
+  resin_sla: { color: 0x475569, metalness: 0.04, roughness: 0.26, clearcoat: 0.75, clearcoatRoughness: 0.16 },
+  brushed_alu: { color: 0xcbd5e1, metalness: 0.82, roughness: 0.28, clearcoat: 0.1, clearcoatRoughness: 0.3 },
+  engineering: { color: 0xb8c4d0, metalness: 0.16, roughness: 0.46, clearcoat: 0.0, clearcoatRoughness: 0.5 },
+  titanium: { color: 0x9fb3c8, metalness: 0.52, roughness: 0.30, clearcoat: 0.15, clearcoatRoughness: 0.25 },
+  ceramic: { color: 0xe6edf5, metalness: 0.04, roughness: 0.22, clearcoat: 0.65, clearcoatRoughness: 0.12 },
+  gold: { color: 0xeab308, metalness: 0.78, roughness: 0.24, clearcoat: 0.2, clearcoatRoughness: 0.18 },
+  emerald: { color: 0x10b981, metalness: 0.22, roughness: 0.28, clearcoat: 0.5, clearcoatRoughness: 0.2 },
+  wood: { color: 0xb47b49, metalness: 0.0, roughness: 0.74, clearcoat: 0.08, clearcoatRoughness: 0.55 },
+};
+
+const LIGHTING_RIGS = {
+  studio: { key: 1.75, fill: 0.78, rim: 0.68, hemi: 0.58, exposure: 1.06, keyPos: [110, 175, 115] },
+  dramatic: { key: 2.35, fill: 0.35, rim: 1.25, hemi: 0.32, exposure: 1.12, keyPos: [135, 150, 80] },
+  cad_bright: { key: 1.55, fill: 1.15, rim: 0.55, hemi: 0.88, exposure: 1.10, keyPos: [90, 200, 130] },
 };
 
 const DEFAULT_MATTE_TINT = 0xd2dce7;
@@ -224,8 +235,11 @@ export class Studio3DViewer {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.04;
+    this.renderer.toneMappingExposure = 1.06;
     this.renderer.localClippingEnabled = true;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.lightingRig = "studio";
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(colors.background);
@@ -246,10 +260,23 @@ export class Studio3DViewer {
     this._onControlsActivity = () => this._wakeForInteraction();
     this.controls.addEventListener("change", this._onControlsActivity);
 
-    // Three-point studio lighting + hemisphere ambient
-    this.keyLight = new THREE.DirectionalLight(colors.keyLight, 1.65);
-    this.keyLight.position.set(110, 170, 115);
+    // Three-point studio lighting + hemisphere ambient + real soft shadows
+    this.keyLight = new THREE.DirectionalLight(colors.keyLight, 1.75);
+    this.keyLight.position.set(110, 175, 115);
+    this.keyLight.castShadow = true;
+    this.keyLight.shadow.mapSize.width = 2048;
+    this.keyLight.shadow.mapSize.height = 2048;
+    this.keyLight.shadow.bias = -0.00045;
+    this.keyLight.shadow.normalBias = 0.025;
+    this.keyLight.shadow.radius = 3.0;
+    this.keyLight.shadow.camera.near = 1;
+    this.keyLight.shadow.camera.far = 650;
+    this.keyLight.shadow.camera.left = -120;
+    this.keyLight.shadow.camera.right = 120;
+    this.keyLight.shadow.camera.top = 120;
+    this.keyLight.shadow.camera.bottom = -120;
     this.scene.add(this.keyLight);
+    this.scene.add(this.keyLight.target);
 
     this.fillLight = new THREE.DirectionalLight(colors.fillLight, 0.72);
     this.fillLight.position.set(-125, 65, -80);
@@ -278,6 +305,16 @@ export class Studio3DViewer {
     this._contactShadowMesh.position.y = -0.05;
     this._contactShadowMesh.renderOrder = -1;
     this.scene.add(this._contactShadowMesh);
+
+    const shadowPlaneGeom = new THREE.PlaneGeometry(420, 420);
+    shadowPlaneGeom.rotateX(-Math.PI / 2);
+    const shadowPlaneMat = new THREE.ShadowMaterial({
+      opacity: this.theme === "light" ? 0.18 : 0.34,
+    });
+    this._shadowCatcherMesh = new THREE.Mesh(shadowPlaneGeom, shadowPlaneMat);
+    this._shadowCatcherMesh.position.y = 0.005;
+    this._shadowCatcherMesh.receiveShadow = true;
+    this.scene.add(this._shadowCatcherMesh);
 
     this.rootGroup = new THREE.Group();
     this.scene.add(this.rootGroup);
@@ -506,6 +543,10 @@ export class Studio3DViewer {
       this._contactShadowMesh.material.map = this._contactShadowTex;
       this._contactShadowMesh.material.needsUpdate = true;
       oldTex?.dispose?.();
+    }
+    if (this._shadowCatcherMesh && this._shadowCatcherMesh.material) {
+      this._shadowCatcherMesh.material.opacity = next === "light" ? 0.18 : 0.34;
+      this._shadowCatcherMesh.material.needsUpdate = true;
     }
 
     if (this.bboxHelper && this.bboxHelper.material) {
@@ -864,10 +905,73 @@ export class Studio3DViewer {
     this.modelRadius = Math.max(Number.isFinite(sphere.radius) ? sphere.radius : 50, 10);
     this.modelCenter.copy(isFiniteVec3(sphere.center) ? sphere.center : new THREE.Vector3(0, 25, 0));
 
+    this.rootGroup.traverse((node) => {
+      if (node.isMesh) {
+        node.castShadow = true;
+        node.receiveShadow = true;
+      }
+    });
+    this._fitShadowFrustum();
+
     this.applyAppearance();
     this.setCameraPreset("iso");
     this._renderNow();
     return true;
+  }
+
+  _fitShadowFrustum() {
+    if (!this.keyLight || !this.keyLight.shadow) return;
+    const r = Math.max(20, this.modelRadius * 1.45);
+    const c = this.modelCenter;
+    const rig = LIGHTING_RIGS[this.lightingRig] || LIGHTING_RIGS.studio;
+    const kDir = new THREE.Vector3(...rig.keyPos).normalize();
+    this.keyLight.position.copy(c).addScaledVector(kDir, r * 2.6);
+    this.keyLight.target.position.copy(c);
+    this.keyLight.target.updateMatrixWorld();
+    const sc = this.keyLight.shadow.camera;
+    sc.left = -r;
+    sc.right = r;
+    sc.top = r;
+    sc.bottom = -r;
+    sc.near = Math.max(0.5, r * 0.25);
+    sc.far = r * 6.5;
+    sc.updateProjectionMatrix();
+    if (this._shadowCatcherMesh) {
+      const s = Math.max(1, (r * 3.2) / 420);
+      this._shadowCatcherMesh.scale.set(s, 1, s);
+    }
+  }
+
+  setLightingRig(preset) {
+    const key = LIGHTING_RIGS[preset] ? preset : "studio";
+    this.lightingRig = key;
+    const rig = LIGHTING_RIGS[key];
+    this.keyLight.intensity = rig.key;
+    this.fillLight.intensity = rig.fill;
+    this.rimLight.intensity = rig.rim;
+    this.hemiLight.intensity = rig.hemi;
+    this.renderer.toneMappingExposure = rig.exposure;
+    this._fitShadowFrustum();
+    this._renderNow();
+  }
+
+  getGpuRendererInfo() {
+    try {
+      const gl = this.renderer.getContext();
+      const ext = gl?.getExtension?.("WEBGL_debug_renderer_info");
+      if (ext) {
+        return {
+          vendor: String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) || ""),
+          renderer: String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || ""),
+        };
+      }
+      return {
+        vendor: String(gl?.getParameter?.(gl.VENDOR) || ""),
+        renderer: String(gl?.getParameter?.(gl.RENDERER) || "WebGL2"),
+      };
+    } catch {
+      return { vendor: "", renderer: "WebGL2" };
+    }
   }
 
   getPartsList() {
@@ -1427,10 +1531,12 @@ export class Studio3DViewer {
     if (!preset) return null;
     let mat = this._presetMaterials.get(mode);
     if (!mat) {
-      mat = new THREE.MeshStandardMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: preset.color,
         metalness: preset.metalness,
         roughness: preset.roughness,
+        clearcoat: preset.clearcoat || 0.0,
+        clearcoatRoughness: preset.clearcoatRoughness ?? 0.3,
         side: THREE.DoubleSide,
       });
       this._presetMaterials.set(mode, mat);
@@ -1494,5 +1600,27 @@ export class Studio3DViewer {
   captureThumbnailDataURL() {
     this._renderNow();
     return this.canvas.toDataURL("image/png");
+  }
+
+  captureStudioPngDataUrl(hideHelpers = true) {
+    const prevGrid = this.gridHelper ? this.gridHelper.visible : false;
+    const prevBbox = this.bboxHelper ? this.bboxHelper.visible : false;
+    const prevBed = this.bedGroup ? this.bedGroup.visible : false;
+    if (hideHelpers) {
+      if (this.gridHelper) this.gridHelper.visible = false;
+      if (this.bboxHelper) this.bboxHelper.visible = false;
+      if (this.bedGroup) this.bedGroup.visible = false;
+    }
+    try {
+      this._renderNow();
+      return this.canvas.toDataURL("image/png");
+    } finally {
+      if (hideHelpers) {
+        if (this.gridHelper) this.gridHelper.visible = prevGrid;
+        if (this.bboxHelper) this.bboxHelper.visible = prevBbox;
+        if (this.bedGroup) this.bedGroup.visible = prevBed;
+        this._renderNow();
+      }
+    }
   }
 }

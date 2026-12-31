@@ -116,12 +116,16 @@ def load_ai_config(config_path: Path, mask_secret: bool = True) -> dict[str, Any
         "model": str(raw.get("model") or pinfo["default_model"]),
         "base_url": str(raw.get("base_url") or pinfo.get("base_url", "")),
         "has_key": bool(effective_key),
+        "image_model": str(raw.get("image_model") or "gemini-2.5-flash-image"),
+        "has_image_key": bool(str(raw.get("image_api_key") or "").strip() or (prov == "gemini" and effective_key) or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
         "providers": list(AI_PROVIDERS.values()),
     }
     if mask_secret:
         out["api_key_masked"] = _mask_key(effective_key)
+        out["image_api_key_masked"] = _mask_key(str(raw.get("image_api_key") or ""))
     else:
         out["api_key"] = effective_key
+        out["image_api_key"] = str(raw.get("image_api_key") or "")
     return out
 
 
@@ -134,11 +138,19 @@ def save_ai_config(config_path: Path, payload: dict[str, Any]) -> dict[str, Any]
 
     new_key = payload.get("api_key")
     final_key = existing.get("api_key", "") if (new_key is None or str(new_key).startswith("••••")) else str(new_key).strip()
+    new_img_key = payload.get("image_api_key")
+    final_img_key = (
+        existing.get("image_api_key", "")
+        if (new_img_key is None or str(new_img_key).startswith("••••"))
+        else str(new_img_key).strip()
+    )
     to_save = {
         "provider": prov,
         "model": str(payload.get("model") or pinfo["default_model"]).strip(),
         "base_url": str(payload.get("base_url") if payload.get("base_url") is not None else pinfo.get("base_url", "")).strip(),
         "api_key": final_key,
+        "image_model": str(payload.get("image_model") or existing.get("image_model") or "gemini-2.5-flash-image").strip(),
+        "image_api_key": final_img_key,
     }
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(json.dumps(to_save, indent=2), encoding="utf-8")

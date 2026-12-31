@@ -32,6 +32,11 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.7.0
+- **Vulkan 1.4 (`wgpu`) 4× MSAA PBR GPU Thumbnailer**: Replaces flat CPU rasterization with smooth crease-aware normals, Cook-Torrance GGX PBR, 3-point studio lighting, procedural IBL reflections, height contact AO, and ACES Filmic tone mapping (`~8–25×` faster on Intel Arc / AMD Radeon / NVIDIA GPUs, with automatic CPU fallback).
+- **Upgraded Studio 3D WebGL2 Viewport**: Real-time `PCFSoftShadowMap` (`2048×2048`) directional shadows + ground shadow catcher, 10 physical material finishes (*Matte PLA, Silk PLA, SLA Resin, CNC Brushed Aluminum, Titanium, Ceramic, Gold, Emerald, Wood*), and 3 lighting rigs (*Studio Softbox, Dramatic Rim, Bright CAD*).
+- **AI Studio Render & Multi-Vendor GPU Panel**: Opt-in **Google Gemini Image** (`gemini-2.5-flash-image`) photorealistic packshot/hero rendering + 100% local **ONNX Runtime DirectML** (`MIT FFDNet-Gray` on Intel Arc & AMD Radeon iGPU; NVIDIA CUDA auto-activates when present), with an interactive Before/After split comparator and 1-click Save as Thumbnail.
+
 ### What's New in v2.6.0
 - **Astra + Opus 5.6 Artistic & UI Overhaul (WCAG 2.2 AA 62/62)**: Precision-refined studio dark palette passing 62/62 WCAG 2.2 AA contrast checks, sharper card hierarchy, cleaner toolbar ergonomics, and zero-clipping responsive layouts.
 - **Transparent RGBA Studio Thumbnails**: Cut-out RGBA PNG/WebP studio thumbnails rendered on clean alpha backgrounds so 3D parts float naturally over every card surface.

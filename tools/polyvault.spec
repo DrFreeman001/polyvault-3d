@@ -4,7 +4,7 @@ import importlib.util
 import os
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_dynamic_libs
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules
 
 root = Path(SPECPATH).parent
 datas = [
@@ -19,9 +19,10 @@ thumb_dll = root / "build" / "win_thumb" / "PolyVaultThumbProvider.dll"
 if thumb_dll.is_file():
     binaries.append((str(thumb_dll), "."))
 
-for pkg in ("DracoPy", "manifold3d"):
+for pkg in ("DracoPy", "manifold3d", "wgpu", "onnxruntime"):
     if importlib.util.find_spec(pkg) is not None:
         binaries += collect_dynamic_libs(pkg)
+        datas += collect_data_files(pkg)
 
 hiddenimports = [
     "backend",
@@ -32,10 +33,13 @@ hiddenimports = [
     "backend.formats",
     "backend.classifier",
     "backend.ai_classifier",
+    "backend.ai_studio",
     "backend.archive_vfs",
     "backend.auto_updater",
     "backend.backup_sync",
     "backend.draco_engine",
+    "backend.gpu_runtime",
+    "backend.gpu_thumbnailer",
     "backend.integrations",
     "backend.mesh_doctor",
     "backend.organizer",
@@ -52,7 +56,13 @@ hiddenimports = [
     "DracoPy",
     "manifold3d",
     "mapbox_earcut",
+    "wgpu",
+    "onnxruntime",
 ]
+
+for pkg in ("wgpu",):
+    if importlib.util.find_spec(pkg) is not None:
+        hiddenimports += collect_submodules(pkg)
 
 excludes = [
     "tkinter",

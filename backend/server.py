@@ -32,10 +32,13 @@ from backend import ai_classifier as _ai_classifier_mod
 from backend import draco_engine as _draco_engine_mod
 from backend import thumbnails as _thumbnails_mod
 from backend.ai_classifier import AIBatchManager, classify_shape_with_ai, load_ai_config, save_ai_config
+from backend.ai_studio import STUDIO_PRESETS, enhance_studio_image
 from backend.archive_vfs import is_virtual_archive_path, materialize_model_path, split_archive_path
 from backend.database import LibraryDatabase
 from backend.draco_engine import DracoBatchManager, DracoEncodeSettings, estimate_draco_savings
 from backend.formats import list_formats_grouped
+from backend.gpu_runtime import detect_gpu_inventory, load_gpu_config, save_gpu_config
+from backend.gpu_thumbnailer import reset_wgpu_thumbnailer
 from backend.integrations import (
     convert_model_to_bytes,
     list_external_apps,
@@ -67,7 +70,7 @@ from backend.scanner import (
     export_organized_library,
     list_system_drives,
 )
-from backend.thumbnails import generate_model_thumbnail, render_multiview_sheet_png
+from backend.thumbnails import generate_model_thumbnail, render_multiview_sheet_png, set_gpu_config_path
 from backend.watcher import FolderWatchManager
 from backend.windows_context_menu import (
     get_context_menu_status,
@@ -711,6 +714,13 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         "model_ids": [],
                         "candidates": [],
                     })
+            elif path == "/api/system/gpu":
+                gpu_cfg_path = self.server.data_dir / "gpu_config.json"
+                set_gpu_config_path(gpu_cfg_path)
+                refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                inv = detect_gpu_inventory(load_gpu_config(gpu_cfg_path), refresh=refresh)
+                inv["studio_presets"] = STUDIO_PRESETS
+                self._send_json(inv)
             elif path == "/api/system/cache-stats":
                 def _scan_dir_stats(target_dir: Path) -> tuple[int, int]:
                     count = 0
@@ -1253,6 +1263,14 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     self._send_json(res)
                 except (OSError, ValueError) as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path == "/api/system/gpu":
+                gpu_cfg_path = self.server.data_dir / "gpu_config.json"
+                cfg = save_gpu_config(gpu_cfg_path, body if isinstance(body, dict) else {})
+                set_gpu_config_path(gpu_cfg_path)
+                reset_wgpu_thumbnailer()
+                inv = detect_gpu_inventory(cfg, refresh=True)
+                inv["studio_presets"] = STUDIO_PRESETS
+                self._send_json(inv)
             elif path == "/api/ai/config":
                 self._send_json(save_ai_config(self.server.data_dir / "ai_config.json", body))
             elif path == "/api/models/batch-ai-classify":
@@ -1654,6 +1672,59 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     dry_run=bool(body.get("dry_run", True)),
                 )
                 self._send_json(res)
+            elif path.startswith("/api/models/") and path.endswith("/render-gpu-thumb"):
+                model_id = int(path.split("/")[3])
+                model = self.server.db.get_model(model_id)
+                if not model:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                gpu_cfg_path = self.server.data_dir / "gpu_config.json"
+                set_gpu_config_path(gpu_cfg_path)
+                try:
+                    with materialize_model_path(model["path"]) as src:
+                        if not src.is_file():
+                            self._send_json({"error": "Fichier source absent"}, HTTPStatus.NOT_FOUND)
+                            return
+                        parsed = parse_3d_file(src)
+                    tpath = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                    generate_model_thumbnail(parsed, tpath, size=512)
+                    self._send_json({"ok": True, "thumb_url": f"/api/models/{model_id}/thumb?t={int(time.time() * 1000)}"})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            elif path.startswith("/api/models/") and path.endswith("/ai-studio-render"):
+                model_id = int(path.split("/")[3])
+                model = self.server.db.get_model(model_id)
+                if not model:
+                    self._send_json({"error": "Modèle introuvable"}, HTTPStatus.NOT_FOUND)
+                    return
+                img_data = str(body.get("image_data", "")).strip()
+                if not img_data:
+                    self._send_json({"error": "image_data requis / required"}, HTTPStatus.BAD_REQUEST)
+                    return
+                try:
+                    res = enhance_studio_image(
+                        img_data,
+                        mode=str(body.get("mode", "gemini")),
+                        preset=str(body.get("preset", "packshot_pla")),
+                        custom_prompt=str(body.get("custom_prompt", "")),
+                        sigma=float(body.get("sigma", 12.0)),
+                        ai_config_path=self.server.data_dir / "ai_config.json",
+                        gpu_config_path=self.server.data_dir / "gpu_config.json",
+                        model_override=body.get("model_override"),
+                    )
+                    saved_thumb = False
+                    if bool(body.get("save_as_thumbnail", False)) and res.get("image_data"):
+                        raw_b64 = res["image_data"].split(",", 1)[1] if "," in res["image_data"] else res["image_data"]
+                        tpath = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                        tpath.parent.mkdir(parents=True, exist_ok=True)
+                        tpath.write_bytes(base64.b64decode(raw_b64))
+                        saved_thumb = True
+                    res["saved_thumbnail"] = saved_thumb
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except (RuntimeError, FileNotFoundError) as exc:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_GATEWAY)
             elif path.startswith("/api/models/") and path.endswith("/thumbnail"):
                 model_id = int(path.split("/")[3])
                 model = self.server.db.get_model(model_id)
@@ -2064,6 +2135,7 @@ def create_server(
 ) -> PolyVaultHTTPServer:
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
+    set_gpu_config_path(data_dir / "gpu_config.json")
     db = LibraryDatabase(data_dir / "polyvault.db")
     scanner = ScanManager(db=db, data_dir=data_dir)
     return PolyVaultHTTPServer(

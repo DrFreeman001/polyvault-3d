@@ -1860,6 +1860,35 @@ async function openScanModal() {
   }
 }
 
+async function refreshGpuSettingsPanel() {
+  try {
+    const inv = await api.getGpuStatus();
+    const sumEl = document.getElementById("gpu-inventory-summary");
+    const rSel = document.getElementById("gpu-renderer-select");
+    const aSel = document.getElementById("gpu-adapter-select");
+    const aiSel = document.getElementById("gpu-ai-device-select");
+    const pillEl = document.getElementById("ai-studio-gpu-pill");
+    const actR = inv.active_renderer || {};
+    const actAi = inv.active_ai || {};
+    const summaryText = `3D: ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · IA: ${actAi.label || "CPU"}${inv.ffdnet?.available ? " · FFDNet ✓" : ""}`;
+    if (sumEl) sumEl.textContent = summaryText;
+    if (pillEl) pillEl.textContent = `⚡ ${actR.adapter_name || "CPU"} (${actR.api || "CPU"}) · ${actAi.mode === "directml" ? "DirectML" : (actAi.mode || "CPU").toUpperCase()}`;
+    if (rSel && inv.config?.renderer_backend) rSel.value = inv.config.renderer_backend;
+    if (aiSel && inv.config?.ai_device) aiSel.value = inv.config.ai_device;
+    if (aSel) {
+      const hw = inv.hardware_gpus || [];
+      const cur = inv.config?.preferred_adapter || "auto";
+      aSel.innerHTML =
+        `<option value="auto">${escapeHtml(t("gpu_opt_auto"))}</option>` +
+        hw.map((g) => `<option value="${escapeHtml(g.name)}">${escapeHtml(g.name)} (${escapeHtml(g.adapter_type)})</option>`).join("");
+      aSel.value = cur;
+      if (aSel.value !== cur) aSel.value = "auto";
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
 async function openAiModal() {
   document.getElementById("ai-modal").hidden = false;
   const cfg = await api.getAiConfig();
@@ -1871,8 +1900,11 @@ async function openAiModal() {
   document.getElementById("ai-model-input").value = cfg.model || "";
   document.getElementById("ai-apikey-input").value = cfg.api_key_masked || "";
   document.getElementById("ai-baseurl-input").value = cfg.base_url || "";
+  const imgModelInp = document.getElementById("ai-image-model-input");
+  if (imgModelInp) imgModelInp.value = cfg.image_model || "gemini-2.5-flash-image";
   sel._providers = cfg.providers || [];
   refreshOllamaStatusBadge();
+  refreshGpuSettingsPanel();
 }
 
 async function loadFolderBrowser(path) {
@@ -2515,9 +2547,28 @@ function bindEvents() {
       model: document.getElementById("ai-model-input").value,
       api_key: document.getElementById("ai-apikey-input").value,
       base_url: document.getElementById("ai-baseurl-input").value,
+      image_model: document.getElementById("ai-image-model-input")?.value || "gemini-2.5-flash-image",
     });
     document.getElementById("ai-modal").hidden = true;
     showToast(t("toast_ai_saved"));
+  });
+
+  document.getElementById("btn-gpu-save")?.addEventListener("click", async () => {
+    const btn = document.getElementById("btn-gpu-save");
+    btn.disabled = true;
+    try {
+      await api.saveGpuConfig({
+        renderer_backend: document.getElementById("gpu-renderer-select")?.value || "auto",
+        preferred_adapter: document.getElementById("gpu-adapter-select")?.value || "auto",
+        ai_device: document.getElementById("gpu-ai-device-select")?.value || "auto",
+      });
+      await refreshGpuSettingsPanel();
+      showToast(t("toast_gpu_saved"));
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Drive storage tier selector inside Scan Modal
@@ -3056,6 +3107,102 @@ function bindEvents() {
     saveStudioPrefs({ materialMode: mode });
     viewer?.setMaterialMode(mode);
   });
+  document.getElementById("viewer-lighting")?.addEventListener("change", (e) => {
+    viewer?.setLightingRig(e.target.value);
+  });
+
+  // AI Studio Render & Vulkan PBR Thumbnail regeneration inside Studio 3D Inspector
+  let lastAiStudioResult = null;
+  const aiCompareSlider = document.getElementById("ai-compare-slider");
+  if (aiCompareSlider) {
+    aiCompareSlider.addEventListener("input", () => {
+      const pct = Math.max(0, Math.min(100, Number(aiCompareSlider.value || 50)));
+      const clipEl = document.getElementById("ai-compare-after-clip");
+      const divEl = document.getElementById("ai-compare-divider");
+      if (clipEl) clipEl.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+      if (divEl) divEl.style.left = `${pct}%`;
+    });
+  }
+  document.getElementById("btn-gpu-rerender-thumb")?.addEventListener("click", async () => {
+    if (!state.activeModel || !state.activeModel.id) return;
+    const btn = document.getElementById("btn-gpu-rerender-thumb");
+    btn.disabled = true;
+    try {
+      const res = await api.renderGpuThumbnail(state.activeModel.id);
+      showToast(t("toast_gpu_thumb_ok"));
+      if (res.thumb_url) {
+        const cardImg = document.querySelector(`.model-card[data-id="${state.activeModel.id}"] img`);
+        if (cardImg) cardImg.src = res.thumb_url;
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btn-ai-studio-run")?.addEventListener("click", async () => {
+    if (!state.activeModel || !state.activeModel.id || !viewer) return;
+    const btn = document.getElementById("btn-ai-studio-run");
+    const mode = document.getElementById("ai-studio-mode")?.value || "gemini";
+    const preset = document.getElementById("ai-studio-preset")?.value || "packshot_pla";
+    const customPrompt = document.getElementById("ai-studio-prompt")?.value || "";
+    const beforeData = viewer.captureStudioPngDataUrl(true);
+    btn.disabled = true;
+    const origLabel = btn.textContent;
+    btn.textContent = t("ai_studio_running");
+    try {
+      const res = await api.aiStudioRender(state.activeModel.id, {
+        image_data: beforeData,
+        mode,
+        preset,
+        custom_prompt: customPrompt,
+      });
+      lastAiStudioResult = res.image_data;
+      const wrap = document.getElementById("ai-studio-result-wrap");
+      const imgBefore = document.getElementById("ai-compare-before");
+      const imgAfter = document.getElementById("ai-compare-after");
+      const metaEl = document.getElementById("ai-studio-meta");
+      if (imgBefore) imgBefore.src = beforeData;
+      if (imgAfter) imgAfter.src = res.image_data;
+      if (aiCompareSlider) {
+        aiCompareSlider.value = "55";
+        aiCompareSlider.dispatchEvent(new Event("input"));
+      }
+      if (metaEl) {
+        metaEl.textContent = `${res.model_used || res.engine} · ${res.device_used || ""} · ${res.elapsed_ms || 0} ms`;
+      }
+      if (wrap) wrap.hidden = false;
+      showToast(t("toast_ai_studio_ok"));
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origLabel;
+    }
+  });
+  document.getElementById("btn-ai-studio-save-thumb")?.addEventListener("click", async () => {
+    if (!state.activeModel || !state.activeModel.id || !lastAiStudioResult) return;
+    const btn = document.getElementById("btn-ai-studio-save-thumb");
+    btn.disabled = true;
+    try {
+      await api.uploadThumbnail(state.activeModel.id, lastAiStudioResult);
+      const cardImg = document.querySelector(`.model-card[data-id="${state.activeModel.id}"] img`);
+      if (cardImg) cardImg.src = `/api/models/${state.activeModel.id}/thumb?t=${Date.now()}`;
+      showToast(t("toast_thumb_saved"));
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  document.getElementById("btn-ai-studio-download")?.addEventListener("click", () => {
+    if (!lastAiStudioResult) return;
+    const a = document.createElement("a");
+    a.href = lastAiStudioResult;
+    a.download = `${(state.activeModel?.name || "polyvault_render").replace(/[^a-zA-Z0-9._-]+/g, "_")}_ai_studio.png`;
+    a.click();
+  });
+  refreshGpuSettingsPanel();
   document.getElementById("viewer-inspector")?.addEventListener(
     "toggle",
     (e) => {

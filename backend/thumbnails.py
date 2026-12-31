@@ -1,4 +1,4 @@
-"""Headless 2x-supersampled studio 3D thumbnail renderer using NumPy + Pillow."""
+"""Headless GPU (Vulkan/wgpu 4x MSAA PBR) + CPU fallback studio 3D thumbnail renderer."""
 
 from __future__ import annotations
 
@@ -11,7 +11,16 @@ import trimesh
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from backend.formats import get_format_spec
+from backend.gpu_thumbnailer import render_triangles_wgpu
 from backend.parsers import ParsedModel
+
+_GPU_CONFIG_PATH: Path | None = None
+
+
+def set_gpu_config_path(path: Path | None) -> None:
+    """Register the active `gpu_config.json` path used by headless GPU thumbnailing."""
+    global _GPU_CONFIG_PATH
+    _GPU_CONFIG_PATH = path
 
 FAMILY_BASE_RGB: dict[str, tuple[int, int, int]] = {
     "cad_brep": (218, 178, 92),        # Warm anodized gold/titanium
@@ -197,16 +206,43 @@ def _render_triangles_view(
     *,
     ss_factor: float = 2.0,
     transparent: bool = True,
+    force_cpu: bool = False,
 ) -> Image.Image:
-    """Rasterize pre-extracted triangles from a given yaw/pitch onto a supersampled studio backdrop."""
-    ss = max(size, int(round(size * ss_factor)))
-    bg = _get_transparent_backdrop(ss) if transparent else _get_studio_backdrop(ss)
+    """Rasterize pre-extracted triangles using Vulkan/wgpu PBR (with automatic CPU fallback)."""
     if len(faces) == 0:
-        return bg.resize((size, size), Image.Resampling.BILINEAR)
+        bg0 = _get_transparent_backdrop(size) if transparent else _get_studio_backdrop(size)
+        return bg0
 
     if len(fcols) != len(faces):
         default_rgb = FAMILY_BASE_RGB.get(family, (140, 185, 240))
         fcols = np.tile(np.array(default_rgb, dtype=np.float32), (len(faces), 1))
+
+    if not force_cpu:
+        gpu_rgba = render_triangles_wgpu(
+            verts,
+            faces,
+            fcols,
+            size,
+            yaw_deg=yaw_deg,
+            pitch_deg=pitch_deg,
+            config_path=_GPU_CONFIG_PATH,
+        )
+        if gpu_rgba is not None:
+            if transparent:
+                canvas = _get_transparent_backdrop(size)
+                canvas.alpha_composite(gpu_rgba)
+                return canvas
+            canvas = _get_studio_backdrop(size).convert("RGBA")
+            canvas.alpha_composite(gpu_rgba)
+            return canvas.convert("RGB")
+
+    # CPU fallback (headless CI without Vulkan or user-selected CPU mode)
+    ss = max(size, int(round(size * ss_factor)))
+    bg = _get_transparent_backdrop(ss) if transparent else _get_studio_backdrop(ss)
+    if len(faces) > 24_000:
+        idx = np.linspace(0, len(faces) - 1, 24_000, dtype=np.int64)
+        faces = faces[idx]
+        fcols = fcols[idx]
 
     u, v, depth = _project_iso(verts, ss, yaw_deg=yaw_deg, pitch_deg=pitch_deg)
     u3 = u[faces]
@@ -279,7 +315,7 @@ def _render_mesh_studio(
     yaw_deg: float = 38.0,
     pitch_deg: float = 26.0,
     *,
-    max_tris: int = 24_000,
+    max_tris: int = 160_000,
     ss_factor: float = 2.0,
     transparent: bool = True,
 ) -> Image.Image:
@@ -418,7 +454,7 @@ def generate_model_thumbnail(
     prefer_embedded: bool = False,
     *,
     fast_save: bool = False,
-    max_tris: int = 24_000,
+    max_tris: int = 160_000,
 ) -> Path:
     """Render and save a crisp studio PNG or WebP thumbnail for any ParsedModel."""
     out_png_path.parent.mkdir(parents=True, exist_ok=True)

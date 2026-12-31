@@ -182,6 +182,14 @@ export const api = {
   getCacheStats: () => requestJSON("/api/system/cache-stats"),
   purgePreviewCache: () =>
     requestJSON("/api/system/purge-preview-cache", { method: "POST", body: JSON.stringify({}) }),
+  getGpuStatus: (refresh = false) =>
+    requestJSON(refresh ? "/api/system/gpu?refresh=1" : "/api/system/gpu"),
+  saveGpuConfig: (payload) =>
+    requestJSON("/api/system/gpu", { method: "POST", body: JSON.stringify(payload) }),
+  renderGpuThumbnail: (id) =>
+    requestJSON(`/api/models/${id}/render-gpu-thumb`, { method: "POST", body: JSON.stringify({}) }),
+  aiStudioRender: (id, payload) =>
+    requestJSON(`/api/models/${id}/ai-studio-render`, { method: "POST", body: JSON.stringify(payload) }),
 
   getCollections: () => requestJSON("/api/collections"),
   createCollection: (payload) => requestJSON("/api/collections", { method: "POST", body: JSON.stringify(payload) }),

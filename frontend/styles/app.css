@@ -3184,3 +3184,60 @@ textarea::placeholder {
     grid-template-columns: 1fr;
   }
 }
+
+/* === v2.7.0 GPU Status Pill & AI Studio Before/After Comparator === */
+.gpu-status-pill {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 5px 9px;
+  margin-bottom: 8px;
+  line-height: 1.35;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.ai-studio-result-wrap {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-compare-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+}
+
+.ai-compare-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.ai-compare-after-clip {
+  position: absolute;
+  inset: 0;
+  clip-path: inset(0 45% 0 0);
+}
+
+.ai-compare-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 55%;
+  width: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}

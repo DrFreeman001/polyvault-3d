@@ -32,6 +32,11 @@
   - **Optimisations NAS / Samba (SMB) & Cloud + Heure & Disque actif** : pré-vérification incrémentale sans ouverture réseau, parcours multi-threads SMB, exclusions NAS (`@eaDir`, `#recycle`), protection des fichiers Cloud hors-ligne, télémétrie en direct du **disque actif et de l'heure du scan**, et **détection de doublons `BLAKE2b-256` en 3 étapes avec recommandation intelligente** (`NAS > Local > Cloud`, `Sécurité max` ou `Accès rapide`) + quarantaine sécurisée.
   - **Étude & Branche Radiologie Digitale / DICOM** : voir [docs/RADIOLOGY_DICOM_STUDY.fr.md](docs/RADIOLOGY_DICOM_STUDY.fr.md) et la branche dédiée [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) pour la radiologie dentaire CBCT et médicale générale.
 
+### Nouveautés v2.7.0
+- **Moteur de Miniatures GPU PBR Vulkan 1.4 (`wgpu`) MSAA 4×** : remplace le rendu CPU plat par des normales lissées préservant les arêtes vives, ombrage Cook-Torrance GGX PBR, éclairage studio 3 points, reflets IBL procéduraux, occlusion de contact et tone mapping ACES Filmic (`~8–25×` plus rapide sur Intel Arc / AMD Radeon / NVIDIA, repli CPU automatique).
+- **Studio 3D WebGL2 enrichi** : ombres portées douces temps réel (`PCFSoftShadowMap 2048×2048`), 10 matières réalistes (*PLA Mat, PLA Silk, Résine SLA, Alu Brossé CNC, Titane, Céramique, Or, Émeraude, Bois*) et 3 ambiances d'éclairage (*Softbox Studio, Rim Dramatique, CAO Clair*).
+- **Rendu Studio IA & Panneau GPU Multi-Cartes** : embellissement photoréaliste opt-in par **Google Gemini Image** (`gemini-2.5-flash-image`) + débruitage/netteté **GPU local DirectML** (`MIT FFDNet-Gray` sur Intel Arc et AMD Radeon ; support NVIDIA CUDA auto-détecté), comparateur interactif Avant/Après et enregistrement en miniature en 1 clic.
+
 ### Nouveautés v2.6.0
 - **Refonte Artistique & UI Astra + Opus 5.6 (WCAG 2.2 AA 62/62)** : palette studio sombre affinée validant 62/62 contrôles de contraste WCAG 2.2 AA, hiérarchie visuelle des cartes plus nette, barre d'outils plus ergonomique et mise en page responsive sans troncature.
 - **Miniatures Studio RGBA Transparentes** : rendu des miniatures PNG/WebP sur fond alpha transparent afin que chaque pièce 3D s'intègre naturellement sur les cartes de la galerie.

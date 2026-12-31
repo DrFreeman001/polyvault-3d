@@ -408,10 +408,23 @@
               <label for="viewer-material" class="hud-label" data-i18n="viewer_material">Matériau</label>
               <select id="viewer-material" class="hud-select" data-i18n-aria-label="aria_material_select" aria-label="Material">
                 <option value="original" data-i18n="mat_original">Couleurs d'origine</option>
+                <option value="pla_matte" data-i18n="mat_pla_matte">PLA Mat Imprimé</option>
+                <option value="pla_silk" data-i18n="mat_pla_silk">PLA Silk Satiné</option>
+                <option value="resin_sla" data-i18n="mat_resin_sla">Résine SLA Pro</option>
+                <option value="brushed_alu" data-i18n="mat_brushed_alu">Alu Brossé CNC</option>
                 <option value="titanium" data-i18n="mat_titanium">Titane Studio</option>
                 <option value="ceramic" data-i18n="mat_ceramic">Céramique Blanche</option>
                 <option value="gold" data-i18n="mat_gold">Or CAO</option>
                 <option value="emerald" data-i18n="mat_emerald">Émeraude</option>
+                <option value="wood" data-i18n="mat_wood">Bois Mat</option>
+              </select>
+            </div>
+            <div class="hud-group">
+              <label for="viewer-lighting" class="hud-label" data-i18n="viewer_lighting">Éclairage</label>
+              <select id="viewer-lighting" class="hud-select" data-i18n-aria-label="aria_lighting_select" aria-label="Studio lighting">
+                <option value="studio" data-i18n="light_studio">Softbox Studio</option>
+                <option value="dramatic" data-i18n="light_dramatic">Rim Dramatique</option>
+                <option value="cad_bright" data-i18n="light_cad_bright">CAO Clair</option>
               </select>
             </div>
             <div class="hud-group section-cut-group">
@@ -442,6 +455,46 @@
             <h3 data-i18n="printers_fit_title">Compatibilité de vos imprimantes</h3>
             <div id="inspector-printers" class="tags-wrap"></div>
           </div>
+
+          <details id="inspector-ai-studio-section" class="inspector-section inspector-details" data-inspector-key="ai-studio">
+            <summary><span data-i18n="ai_studio_title">✨ Rendu Studio IA &amp; GPU</span></summary>
+            <div class="inspector-details-body">
+              <div id="ai-studio-gpu-pill" class="gpu-status-pill" data-i18n="gpu_detecting">⚡ Détection GPU…</div>
+              <label class="field-label" for="ai-studio-mode" data-i18n="ai_studio_engine_label">Moteur de rendu</label>
+              <select id="ai-studio-mode" class="input-ctrl full-width">
+                <option value="gemini" data-i18n="ai_studio_mode_gemini">✨ Google Gemini Image (Photoréaliste)</option>
+                <option value="local_gpu" data-i18n="ai_studio_mode_local">⚡ GPU Local DirectML (FFDNet + Netteté)</option>
+              </select>
+              <label class="field-label" for="ai-studio-preset" data-i18n="ai_studio_preset_label">Style de rendu</label>
+              <select id="ai-studio-preset" class="input-ctrl full-width">
+                <option value="packshot_pla" data-i18n="ai_preset_pla">Packshot PLA Imprimé 3D (Studio Mat)</option>
+                <option value="resin_pro" data-i18n="ai_preset_resin">Prototype Résine SLA Haute Précision</option>
+                <option value="cnc_metal" data-i18n="ai_preset_cnc">Aluminium / Titane Usiné CNC</option>
+                <option value="showcase_hero" data-i18n="ai_preset_hero">Rendu Hero Studio Obsidienne</option>
+              </select>
+              <label class="field-label" for="ai-studio-prompt" data-i18n="ai_studio_prompt_label">Consigne libre (optionnel)</label>
+              <input id="ai-studio-prompt" type="text" class="input-ctrl full-width" data-i18n-placeholder="ai_studio_prompt_ph" placeholder="Ex: filament gris anthracite, éclairage chaud…" />
+              <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+                <button id="btn-ai-studio-run" type="button" class="btn-primary" style="flex:1;" data-i18n="ai_studio_run_btn">✨ Embellir le rendu</button>
+                <button id="btn-gpu-rerender-thumb" type="button" class="btn-secondary" data-i18n-title="gpu_rerender_thumb_title" title="Regénérer la miniature en PBR GPU Vulkan">⚡ PBR</button>
+              </div>
+              <div id="ai-studio-result-wrap" class="ai-studio-result-wrap" hidden>
+                <div class="ai-compare-stage" id="ai-compare-stage">
+                  <img id="ai-compare-before" class="ai-compare-img" alt="Before" />
+                  <div id="ai-compare-after-clip" class="ai-compare-after-clip">
+                    <img id="ai-compare-after" class="ai-compare-img" alt="After AI" />
+                  </div>
+                  <div id="ai-compare-divider" class="ai-compare-divider"></div>
+                </div>
+                <input id="ai-compare-slider" type="range" min="0" max="100" value="50" class="full-width" aria-label="Before/After comparison" />
+                <div id="ai-studio-meta" class="muted" style="font-size:11px;margin:4px 0;"></div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button id="btn-ai-studio-save-thumb" type="button" class="btn-primary" style="flex:1;" data-i18n="ai_studio_save_thumb">💾 Définir comme miniature</button>
+                  <button id="btn-ai-studio-download" type="button" class="btn-secondary" data-i18n="ai_studio_download">⬇ PNG</button>
+                </div>
+              </div>
+            </div>
+          </details>
 
           <details id="inspector-bom-section" class="inspector-section inspector-details" data-inspector-key="bom" open>
             <summary><span data-i18n="v25_bom_title">Estimation Filament &amp; Coût BOM</span></summary>
@@ -920,9 +973,45 @@
         <label class="field-label" for="ai-baseurl-input" data-i18n="ai_baseurl_label">URL de base (optionnel / Ollama)</label>
         <input id="ai-baseurl-input" type="text" class="input-ctrl full-width" placeholder="http://127.0.0.1:11434" />
 
+        <label class="field-label" for="ai-image-model-input" data-i18n="ai_image_model_label">Modèle Gemini Image (Rendu Studio IA)</label>
+        <input id="ai-image-model-input" type="text" class="input-ctrl full-width" value="gemini-2.5-flash-image" placeholder="gemini-2.5-flash-image" />
+
         <p class="muted" style="margin-top:12px;font-size:12px;" data-i18n="ai_sub_note"></p>
         <div class="dialog-footer-bar">
           <button id="btn-ai-save" class="btn-primary full-width" data-i18n="ai_save_btn">Enregistrer la configuration IA</button>
+        </div>
+
+        <hr style="border:0;border-top:1px solid var(--border-subtle);margin:14px 0;" />
+        <h3 class="sub-heading" data-i18n="gpu_panel_title">⚡ Accélération GPU (Intel Arc / AMD Radeon / Vulkan &amp; DirectML)</h3>
+        <div id="gpu-inventory-summary" class="ai-summary-box" style="margin-bottom:8px;">—</div>
+        <div class="draco-grid-2">
+          <div>
+            <label class="field-label" for="gpu-renderer-select" data-i18n="gpu_renderer_label">Moteur de miniatures 3D</label>
+            <select id="gpu-renderer-select" class="input-ctrl full-width">
+              <option value="auto" data-i18n="gpu_opt_auto">Auto (GPU dédié prioritaire)</option>
+              <option value="wgpu" data-i18n="gpu_opt_wgpu">GPU Vulkan / wgpu PBR</option>
+              <option value="cpu" data-i18n="gpu_opt_cpu">CPU uniquement</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="gpu-adapter-select" data-i18n="gpu_adapter_label">Carte graphique préférée</label>
+            <select id="gpu-adapter-select" class="input-ctrl full-width">
+              <option value="auto" data-i18n="gpu_opt_auto">Auto (GPU dédié prioritaire)</option>
+            </select>
+          </div>
+        </div>
+        <div class="draco-grid-2" style="margin-top:8px;">
+          <div>
+            <label class="field-label" for="gpu-ai-device-select" data-i18n="gpu_ai_device_label">Accélération IA locale</label>
+            <select id="gpu-ai-device-select" class="input-ctrl full-width">
+              <option value="auto" data-i18n="gpu_ai_auto">Auto (CUDA → DirectML → CPU)</option>
+              <option value="directml" data-i18n="gpu_ai_directml">DirectML (Intel Arc / AMD)</option>
+              <option value="cpu" data-i18n="gpu_ai_cpu">CPU uniquement</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:flex-end;">
+            <button id="btn-gpu-save" type="button" class="btn-secondary full-width" data-i18n="gpu_save_btn">💾 Appliquer les réglages GPU</button>
+          </div>
         </div>
 
         <hr style="border:0;border-top:1px solid var(--border-subtle);margin:14px 0;" />
