@@ -815,6 +815,11 @@ def _parse_trimesh_native(
         except Exception:
             total_model_uncomp = 0
         if total_model_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
+            fallback = _parse_3mf_xml_fallback(path, max_total_tris=150_000, ignore_size_cap=True)
+            if fallback is not None and len(fallback.geometry) > 0:
+                parsed.extra_meta["sampled_large_mesh"] = True
+                parsed.extra_meta["uncompressed_model_mb"] = round(total_model_uncomp / (1024 * 1024), 1)
+                return _finalize_scene_metrics(parsed, fallback, fast_metrics=True, drop_scene=drop_scene)
             parsed.extra_meta["large_file_deferred"] = True
             parsed.extra_meta["uncompressed_model_mb"] = round(total_model_uncomp / (1024 * 1024), 1)
             return parsed
@@ -835,13 +840,18 @@ def _parse_trimesh_native(
     return parsed
 
 
-def _parse_3mf_xml_fallback(path: Path, max_total_tris: int = 400_000) -> trimesh.Scene | None:
+def _parse_3mf_xml_fallback(
+    path: Path,
+    max_total_tris: int = 400_000,
+    *,
+    ignore_size_cap: bool = False,
+) -> trimesh.Scene | None:
     scene = trimesh.Scene()
     try:
         with zipfile.ZipFile(path, "r") as zf:
             model_infos = [zi for zi in zf.infolist() if zi.filename.lower().endswith(".model")]
             total_uncomp = sum(int(zi.file_size) for zi in model_infos)
-            if total_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
+            if not ignore_size_cap and total_uncomp > MAX_3MF_UNCOMPRESSED_MODEL_BYTES:
                 return None
 
             mesh_idx = 0
@@ -1563,6 +1573,10 @@ def parse_3d_bytes(data: bytes, filename: str, *, bulk_scan: bool = True) -> Par
     family = spec.family if spec else "unknown"
     parsed = ParsedModel(ext=ext, family=family)
     st_size = len(data)
+    if ext == ".stl" and st_size <= 1536 * 1024 * 1024:
+        fast = _parse_stl_bulk_fast(data, parsed)
+        if fast is not None:
+            return fast
     if st_size > 250 * 1024 * 1024:
         parsed.extra_meta["large_file_deferred"] = True
         parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
@@ -1659,6 +1673,305 @@ def parse_3d_bytes(data: bytes, filename: str, *, bulk_scan: bool = True) -> Par
         return parse_3d_file(tmp_p, cache_glb_path=None, bulk_scan=bulk_scan)
 
 
+_ASCII_NUM_B = rb"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
+_ASCII_STL_LOOP_RE = re.compile(
+    rb"outer\s+loop\s+"
+    rb"vertex\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+"
+    rb"vertex\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+"
+    rb"vertex\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+(" + _ASCII_NUM_B + rb")\s+"
+    rb"endloop",
+    re.IGNORECASE,
+)
+
+
+def _parse_large_ascii_stl_sampled(path: Path, parsed: ParsedModel, max_sample_tris: int = 160_000) -> ParsedModel | None:
+    """Fast chunk-sampled parser for giant (>120 MB) ASCII STL files."""
+    try:
+        st_size = path.stat().st_size
+        if st_size < 64:
+            return None
+        num_chunks = 1024
+        chunk_size = 32_768
+        matches: list[tuple[bytes, ...]] = []
+        bytes_scanned = 0
+
+        with path.open("rb") as fh:
+            if st_size <= num_chunks * chunk_size:
+                # Sequential 4 MB streaming with overlap tail so no facet is split across boundaries
+                tail = b""
+                while True:
+                    block = fh.read(4 * 1024 * 1024)
+                    if not block:
+                        break
+                    bytes_scanned += len(block)
+                    buf = tail + block
+                    last_end = buf.rfind(b"endloop")
+                    if last_end >= 0:
+                        cut = last_end + 7
+                        matches.extend(_ASCII_STL_LOOP_RE.findall(buf[:cut]))
+                        tail = buf[cut:]
+                    else:
+                        tail = buf[-1024:]
+                if tail:
+                    matches.extend(_ASCII_STL_LOOP_RE.findall(tail))
+            else:
+                step_bytes = max(chunk_size, (st_size - chunk_size) // max(1, num_chunks - 1))
+                for i in range(num_chunks):
+                    off = min(st_size - chunk_size, i * step_bytes)
+                    fh.seek(off)
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    bytes_scanned += len(chunk)
+                    matches.extend(_ASCII_STL_LOOP_RE.findall(chunk))
+
+        if not matches:
+            return None
+
+        raw_match_count = len(matches)
+        if raw_match_count > max_sample_tris:
+            idx = np.linspace(0, raw_match_count - 1, max_sample_tris, dtype=np.int64)
+            matches = [matches[int(j)] for j in idx]
+
+        sub_tris = np.asarray(matches, dtype=np.float32).reshape(-1, 3, 3)
+        valid = np.all(np.isfinite(sub_tris.reshape(len(sub_tris), 9)), axis=1)
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            sub_tris = sub_tris[valid]
+
+        est_total_faces = max(len(sub_tris), int(round(raw_match_count * (st_size / max(1, bytes_scanned)))))
+        (dx, dy, dz), area_mm2, vol_mm3 = _compute_tris_metrics_fast(sub_tris)
+        scale_factor = float(est_total_faces) / max(1.0, float(len(sub_tris)))
+        parsed.can_render_3d = True
+        parsed.body_count = 1
+        parsed.face_count = int(est_total_faces)
+        parsed.vertex_count = max(3, int(est_total_faces) // 2 + 2)
+        parsed.is_watertight = (vol_mm3 * scale_factor) > 1e-3
+        parsed.dim_x = round(dx, 2)
+        parsed.dim_y = round(dy, 2)
+        parsed.dim_z = round(dz, 2)
+        parsed.area_cm2 = round(max(0.0, area_mm2 * scale_factor) / 100.0, 3)
+        parsed.volume_cm3 = round(max(0.0, vol_mm3 * scale_factor) / 1000.0, 3)
+        parsed.preview_tris = np.ascontiguousarray(sub_tris, dtype=np.float32)
+        parsed.extra_meta["sampled_large_mesh"] = True
+        parsed.extra_meta["surfel_v272"] = True
+        parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+        return parsed
+    except Exception:
+        return None
+
+
+def _parse_large_stl_sampled(path: Path, parsed: ParsedModel, max_sample_tris: int = 160_000) -> ParsedModel | None:
+    """Zero-RAM buffered Binary STL & chunk-sampled ASCII STL parser for multi-hundred-MB / GB figurines."""
+    try:
+        st_size = path.stat().st_size
+        if st_size < 64:
+            return None
+        with path.open("rb") as fh:
+            hdr = fh.read(min(st_size, 2048))
+        if len(hdr) < 64 or hdr[:2] == b"\x30\x82":
+            return None
+
+        is_binary = False
+        tri_cnt = 0
+        if len(hdr) >= 84:
+            tri_cnt = struct.unpack_from("<I", hdr, 80)[0]
+            if tri_cnt >= 1 and abs((84 + tri_cnt * 50) - st_size) <= 64:
+                if not (hdr[:5].lower() == b"solid" and (84 + tri_cnt * 50 != st_size or b"facet" in hdr[84:512].lower())):
+                    is_binary = True
+
+        if not is_binary:
+            if hdr.lstrip()[:5].lower() == b"solid" and b"facet" in hdr.lower():
+                return _parse_large_ascii_stl_sampled(path, parsed, max_sample_tris=max_sample_tris)
+            return None
+
+        # Sequential 8 MB buffered reads avoid 100k+ random 4 KB SMB page-fault round-trips on NAS
+        step = max(1, tri_cnt // max_sample_tris)
+        chunk_tris = 160_000  # 8,000,000 bytes per sequential read
+        collected: list[np.ndarray] = []
+        collected_cnt = 0
+        tris_seen = 0
+
+        with path.open("rb") as fh:
+            fh.seek(84)
+            rem_tris = tri_cnt
+            while rem_tris > 0 and collected_cnt < max_sample_tris:
+                to_read = min(chunk_tris, rem_tris) * 50
+                buf = fh.read(to_read)
+                usable = (len(buf) // 50) * 50
+                if usable < 50:
+                    break
+                n_in_buf = usable // 50
+                arr = np.frombuffer(buf[:usable], dtype=_STL_BINARY_DTYPE)
+                offset_mod = (-tris_seen) % step
+                if offset_mod < n_in_buf:
+                    sl = arr[offset_mod::step]["v"]
+                    need = max_sample_tris - collected_cnt
+                    if len(sl) > need:
+                        sl = sl[:need]
+                    collected.append(np.array(sl, dtype=np.float32, copy=True))
+                    collected_cnt += len(sl)
+                tris_seen += n_in_buf
+                rem_tris -= n_in_buf
+
+        if not collected:
+            return None
+        sub_tris = np.concatenate(collected, axis=0)
+
+        valid = np.all(np.isfinite(sub_tris.reshape(len(sub_tris), 9)), axis=1)
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            sub_tris = sub_tris[valid]
+
+        (dx, dy, dz), area_mm2, vol_mm3 = _compute_tris_metrics_fast(sub_tris)
+        scale_factor = float(tri_cnt) / max(1.0, float(len(sub_tris)))
+        parsed.can_render_3d = True
+        parsed.body_count = 1
+        parsed.face_count = int(tri_cnt)
+        parsed.vertex_count = max(3, int(tri_cnt) // 2 + 2)
+        parsed.is_watertight = (vol_mm3 * scale_factor) > 1e-3
+        parsed.dim_x = round(dx, 2)
+        parsed.dim_y = round(dy, 2)
+        parsed.dim_z = round(dz, 2)
+        parsed.area_cm2 = round(max(0.0, area_mm2 * scale_factor) / 100.0, 3)
+        parsed.volume_cm3 = round(max(0.0, vol_mm3 * scale_factor) / 1000.0, 3)
+        parsed.preview_tris = np.ascontiguousarray(sub_tris, dtype=np.float32)
+        parsed.extra_meta["sampled_large_mesh"] = True
+        parsed.extra_meta["surfel_v272"] = True
+        parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+        return parsed
+    except Exception:
+        return None
+
+
+_parse_large_stl_memmap = _parse_large_stl_sampled
+
+
+def _parse_large_obj_streaming(path: Path, parsed: ParsedModel, max_sample_tris: int = 160_000) -> ParsedModel | None:
+    """Memory-safe streaming .obj parser for 120 MB - 1.5 GB cosplay/figurine meshes."""
+    try:
+        st_size = path.stat().st_size
+        if st_size > 1536 * 1024 * 1024:
+            return None
+        # Estimate face count from file size (~35-55 bytes per v/f line) to choose stride without storing millions of faces
+        est_faces = max(1, st_size // 70)
+        face_stride = max(1, est_faces // max_sample_tris)
+
+        verts_x: list[float] = []
+        verts_y: list[float] = []
+        verts_z: list[float] = []
+        sampled_faces: list[tuple[int, int, int]] = []
+        total_faces = 0
+        max_verts_cap = 12_000_000
+
+        with path.open("rb", buffering=1024 * 1024) as fh:
+            for raw_line in fh:
+                if len(raw_line) < 5:
+                    continue
+                b0 = raw_line[0]
+                if b0 == 118 and raw_line[1] == 32:  # b"v "
+                    if len(verts_x) < max_verts_cap:
+                        parts = raw_line.split()
+                        if len(parts) >= 4:
+                            try:
+                                verts_x.append(float(parts[1]))
+                                verts_y.append(float(parts[2]))
+                                verts_z.append(float(parts[3]))
+                            except ValueError:
+                                pass
+                elif b0 == 102 and raw_line[1] == 32:  # b"f "
+                    total_faces += 1
+                    if (total_faces % face_stride) != 0 or len(sampled_faces) >= max_sample_tris:
+                        continue
+                    parts = raw_line.split()
+                    if len(parts) < 4:
+                        continue
+                    nv = len(verts_x)
+                    if nv < 3:
+                        continue
+                    idxs: list[int] = []
+                    ok = True
+                    for tok in parts[1:]:
+                        slash = tok.find(b"/")
+                        num_b = tok[:slash] if slash >= 0 else tok
+                        try:
+                            vi = int(num_b)
+                        except ValueError:
+                            ok = False
+                            break
+                        vi = (vi - 1) if vi > 0 else (nv + vi)
+                        if vi < 0 or vi >= nv:
+                            ok = False
+                            break
+                        idxs.append(vi)
+                    if ok and len(idxs) >= 3:
+                        v0 = idxs[0]
+                        for k in range(1, len(idxs) - 1):
+                            sampled_faces.append((v0, idxs[k], idxs[k + 1]))
+                            if len(sampled_faces) >= max_sample_tris:
+                                break
+
+        if not verts_x or not sampled_faces:
+            return None
+
+        verts_arr = np.column_stack(
+            [
+                np.asarray(verts_x, dtype=np.float32),
+                np.asarray(verts_y, dtype=np.float32),
+                np.asarray(verts_z, dtype=np.float32),
+            ]
+        )
+        faces_arr = np.asarray(sampled_faces, dtype=np.int64)
+        sub_tris = verts_arr[faces_arr]
+        valid = np.all(np.isfinite(sub_tris.reshape(len(sub_tris), 9)), axis=1)
+        if not np.any(valid):
+            return None
+        if not np.all(valid):
+            sub_tris = sub_tris[valid]
+
+        (dx, dy, dz), area_mm2, vol_mm3 = _compute_tris_metrics_fast(sub_tris)
+        scale_factor = float(max(total_faces, len(sub_tris))) / max(1.0, float(len(sub_tris)))
+        parsed.can_render_3d = True
+        parsed.body_count = 1
+        parsed.vertex_count = int(len(verts_arr))
+        parsed.face_count = int(max(total_faces, len(sub_tris)))
+        parsed.dim_x = round(dx, 2)
+        parsed.dim_y = round(dy, 2)
+        parsed.dim_z = round(dz, 2)
+        parsed.area_cm2 = round(max(0.0, area_mm2 * scale_factor) / 100.0, 3)
+        parsed.volume_cm3 = round(max(0.0, vol_mm3 * scale_factor) / 1000.0, 3)
+        parsed.preview_tris = np.ascontiguousarray(sub_tris, dtype=np.float32)
+        parsed.extra_meta["sampled_large_mesh"] = True
+        parsed.extra_meta["surfel_v272"] = True
+        parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+        return parsed
+    except Exception:
+        return None
+
+
+def _parse_large_mesh_sampled(path: Path, ext: str, parsed: ParsedModel) -> ParsedModel | None:
+    if ext == ".stl":
+        return _parse_large_stl_sampled(path, parsed)
+    if ext == ".obj":
+        return _parse_large_obj_streaming(path, parsed)
+    if ext == ".3mf":
+        thumb, meta_3mf = _extract_3mf_extras(path)
+        parsed.embedded_thumb_png = thumb
+        parsed.extra_meta.update(meta_3mf)
+        fallback = _parse_3mf_xml_fallback(path, max_total_tris=150_000, ignore_size_cap=True)
+        if fallback is not None and len(fallback.geometry) > 0:
+            parsed.extra_meta["sampled_large_mesh"] = True
+            parsed.extra_meta["surfel_v272"] = True
+            return _finalize_scene_metrics(parsed, fallback, fast_metrics=True, drop_scene=True)
+        if thumb:
+            parsed.extra_meta["sampled_large_mesh"] = True
+            parsed.extra_meta["surfel_v272"] = True
+            return parsed
+    return None
+
+
 def parse_3d_file(
     path: Path,
     cache_glb_path: Path | None = None,
@@ -1672,14 +1985,20 @@ def parse_3d_file(
     parsed = ParsedModel(ext=ext, family=family)
     drop_scene = bool(bulk_scan and cache_glb_path is None)
 
-    # Guard against multi-hundred-MB CAD/mesh monsters freezing bulk scan worker threads
+    # Guard against multi-hundred-MB CAD/mesh monsters freezing worker threads,
+    # using zero-RAM / streaming samplers for giant STL, OBJ, and 3MF meshes.
     try:
         st_size = path.stat().st_size
         cad_limit = 50 * 1024 * 1024
         general_limit = 120 * 1024 * 1024
-        if (ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp", ".fcstd") and st_size > cad_limit) or (
-            st_size > general_limit
-        ):
+        if ext in (".step", ".stp", ".iges", ".igs", ".brep", ".brp", ".fcstd") and st_size > cad_limit:
+            parsed.extra_meta["large_file_deferred"] = True
+            parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
+            return parsed
+        if st_size > general_limit:
+            sampled = _parse_large_mesh_sampled(path, ext, parsed)
+            if sampled is not None:
+                return sampled
             parsed.extra_meta["large_file_deferred"] = True
             parsed.extra_meta["size_mb"] = round(st_size / (1024 * 1024), 1)
             return parsed

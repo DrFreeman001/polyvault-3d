@@ -337,23 +337,29 @@ def _safe_extract_zip_member(zf: zipfile.ZipFile, member_name: str, dest_dir: Pa
 
 
 def _extract_7z_or_rar_members(archive_path: Path, members: list[str], tmp_dir: Path) -> None:
-    """Extract only specific validated member paths from .7z/.rar into tmp_dir."""
+    """Extract only specific validated member paths from .7z/.rar/.zip(Deflate64) into tmp_dir."""
     safe_members = [m for m in members if _is_safe_archive_member(m)]
     if not safe_members:
         raise ValueError("No valid archive members requested")
 
+    try:
+        arch_mb = archive_path.stat().st_size / (1024 * 1024)
+    except OSError:
+        arch_mb = 50.0
+    timeout_s = max(60, min(300, int(arch_mb / 8.0) + 45))
+
     seven_z = find_7z_executable()
     if seven_z:
         # 7z e (flat extract into tmp_dir) keeps sidecars (.mtl/.png) next to the main mesh safely
-        cmd = [seven_z, "e", "-y", "-aoa", f"-o{tmp_dir}", "--", str(archive_path), *safe_members]
-        proc = _run_hidden(cmd, timeout=30)
-        if proc.returncode == 0:
+        cmd = [seven_z, "e", "-y", "-aoa", f"-o{tmp_dir}", "--", str(archive_path.resolve()), *safe_members]
+        proc = _run_hidden(cmd, timeout=timeout_s)
+        if proc.returncode in (0, 1):
             return
 
     tar_exe = find_tar_executable()
     if tar_exe:
-        cmd = [tar_exe, "-xf", str(archive_path), "-C", str(tmp_dir), "--", *safe_members]
-        proc = _run_hidden(cmd, timeout=30)
+        cmd = [tar_exe, "-xf", str(archive_path.resolve()), "-C", str(tmp_dir), "--", *safe_members]
+        proc = _run_hidden(cmd, timeout=timeout_s)
         if proc.returncode == 0:
             return
 
@@ -393,9 +399,8 @@ def batch_extract_archive_members(
                 "-aoa",
                 "-scsUTF-8",
                 f"-o{dest_root}",
+                str(archive_path.resolve()),
                 f"@{listfile}",
-                "--",
-                str(archive_path),
             ]
             proc = _run_hidden(cmd, timeout=timeout)
             if proc.returncode in (0, 1):
@@ -460,32 +465,55 @@ def materialize_model_path(path_str: str) -> Iterator[Path]:
         tmp_dir = Path(tmp_dir_str).resolve()
 
         if ext == ".zip":
-            with zipfile.ZipFile(archive_path, "r") as zf:
-                names = zf.namelist()
-                target_member = member_norm if member_norm in names else None
-                if target_member is None:
-                    lower_map = {n.replace("\\", "/").lower(): n for n in names}
-                    target_member = lower_map.get(member_norm.lower())
-                if target_member is None:
-                    raise FileNotFoundError(f"Archive member not found: {member!r} in {archive_path}")
+            used_7z_fallback = False
+            target_member: str | None = None
+            to_extract: list[str] = []
+            try:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    names = zf.namelist()
+                    target_member = member_norm if member_norm in names else None
+                    if target_member is None:
+                        lower_map = {n.replace("\\", "/").lower(): n for n in names}
+                        target_member = lower_map.get(member_norm.lower())
+                    if target_member is None:
+                        raise FileNotFoundError(f"Archive member not found: {member!r} in {archive_path}")
 
-                extracted_main = _safe_extract_zip_member(zf, target_member, tmp_dir)
+                    to_extract = [target_member]
+                    main_ext = PurePosixPath(target_member.lower()).suffix
+                    if main_ext in (".obj", ".gltf"):
+                        parent_dir = posixpath.dirname(target_member.replace("\\", "/"))
+                        for candidate in names:
+                            cand_norm = candidate.replace("\\", "/")
+                            if cand_norm == target_member.replace("\\", "/") or candidate.endswith("/"):
+                                continue
+                            if posixpath.dirname(cand_norm) != parent_dir:
+                                continue
+                            if PurePosixPath(cand_norm.lower()).suffix in _MESH_SIDECAR_EXTS:
+                                to_extract.append(candidate)
 
-                main_ext = PurePosixPath(target_member.lower()).suffix
-                if main_ext in (".obj", ".gltf"):
-                    parent_dir = posixpath.dirname(target_member.replace("\\", "/"))
-                    for candidate in names:
-                        cand_norm = candidate.replace("\\", "/")
-                        if cand_norm == target_member.replace("\\", "/") or candidate.endswith("/"):
-                            continue
-                        if posixpath.dirname(cand_norm) != parent_dir:
-                            continue
-                        cand_ext = PurePosixPath(cand_norm.lower()).suffix
-                        if cand_ext in _MESH_SIDECAR_EXTS:
-                            try:
-                                _safe_extract_zip_member(zf, candidate, tmp_dir)
-                            except (OSError, ValueError, KeyError):
-                                pass
+                    extracted_main = _safe_extract_zip_member(zf, target_member, tmp_dir)
+                    for sidecar in to_extract[1:]:
+                        try:
+                            _safe_extract_zip_member(zf, sidecar, tmp_dir)
+                        except (OSError, ValueError, KeyError, NotImplementedError):
+                            pass
+            except (NotImplementedError, RuntimeError, zipfile.BadZipFile):
+                # Deflate64 (compress_type=9), LZMA, PPMd, or Zstd .zip -> extract via 7z.exe / tar.exe
+                if not to_extract:
+                    to_extract = [target_member or member_norm]
+                _extract_7z_or_rar_members(archive_path, to_extract, tmp_dir)
+                leaf_name = PurePosixPath(to_extract[0]).name
+                flat_cand = tmp_dir / leaf_name
+                nested_cand = tmp_dir / Path(*PurePosixPath(to_extract[0]).parts)
+                extracted_main = flat_cand if flat_cand.is_file() else nested_cand
+                if not extracted_main.is_file() or extracted_main.is_symlink():
+                    raise FileNotFoundError(f"Extracted ZIP member missing: {member!r}") from None
+                resolved = extracted_main.resolve()
+                if not resolved.is_relative_to(tmp_dir):
+                    raise ValueError(f"Path traversal blocked after ZIP fallback extraction: {member!r}") from None
+                extracted_main = resolved
+                used_7z_fallback = True
+            _ = used_7z_fallback
             yield extracted_main
             return
 

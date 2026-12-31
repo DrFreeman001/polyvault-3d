@@ -5,7 +5,7 @@
   #define AppName "PolyVault 3D"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.7.1"
+  #define AppVersion "2.7.2"
 #endif
 #ifndef OutputBaseName
   #define OutputBaseName "PolyVault3D-" + AppVersion + "-setup"

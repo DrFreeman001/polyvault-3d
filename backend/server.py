@@ -868,15 +868,85 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                     tpath = alt_webp
                 elif alt_png.is_file():
                     tpath = alt_png
-            if not tpath or not tpath.is_file():
-                tpath = self.server.scanner.thumbs_dir / f"model_{model_id}.png"
+
+            extra_meta = model.get("extra_meta") if isinstance(model.get("extra_meta"), dict) else {}
+            ext_low = str(model.get("ext") or "").lower()
+            is_zero_face_mesh = (
+                int(model.get("face_count") or 0) == 0
+                and int(model.get("vertex_count") or 0) == 0
+                and ext_low in (".stl", ".obj", ".3mf", ".ply", ".glb", ".drc", ".off")
+                and not bool(extra_meta.get("unrenderable_checked_v272"))
+            )
+            is_old_dotted_sample = bool(extra_meta.get("sampled_large_mesh")) and not bool(extra_meta.get("surfel_v272"))
+            needs_regen = (
+                (not tpath)
+                or (not tpath.is_file())
+                or is_zero_face_mesh
+                or is_old_dotted_sample
+                or bool(extra_meta.get("large_file_deferred"))
+            )
+
+            if needs_regen:
+                target_tpath = tpath if (tpath and tpath.parent.is_dir()) else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
+                rendered_ok = False
                 try:
                     with materialize_model_path(model["path"]) as src:
-                        parsed = parse_3d_file(src) if src.is_file() else None
+                        parsed = parse_3d_file(src, bulk_scan=True) if src.is_file() else None
                     if parsed is not None:
-                        generate_model_thumbnail(parsed, tpath, size=512)
-                except (OSError, ValueError):
+                        generate_model_thumbnail(parsed, target_tpath, size=512)
+                        rendered_ok = target_tpath.is_file()
+                        if rendered_ok:
+                            tpath = target_tpath
+                            try:
+                                new_meta = dict(extra_meta)
+                                new_meta.update(parsed.extra_meta or {})
+                                if parsed.face_count > 0:
+                                    new_meta.pop("large_file_deferred", None)
+                                if parsed.face_count == 0 and parsed.vertex_count == 0:
+                                    new_meta["unrenderable_checked_v272"] = True
+                                if new_meta.get("sampled_large_mesh"):
+                                    new_meta["surfel_v272"] = True
+                                new_meta.pop("fast_catalog_pending", None)
+                                self.server.db.complete_pending_thumbnail(
+                                    model_id,
+                                    geometry_patch={
+                                        "vertex_count": parsed.vertex_count,
+                                        "face_count": parsed.face_count,
+                                        "body_count": parsed.body_count,
+                                        "is_watertight": parsed.is_watertight,
+                                        "is_point_cloud": parsed.is_point_cloud,
+                                        "dim_x": parsed.dim_x,
+                                        "dim_y": parsed.dim_y,
+                                        "dim_z": parsed.dim_z,
+                                        "volume_cm3": parsed.volume_cm3,
+                                        "area_cm2": parsed.area_cm2,
+                                        "can_render_3d": parsed.can_render_3d,
+                                        "thumb_path": str(target_tpath),
+                                        "extra_meta": new_meta,
+                                    },
+                                )
+                            except Exception:
+                                pass
+                except Exception:
                     pass
+                if not rendered_ok and (not tpath or not tpath.is_file()):
+                    # Clean in-memory fallback badge (200 OK) so deleted/unreadable files never show broken <img> icons
+                    try:
+                        from backend.thumbnails import _render_vector_card
+
+                        fallback_parsed = ParsedModel(
+                            ext=str(model.get("ext") or ".stl"),
+                            family=str(model.get("family") or "maker_mesh"),
+                        )
+                        card_img = _render_vector_card(fallback_parsed, 256, transparent=True)
+                        import io as _io
+
+                        buf = _io.BytesIO()
+                        card_img.save(buf, format="PNG", compress_level=1)
+                        self._send_bytes(buf.getvalue(), "image/png", cache_control="no-store")
+                        return
+                    except Exception:
+                        pass
             if tpath and tpath.is_file():
                 ct = MIME_MAP.get(tpath.suffix.lower(), "image/png")
                 self._send_bytes(tpath.read_bytes(), ct, cache_control="no-cache")
@@ -1689,7 +1759,7 @@ class PolyVaultHandler(BaseHTTPRequestHandler):
                         parsed = parse_3d_file(src)
                     tpath = Path(model["thumb_path"]) if model["thumb_path"] else (self.server.scanner.thumbs_dir / f"model_{model_id}.png")
                     generate_model_thumbnail(parsed, tpath, size=512)
-                    self._send_json({"ok": True, "thumb_url": f"/api/models/{model_id}/thumb?t={int(time.time() * 1000)}"})
+                    self._send_json({"ok": True, "thumb_url": f"/api/models/{model_id}/thumbnail?t={int(time.time() * 1000)}"})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             elif path.startswith("/api/models/") and path.endswith("/ai-studio-render"):
@@ -2147,6 +2217,7 @@ def create_server(
     set_gpu_config_path(data_dir / "gpu_config.json")
     db = LibraryDatabase(data_dir / "polyvault.db")
     scanner = ScanManager(db=db, data_dir=data_dir)
+    scanner.heal_unrendered_thumbnails_on_startup()
     return PolyVaultHTTPServer(
         (host, port),
         PolyVaultHandler,

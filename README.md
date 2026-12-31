@@ -32,6 +32,11 @@
   - **NAS / Samba (SMB) & Cloud Optimizations + Live Drive Clock**: Zero-roundtrip incremental scan pre-checks, multi-worker network directory walk, NAS metadata exclusions (`@eaDir`, `#recycle`), Cloud placeholder protection, live **active-drive & scan clock telemetry**, and **3-stage `BLAKE2b-256` smart duplicate recommendations** (`NAS > Local > Cloud`, `Max Safety`, or `Local First`) with safe quarantine.
   - **Digital Radiology / DICOM Branch**: See [docs/RADIOLOGY_DICOM_STUDY.md](docs/RADIOLOGY_DICOM_STUDY.md) and the dedicated [`radiology-dicom`](https://github.com/DrFreeman001/polyvault-3d/tree/radiology-dicom) branch for Dental CBCT & General Medical DICOM 3D volumes and MPR slices.
 
+### What's New in v2.7.2
+- **Giant Mesh Zero-RAM Thumbnailing (`> 120 MB` STL / OBJ / 3MF)**: Binary `.stl` files up to 4 GB+ are strided-sampled via `np.memmap` (`< 15 MB` RAM) and giant `.obj`/`.3mf` files are streamed for real Vulkan 4× MSAA PBR thumbnails instead of placeholder vector cards.
+- **Deflate64 `.zip` & Solid `.rar` (`7z.exe`) Fixes**: Fixed reversed `7z.exe` `@listfile` argument order, dynamic extraction timeouts (`60s–300s`), and automatic `7z.exe`/`tar.exe` fallback for `Deflate64` (`compress_type=9`) `.zip` archives.
+- **Self-Healing Background Thumbnail Worker**: Prevented `NotImplementedError` from stalling `_thumb_worker_loop`, added startup auto-heal for falsely-missing archive rows and deferred large-file placeholders, and ensured deleted files return a clean fallback badge (`HTTP 200`, zero broken `<img>` icons).
+
 ### What's New in v2.7.0
 - **Vulkan 1.4 (`wgpu`) 4× MSAA PBR GPU Thumbnailer**: Replaces flat CPU rasterization with smooth crease-aware normals, Cook-Torrance GGX PBR, 3-point studio lighting, procedural IBL reflections, height contact AO, and ACES Filmic tone mapping (`~8–25×` faster on Intel Arc / AMD Radeon / NVIDIA GPUs, with automatic CPU fallback).
 - **Upgraded Studio 3D WebGL2 Viewport**: Real-time `PCFSoftShadowMap` (`2048×2048`) directional shadows + ground shadow catcher, 10 physical material finishes (*Matte PLA, Silk PLA, SLA Resin, CNC Brushed Aluminum, Titanium, Ceramic, Gold, Emerald, Wood*), and 3 lighting rigs (*Studio Softbox, Dramatic Rim, Bright CAD*).

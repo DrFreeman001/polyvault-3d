@@ -152,18 +152,87 @@ def _extract_scene_triangles(scene: trimesh.Scene, default_rgb: tuple[int, int, 
     return np.vstack(all_verts), np.vstack(all_faces), np.vstack(all_colors)
 
 
+def _inflate_sampled_micro_surfels(
+    tris: np.ndarray,
+    fcols: np.ndarray,
+    total_faces: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand strided sub-pixel micro-triangles into oriented tangent-plane surfels so giant sampled meshes render solid."""
+    if len(tris) < 32:
+        return tris, fcols
+    pts = tris.reshape(-1, 3)
+    diag = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+    if diag <= 1e-6:
+        return tris, fcols
+    decim = float(max(total_faces, len(tris))) / max(1.0, float(len(tris)))
+    if decim <= 1.35:
+        return tris, fcols
+
+    c = tris.mean(axis=1)
+    e1 = tris[:, 1] - tris[:, 0]
+    e2 = tris[:, 2] - tris[:, 0]
+    fn_raw = np.cross(e1, e2)
+    raw_len = np.linalg.norm(fn_raw, axis=1)
+    valid = raw_len > 1e-12
+    if not np.any(valid):
+        return tris, fcols
+    if not np.all(valid):
+        tris = tris[valid]
+        fcols = fcols[valid]
+        c = c[valid]
+        e1 = e1[valid]
+        fn_raw = fn_raw[valid]
+        raw_len = raw_len[valid]
+
+    n = fn_raw / raw_len[:, None]
+    tri_areas = 0.5 * raw_len
+    est_total_area = max(float(tri_areas.sum()) * decim, 0.35 * diag * diag)
+    target_area = (est_total_area / len(tris)) * 2.6
+    r_surfel = float(np.clip(math.sqrt(target_area / 1.2990381), diag * 0.0035, diag * 0.015))
+
+    r_curr = np.sqrt(np.max(np.sum((tris - c[:, None, :]) ** 2, axis=2), axis=1))
+    mask = r_curr < r_surfel
+    if not np.any(mask):
+        return tris, fcols
+
+    n_m = n[mask]
+    c_m = c[mask]
+    e1_m = e1[mask]
+    e1_len = np.linalg.norm(e1_m, axis=1, keepdims=True)
+    fallback_axis = np.where(
+        np.abs(n_m[:, 0:1]) < 0.9,
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[0.0, 1.0, 0.0]], dtype=np.float32),
+    )
+    t1_fallback = np.cross(n_m, fallback_axis)
+    t1 = np.where(e1_len > 1e-8, e1_m / np.maximum(e1_len, 1e-8), t1_fallback)
+    t1 = t1 - np.sum(t1 * n_m, axis=1, keepdims=True) * n_m
+    t1 = t1 / np.maximum(np.linalg.norm(t1, axis=1, keepdims=True), 1e-8)
+    t2 = np.cross(n_m, t1)
+
+    p0 = c_m + r_surfel * t1
+    p1 = c_m + r_surfel * (-0.5 * t1 + 0.8660254 * t2)
+    p2 = c_m + r_surfel * (-0.5 * t1 - 0.8660254 * t2)
+
+    out_tris = tris.copy()
+    out_tris[mask] = np.stack([p0, p1, p2], axis=1)
+    return out_tris.astype(np.float32, copy=False), fcols
+
+
 def _prepare_scene_triangles(
     parsed: ParsedModel,
     max_tris: int = 24_000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract and stride-subsample scene triangles once for single- or multi-angle rendering."""
     default_rgb = FAMILY_BASE_RGB.get(parsed.family, (140, 185, 240))
+    is_sampled_large = bool((parsed.extra_meta or {}).get("sampled_large_mesh"))
+    eff_max_tris = max(max_tris, 160_000) if is_sampled_large else max_tris
     preview_tris = getattr(parsed, "preview_tris", None)
     if (parsed.scene is None or len(parsed.scene.geometry) == 0) and preview_tris is not None and len(preview_tris) > 0:
         tris = np.asarray(preview_tris, dtype=np.float32)
         if tris.ndim == 3 and tris.shape[1:] == (3, 3):
-            if len(tris) > max_tris:
-                idx = np.linspace(0, len(tris) - 1, max_tris, dtype=np.int64)
+            if len(tris) > eff_max_tris:
+                idx = np.linspace(0, len(tris) - 1, eff_max_tris, dtype=np.int64)
                 tris = tris[idx]
                 pcols = getattr(parsed, "preview_face_rgb", None)
                 if pcols is not None and len(pcols) == len(preview_tris):
@@ -176,6 +245,8 @@ def _prepare_scene_triangles(
                     fcols = np.asarray(pcols, dtype=np.float32)
                 else:
                     fcols = np.tile(np.array(default_rgb, dtype=np.float32), (len(tris), 1))
+            if is_sampled_large:
+                tris, fcols = _inflate_sampled_micro_surfels(tris, fcols, int(parsed.face_count or len(tris)))
             verts = tris.reshape(-1, 3)
             faces = np.arange(len(verts), dtype=np.int64).reshape(-1, 3)
             return verts, faces, fcols

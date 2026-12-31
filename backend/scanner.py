@@ -1000,6 +1000,10 @@ class ScanManager:
             parsed.preview_face_rgb = None
             extra_meta = dict(parsed.extra_meta or {})
             extra_meta.pop("fast_catalog_pending", None)
+            if parsed.face_count == 0 and parsed.vertex_count == 0:
+                extra_meta["unrenderable_checked_v272"] = True
+            if extra_meta.get("sampled_large_mesh"):
+                extra_meta["surfel_v272"] = True
 
             geometry_patch = {
                 "vertex_count": parsed.vertex_count,
@@ -1156,38 +1160,60 @@ class ScanManager:
                             if complete_fn is not None:
                                 complete_fn(model_id)
                             continue
-                        raw_bytes = zf.read(target_member)
-                        if not _validate_bytes_3d(raw_bytes, ext):
-                            self.db.mark_missing_by_id(model_id)
-                            if complete_fn is not None:
-                                complete_fn(model_id)
-                            continue
-                        if ext in _ZIP_NEED_DISK_EXTS:
-                            with tempfile.TemporaryDirectory(prefix="pv_zt_") as tmpd:
-                                tmp_dir = Path(tmpd)
-                                main_p = tmp_dir / disp_name
-                                main_p.write_bytes(raw_bytes)
-                                if ext in (".obj", ".gltf"):
-                                    parent_dir = posixpath.dirname(target_member.replace("\\", "/"))
-                                    for cand in names:
-                                        cn = cand.replace("\\", "/")
-                                        if cn == target_member.replace("\\", "/") or cand.endswith("/"):
-                                            continue
-                                        if (
-                                            posixpath.dirname(cn) == parent_dir
-                                            and PurePosixPath(cn.lower()).suffix in _MESH_SIDECAR_EXTS
-                                        ):
-                                            try:
-                                                (tmp_dir / PurePosixPath(cn).name).write_bytes(zf.read(cand))
-                                            except Exception:
-                                                pass
-                                parsed = parse_3d_file(main_p, cache_glb_path=None, bulk_scan=True)
-                        else:
-                            parsed = parse_3d_bytes(raw_bytes, disp_name, bulk_scan=True)
-                        if c_hash is None and 0 < len(raw_bytes) <= 32 * 1024 * 1024:
-                            c_hash = hashlib.blake2b(raw_bytes, digest_size=32).hexdigest()
+                        raw_bytes: bytes | None = None
+                        parsed: ParsedModel | None = None
+                        try:
+                            raw_bytes = zf.read(target_member)
+                        except (NotImplementedError, RuntimeError, zipfile.BadZipFile):
+                            # Deflate64 / LZMA / Zstd .zip -> extract via 7z.exe / tar.exe
+                            with tempfile.TemporaryDirectory(prefix="pv_z64_") as z64_dir:
+                                ext_map = batch_extract_archive_members(
+                                    Path(arch_str),
+                                    [target_member],
+                                    Path(z64_dir),
+                                )
+                                ext_p = ext_map.get(target_member.replace("\\", "/").lstrip("/"))
+                                if ext_p is not None and ext_p.is_file() and is_valid_3d_file(ext_p):
+                                    parsed = parse_3d_file(ext_p, cache_glb_path=None, bulk_scan=True)
+                                    if c_hash is None and 0 < ext_p.stat().st_size <= 32 * 1024 * 1024:
+                                        c_hash = _compute_file_blake2b_full(ext_p)
+
+                        if parsed is None:
+                            if raw_bytes is None:
+                                if complete_fn is not None:
+                                    complete_fn(model_id)
+                                continue
+                            if not _validate_bytes_3d(raw_bytes, ext):
+                                self.db.mark_missing_by_id(model_id)
+                                if complete_fn is not None:
+                                    complete_fn(model_id)
+                                continue
+                            if ext in _ZIP_NEED_DISK_EXTS:
+                                with tempfile.TemporaryDirectory(prefix="pv_zt_") as tmpd:
+                                    tmp_dir = Path(tmpd)
+                                    main_p = tmp_dir / disp_name
+                                    main_p.write_bytes(raw_bytes)
+                                    if ext in (".obj", ".gltf"):
+                                        parent_dir = posixpath.dirname(target_member.replace("\\", "/"))
+                                        for cand in names:
+                                            cn = cand.replace("\\", "/")
+                                            if cn == target_member.replace("\\", "/") or cand.endswith("/"):
+                                                continue
+                                            if (
+                                                posixpath.dirname(cn) == parent_dir
+                                                and PurePosixPath(cn.lower()).suffix in _MESH_SIDECAR_EXTS
+                                            ):
+                                                try:
+                                                    (tmp_dir / PurePosixPath(cn).name).write_bytes(zf.read(cand))
+                                                except Exception:
+                                                    pass
+                                    parsed = parse_3d_file(main_p, cache_glb_path=None, bulk_scan=True)
+                            else:
+                                parsed = parse_3d_bytes(raw_bytes, disp_name, bulk_scan=True)
+                            if c_hash is None and 0 < len(raw_bytes) <= 32 * 1024 * 1024:
+                                c_hash = hashlib.blake2b(raw_bytes, digest_size=32).hexdigest()
                         self._finalize_pending_thumb(row, parsed, thumb_path, c_hash)
-                    except (sqlite3.Error, RuntimeError):
+                    except sqlite3.Error:
                         raise
                     except Exception:
                         if complete_fn is not None:
@@ -1237,7 +1263,9 @@ class ScanManager:
                 thumb_path = self.thumbs_dir / f"{cache_key}.png"
                 ext_path = extracted_map.get(member_norm)
                 if ext_path is None or not ext_path.is_file() or not is_valid_3d_file(ext_path):
-                    self.db.mark_missing_by_id(model_id)
+                    # Only mark missing if the parent archive itself is gone; never falsely mark missing on extraction timeout
+                    if not arch_p.is_file():
+                        self.db.mark_missing_by_id(model_id)
                     if complete_fn is not None:
                         complete_fn(model_id)
                     continue
@@ -1246,7 +1274,7 @@ class ScanManager:
                     if c_hash is None and 0 < sz <= 32 * 1024 * 1024:
                         c_hash = _compute_file_blake2b_full(ext_path)
                     self._finalize_pending_thumb(row, parsed, thumb_path, c_hash)
-                except (sqlite3.Error, RuntimeError):
+                except sqlite3.Error:
                     raise
                 except Exception:
                     if complete_fn is not None:
@@ -1296,9 +1324,12 @@ class ScanManager:
                     parsed = parse_3d_file(real_src, cache_glb_path=None, bulk_scan=True)
                     if c_hash is None and 0 < sz <= 32 * 1024 * 1024:
                         c_hash = _compute_file_blake2b_full(real_src)
-        except (OSError, ValueError):
+        except Exception:
             if complete_fn is not None:
-                complete_fn(model_id)
+                try:
+                    complete_fn(model_id)
+                except Exception:
+                    pass
             return
 
         if parsed is None:
@@ -1307,6 +1338,60 @@ class ScanManager:
             return
 
         self._finalize_pending_thumb(row, parsed, thumb_path, c_hash)
+
+    def heal_unrendered_thumbnails_on_startup(self) -> None:
+        """Non-destructively rehabilitate falsely-missing archive rows & re-queue large_file_deferred placeholders."""
+        def _bg_heal() -> None:
+            try:
+                rehab_ids: list[int] = []
+                with self.db._lock:
+                    missing_rows = self.db._conn.execute(
+                        "SELECT id, path FROM models WHERE is_missing = 1"
+                    ).fetchall()
+                for r in missing_rows:
+                    p_str = str(r["path"] or "")
+                    base = p_str.split("::", 1)[0] if "::" in p_str else p_str
+                    try:
+                        if base and Path(base).is_file():
+                            rehab_ids.append(int(r["id"]))
+                    except OSError:
+                        continue
+
+                with self.db._lock:
+                    if rehab_ids:
+                        for i in range(0, len(rehab_ids), 200):
+                            chunk = rehab_ids[i : i + 200]
+                            ph = ",".join("?" for _ in chunk)
+                            self.db._conn.execute(
+                                f"UPDATE models SET is_missing = 0, thumb_pending = 1 WHERE id IN ({ph})",
+                                tuple(chunk),
+                            )
+                            for mid in chunk:
+                                self.db._sync_fts_row_unlocked(mid)
+                    # Re-queue old 0-face unparsed mesh placeholders and pre-surfel sampled renders
+                    self.db._conn.execute(
+                        "UPDATE models SET thumb_pending = 1 "
+                        "WHERE is_missing = 0 AND ("
+                        "  (COALESCE(face_count, 0) = 0 AND COALESCE(vertex_count, 0) = 0 "
+                        "   AND lower(ext) IN ('.stl', '.obj', '.3mf', '.ply', '.glb', '.drc', '.off') "
+                        "   AND (extra_meta_json IS NULL OR extra_meta_json NOT LIKE '%\"unrenderable_checked_v272\": true%')) "
+                        "  OR (extra_meta_json LIKE '%\"sampled_large_mesh\": true%' "
+                        "   AND extra_meta_json NOT LIKE '%\"surfel_v272\": true%')"
+                        ")"
+                    )
+                    self.db._invalidate_caches()
+                    self.db._conn.commit()
+                    pending_cnt = int(
+                        self.db._conn.execute(
+                            "SELECT COUNT(*) AS c FROM models WHERE thumb_pending = 1 AND is_missing = 0"
+                        ).fetchone()["c"]
+                    )
+                if pending_cnt > 0:
+                    self._wake_thumb_worker()
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_heal, name="pv-thumb-heal", daemon=True).start()
 
     def _thumb_worker_loop(self) -> None:
         while not self._thumb_stop.is_set():

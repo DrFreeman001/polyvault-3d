@@ -3191,7 +3191,7 @@ function bindEvents() {
     try {
       await api.uploadThumbnail(state.activeModel.id, lastAiStudioResult);
       const cardImg = document.querySelector(`.model-card[data-id="${state.activeModel.id}"] img`);
-      if (cardImg) cardImg.src = `/api/models/${state.activeModel.id}/thumb?t=${Date.now()}`;
+      if (cardImg) cardImg.src = `/api/models/${state.activeModel.id}/thumbnail?t=${Date.now()}`;
       showToast(t("toast_thumb_saved"));
     } catch (err) {
       showToast(err.message);
